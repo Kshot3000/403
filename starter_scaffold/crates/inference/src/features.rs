@@ -3,10 +3,8 @@
 //! Index order is locked to `schemas/tier1_feature_vector.schema.json` (0..19)
 //! and must stay identical to `starter_scaffold/ml_pipeline/features.py`.
 
-use common::TIER1_FEATURE_COUNT;
+use common::{is_lolbin_image, is_office_or_browser_image, TIER1_FEATURE_COUNT};
 use serde::Deserialize;
-use std::collections::HashSet;
-use std::sync::OnceLock;
 
 /// UTF-8 command-line length is clipped to this schema maximum.
 pub const CMDLINE_LENGTH_CLIP: f32 = 4096.0;
@@ -112,43 +110,11 @@ pub struct BaselineWindow {
     pub domain_seen_in_baseline: Option<bool>,
 }
 
-fn lolbins() -> &'static HashSet<&'static str> {
-    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    SET.get_or_init(|| {
-        HashSet::from([
-            "powershell.exe",
-            "pwsh.exe",
-            "cmd.exe",
-            "wscript.exe",
-            "cscript.exe",
-            "mshta.exe",
-            "rundll32.exe",
-            "certutil.exe",
-        ])
-    })
-}
-
-fn office_or_browser() -> &'static HashSet<&'static str> {
-    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    SET.get_or_init(|| {
-        HashSet::from([
-            "winword.exe",
-            "excel.exe",
-            "powerpnt.exe",
-            "outlook.exe",
-            "onenote.exe",
-            "mspub.exe",
-            "msaccess.exe",
-            "visio.exe",
-            "chrome.exe",
-            "msedge.exe",
-            "firefox.exe",
-            "iexplore.exe",
-            "opera.exe",
-            "brave.exe",
-        ])
-    })
-}
+// The Office/browser and LOLBIN image sets live in `common`
+// (`OFFICE_OR_BROWSER_IMAGE_NAMES` / `LOLBIN_IMAGE_NAMES`) as the single
+// canonical copy shared with the service guardrails and mirrored by
+// `ml_pipeline/features.py`. Do not reintroduce private copies here —
+// they drifted from the guardrail sets once already.
 
 /// Shannon entropy of a byte buffer, clamped to 0.0..=8.0.
 pub fn shannon_entropy_bytes(data: &[u8]) -> f32 {
@@ -419,12 +385,12 @@ pub fn extract_features(window: &FeatureWindow) -> [f32; TIER1_FEATURE_COUNT] {
             0.0
         },
         if is_system32_path(image_path) { 1.0 } else { 0.0 },
-        if office_or_browser().contains(parent_name.as_str()) {
+        if is_office_or_browser_image(&parent_name) {
             1.0
         } else {
             0.0
         },
-        if lolbins().contains(child_name.as_str()) {
+        if is_lolbin_image(&child_name) {
             1.0
         } else {
             0.0
@@ -496,6 +462,34 @@ mod tests {
                 actual,
                 case.expected_features
             );
+        }
+    }
+
+    #[test]
+    fn every_canonical_parent_and_lolbin_flags_its_feature() {
+        // Locks this extractor to common's canonical sets: every listed
+        // parent must set feature 4 and every listed child feature 5.
+        for parent in common::OFFICE_OR_BROWSER_IMAGE_NAMES {
+            let window = FeatureWindow {
+                parent_image_name: Some(parent.to_string()),
+                process: ProcessWindow {
+                    image_name: Some("child.exe".into()),
+                    lineage: vec![parent.to_string(), "child.exe".into()],
+                    ..ProcessWindow::default()
+                },
+                ..FeatureWindow::default()
+            };
+            assert_eq!(extract_features(&window)[4], 1.0, "parent {parent}");
+        }
+        for child in common::LOLBIN_IMAGE_NAMES {
+            let window = FeatureWindow {
+                process: ProcessWindow {
+                    image_name: Some(child.to_string()),
+                    ..ProcessWindow::default()
+                },
+                ..FeatureWindow::default()
+            };
+            assert_eq!(extract_features(&window)[5], 1.0, "child {child}");
         }
     }
 

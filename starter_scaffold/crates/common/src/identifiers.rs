@@ -43,6 +43,67 @@ pub const PROTECTED_OS_PROCESSES: &[&str] = &[
 /// PID 0 is the Idle process; PID 4 is `System`.
 pub const PROTECTED_OS_PIDS: &[u32] = &[0, 4];
 
+/// Office and browser image names for Tier 1 feature index 4
+/// (`parent_is_office_or_browser`) and guardrail rule 1.
+///
+/// This is the single canonical copy: the Tier 1 extractor
+/// (`crates/inference`), the deterministic guardrails (`crates/service`),
+/// and the Python training extractor (`ml_pipeline/features.py`,
+/// `OFFICE_OR_BROWSER`) must all use exactly this set. The sets drifted
+/// once already — the guardrails missed `msaccess.exe` and `visio.exe` —
+/// so consumers must not keep private copies.
+pub const OFFICE_OR_BROWSER_IMAGE_NAMES: &[&str] = &[
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "outlook.exe",
+    "onenote.exe",
+    "mspub.exe",
+    "msaccess.exe",
+    "visio.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "iexplore.exe",
+    "opera.exe",
+    "brave.exe",
+];
+
+/// Living-off-the-land binary (LOLBIN) image names for Tier 1 feature
+/// index 5 (`child_is_lolbin`) and guardrail rule 1. Single canonical
+/// copy — see [`OFFICE_OR_BROWSER_IMAGE_NAMES`]. The guardrails once
+/// listed only four of these eight, so an Office spawn of `cscript.exe`,
+/// `rundll32.exe`, `certutil.exe`, or `pwsh.exe` scored in Tier 1 but
+/// never fired the deterministic rule.
+pub const LOLBIN_IMAGE_NAMES: &[&str] = &[
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "certutil.exe",
+];
+
+/// Returns true when `name_or_path` is an Office or browser image.
+/// Matching is case-insensitive and accepts a bare name or a full path.
+pub fn is_office_or_browser_image(name_or_path: &str) -> bool {
+    let file_name = process_file_name(name_or_path);
+    OFFICE_OR_BROWSER_IMAGE_NAMES
+        .iter()
+        .any(|candidate| file_name.eq_ignore_ascii_case(candidate))
+}
+
+/// Returns true when `name_or_path` is a known LOLBIN image.
+/// Matching is case-insensitive and accepts a bare name or a full path.
+pub fn is_lolbin_image(name_or_path: &str) -> bool {
+    let file_name = process_file_name(name_or_path);
+    LOLBIN_IMAGE_NAMES
+        .iter()
+        .any(|candidate| file_name.eq_ignore_ascii_case(candidate))
+}
+
 /// Returns true when `name_or_path` refers to a protected OS process.
 ///
 /// Matching is case-insensitive and path-normalized: mixed separators,
@@ -134,6 +195,59 @@ mod tests {
             process_file_name(r"C:/Windows/System32/services.exe"),
             "services.exe"
         );
+    }
+
+    #[test]
+    fn office_browser_and_lolbin_sets_are_the_locked_canonical_sets() {
+        assert_eq!(
+            OFFICE_OR_BROWSER_IMAGE_NAMES,
+            &[
+                "winword.exe",
+                "excel.exe",
+                "powerpnt.exe",
+                "outlook.exe",
+                "onenote.exe",
+                "mspub.exe",
+                "msaccess.exe",
+                "visio.exe",
+                "chrome.exe",
+                "msedge.exe",
+                "firefox.exe",
+                "iexplore.exe",
+                "opera.exe",
+                "brave.exe",
+            ]
+        );
+        assert_eq!(
+            LOLBIN_IMAGE_NAMES,
+            &[
+                "powershell.exe",
+                "pwsh.exe",
+                "cmd.exe",
+                "wscript.exe",
+                "cscript.exe",
+                "mshta.exe",
+                "rundll32.exe",
+                "certutil.exe",
+            ]
+        );
+    }
+
+    #[test]
+    fn office_browser_and_lolbin_matching_accepts_names_and_paths() {
+        assert!(is_office_or_browser_image("msaccess.exe"));
+        assert!(is_office_or_browser_image(
+            r"C:\Program Files\Microsoft Office\VISIO.EXE"
+        ));
+        assert!(is_office_or_browser_image("chrome.exe"));
+        assert!(!is_office_or_browser_image("explorer.exe"));
+        assert!(!is_office_or_browser_image(""));
+        assert!(is_lolbin_image("cscript.exe"));
+        assert!(is_lolbin_image(r"C:\Windows\System32\rundll32.exe"));
+        assert!(is_lolbin_image("CERTUTIL.EXE"));
+        assert!(is_lolbin_image("pwsh.exe"));
+        assert!(!is_lolbin_image("notepad.exe"));
+        assert!(!is_lolbin_image(""));
     }
 
     #[test]
