@@ -48,6 +48,10 @@ pub struct ProcessNode {
 }
 
 impl ProcessNode {
+    fn active_at(&self, at: DateTime<Utc>) -> bool {
+        self.started_at <= at && self.stopped_at.is_none_or(|end| at <= end)
+    }
+
     fn new(
         pid: u32,
         parent_pid: u32,
@@ -115,15 +119,55 @@ impl ProcessTreeGraph {
         self.nodes.get(&pid)
     }
 
+    /// Raw reported PPID, even if the original parent has since left the graph.
     pub fn parent_pid(&self, pid: u32) -> Option<u32> {
         self.nodes.get(&pid).map(|node| node.parent_pid)
+    }
+
+    fn linked_parent(&self, child: &ProcessNode) -> Option<&ProcessNode> {
+        let parent = self.nodes.get(&child.parent_pid)?;
+        let linked = self.children.get(&parent.pid)?.contains(&child.pid);
+        (linked && parent.active_at(child.started_at)).then_some(parent)
+    }
+
+    /// Resolve both guardrail inputs in one graph snapshot at event time.
+    /// An old queued event must never borrow a replacement process's evidence.
+    pub fn guardrail_context(
+        &mut self,
+        pid: u32,
+        ppid: u32,
+        at: DateTime<Utc>,
+    ) -> (Option<String>, u32, f32) {
+        let Some(child) = self
+            .nodes
+            .get(&pid)
+            .filter(|node| node.active_at(at) && node.parent_pid == ppid)
+        else {
+            return (None, 0, 0.0);
+        };
+        let parent = self
+            .linked_parent(child)
+            .map(|node| node.image_name.clone());
+        let (count, entropy) = self.file_mutations_in(pid, at, Duration::seconds(3));
+        (parent, count, entropy)
     }
 
     pub fn children_of(&self, pid: u32) -> Vec<u32> {
         let mut kids: Vec<u32> = self
             .children
             .get(&pid)
-            .map(|set| set.iter().copied().collect())
+            .map(|set| {
+                set.iter()
+                    .copied()
+                    .filter(|child| {
+                        self.nodes.get(child).is_some_and(|node| {
+                            self.nodes
+                                .get(&pid)
+                                .is_none_or(|parent| parent.active_at(node.started_at))
+                        })
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         kids.sort_unstable();
         kids
@@ -142,10 +186,10 @@ impl ProcessTreeGraph {
                 break;
             };
             chain.push(node.image_name.clone());
-            if node.parent_pid == 0 || node.parent_pid == current {
+            let Some(parent) = self.linked_parent(node) else {
                 break;
-            }
-            current = node.parent_pid;
+            };
+            current = parent.pid;
         }
         chain.reverse();
         chain
@@ -163,7 +207,16 @@ impl ProcessTreeGraph {
         self.prune(now);
 
         if let Some(existing) = self.nodes.get(&pid) {
+            // Equal timestamps are treated as duplicate delivery. A PID alone
+            // cannot distinguish two instances started at the exact same time.
+            if now <= existing.started_at || existing.stopped_at.is_some_and(|stop| now < stop) {
+                return;
+            }
             self.unlink_child(existing.parent_pid, pid);
+            self.children.remove(&pid);
+        } else if let Some(waiting) = self.children.get_mut(&pid) {
+            // A parent start can arrive after its child. Keep only possible edges.
+            waiting.retain(|child| self.nodes.get(child).is_some_and(|n| n.started_at >= now));
         }
 
         let node = ProcessNode::new(
@@ -175,7 +228,13 @@ impl ProcessTreeGraph {
             now,
         );
         self.nodes.insert(pid, node);
-        if parent_pid != 0 && parent_pid != pid {
+        if parent_pid != 0
+            && parent_pid != pid
+            && self
+                .nodes
+                .get(&parent_pid)
+                .is_none_or(|parent| parent.active_at(now))
+        {
             self.children.entry(parent_pid).or_default().insert(pid);
             if let Some(parent) = self.nodes.get_mut(&parent_pid) {
                 parent.child_spawns.push_back(TimedStamp { at: now });
@@ -185,14 +244,14 @@ impl ProcessTreeGraph {
 
     pub fn record_process_stop(&mut self, pid: u32, now: DateTime<Utc>) {
         self.prune(now);
-        if let Some(node) = self.nodes.get_mut(&pid) {
+        if let Some(node) = self.nodes.get_mut(&pid).filter(|n| n.active_at(now)) {
             node.stopped_at = Some(now);
         }
     }
 
     pub fn record_file_write(&mut self, pid: u32, entropy: f32, now: DateTime<Utc>) {
         self.prune(now);
-        if let Some(node) = self.nodes.get_mut(&pid) {
+        if let Some(node) = self.nodes.get_mut(&pid).filter(|n| n.active_at(now)) {
             node.file_writes.push_back(TimedEntropy {
                 at: now,
                 entropy: entropy.clamp(0.0, 8.0),
@@ -206,7 +265,7 @@ impl ProcessTreeGraph {
 
     pub fn record_file_rename(&mut self, pid: u32, now: DateTime<Utc>) {
         self.prune(now);
-        if let Some(node) = self.nodes.get_mut(&pid) {
+        if let Some(node) = self.nodes.get_mut(&pid).filter(|n| n.active_at(now)) {
             node.file_renames.push_back(TimedStamp { at: now });
         }
     }
@@ -219,7 +278,7 @@ impl ProcessTreeGraph {
         now: DateTime<Utc>,
     ) {
         self.prune(now);
-        if let Some(node) = self.nodes.get_mut(&pid) {
+        if let Some(node) = self.nodes.get_mut(&pid).filter(|n| n.active_at(now)) {
             node.connections.push_back(TimedNetwork {
                 at: now,
                 remote_ip: remote_ip.into(),
@@ -657,5 +716,101 @@ mod tests {
         });
         let count = shared.with_graph_mut(|graph| graph.metrics(15, now).files_modified_count);
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn reused_parent_does_not_adopt_surviving_descendants() {
+        let mut g = ProcessTreeGraph::new();
+        let t = t0();
+        start(&mut g, 1, 0, "former", t);
+        start(&mut g, 2, 1, "child", t);
+        start(&mut g, 3, 2, "grandchild", t);
+        g.record_process_stop(1, t + Duration::seconds(1));
+        let later = t + Duration::seconds(2);
+        start(&mut g, 1, 0, "replacement", later);
+        assert_eq!(g.lineage(3), ["child", "grandchild"]);
+        assert_eq!(g.parent_pid(2), Some(1)); // preserve the reported PPID
+        assert!(g.children_of(1).is_empty());
+        start(&mut g, 4, 1, "new child", later);
+        assert_eq!(g.children_of(1), [4]);
+        assert_eq!(g.lineage(4), ["replacement", "new child"]);
+        assert_eq!(g.metrics(1, later).child_processes_spawned, 1);
+    }
+
+    #[test]
+    fn delayed_records_cannot_replace_or_mutate_new_pid() {
+        let mut g = ProcessTreeGraph::new();
+        let earlier = t0();
+        let t = earlier + Duration::seconds(1);
+        start(&mut g, 8, 1, "new", t);
+        g.record_file_write(8, 6.0, t);
+        start(&mut g, 8, 9, "old", earlier);
+        g.record_process_stop(8, earlier);
+        g.record_file_write(8, 7.0, earlier);
+        g.record_file_rename(8, earlier);
+        g.record_network_connect(8, "192.0.2.1", 50, earlier);
+        assert_eq!(g.lineage(8), ["new"]);
+        assert!(g.get(8).unwrap().stopped_at.is_none());
+        let m = g.metrics(8, t);
+        assert_eq!(m.files_modified_count, 1);
+        assert_eq!(m.files_renamed_count, 0);
+        assert_eq!(m.outbound_bytes_total, 0);
+    }
+
+    #[test]
+    fn missing_parent_only_links_to_a_compatible_lifetime() {
+        let mut g = ProcessTreeGraph::new();
+        let t = t0();
+        start(&mut g, 51, 50, "orphan", t);
+        start(&mut g, 50, 0, "later", t + Duration::seconds(1));
+        assert_eq!(g.lineage(51), ["orphan"]);
+        assert!(g.children_of(50).is_empty());
+        start(&mut g, 61, 60, "child", t + Duration::seconds(2));
+        start(&mut g, 60, 0, "parent", t);
+        assert_eq!(g.lineage(61), ["parent", "child"]);
+        assert_eq!(g.children_of(60), [61]);
+    }
+
+    #[test]
+    fn guardrails_use_event_time_and_do_not_cross_pid_lifetimes() {
+        let mut g = ProcessTreeGraph::new();
+        let t = t0();
+        let later = t + Duration::seconds(1);
+        start(&mut g, 1, 0, "parent", t);
+        start(&mut g, 2, 1, "child", t);
+        g.record_file_write(2, 5.0, t);
+        g.record_file_write(2, 7.0, later);
+        assert_eq!(
+            g.guardrail_context(2, 1, t),
+            (Some("parent".into()), 1, 5.0)
+        );
+        start(&mut g, 1, 0, "replacement", later);
+        assert_eq!(g.guardrail_context(2, 1, later), (None, 2, 6.0));
+        start(&mut g, 2, 1, "new child", later);
+        g.record_file_write(2, 8.0, later);
+        assert_eq!(g.guardrail_context(2, 1, t), (None, 0, 0.0));
+        assert_eq!(g.guardrail_context(2, 99, later), (None, 0, 0.0));
+        assert_eq!(
+            g.guardrail_context(2, 1, later),
+            (Some("replacement".into()), 1, 8.0)
+        );
+    }
+
+    #[test]
+    fn duplicate_start_and_post_stop_samples_do_not_corrupt_history() {
+        let mut g = ProcessTreeGraph::new();
+        let t = t0();
+        start(&mut g, 1, 0, "parent", t);
+        start(&mut g, 2, 1, "child", t);
+        g.record_file_rename(2, t);
+        start(&mut g, 2, 1, "child", t);
+        g.record_process_stop(2, t + Duration::seconds(1));
+        let later = t + Duration::seconds(2);
+        g.record_file_rename(2, later);
+        start(&mut g, 3, 2, "unrelated", later);
+        assert_eq!(g.metrics(1, later).child_processes_spawned, 1);
+        assert_eq!(g.metrics(2, later).files_renamed_count, 1);
+        assert_eq!(g.lineage(3), ["unrelated"]);
+        assert!(g.children_of(2).is_empty());
     }
 }
