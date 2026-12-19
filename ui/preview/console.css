@@ -1,0 +1,54 @@
+*{box-sizing:border-box}
+:root{color-scheme:dark;--bg:#08090c;--panel:#101218;--line:#282d36;--text:#f2f3f6;--muted:#abb2bf;--accent:#ff8b58;--focus:#ffc3a9}
+body{margin:0;background:radial-gradient(ellipse at 77% 0,#302016 0,transparent 30rem),var(--bg);color:var(--text);font:16px/1.55 system-ui,sans-serif}
+[hidden]{display:none!important}
+header,main,footer{max-width:1280px;width:calc(100% - 64px);margin:auto}
+header,footer{display:flex;align-items:center;gap:20px;padding:20px 0;border-bottom:1px solid var(--line)}
+header .demo{margin-inline-start:auto}
+a{color:inherit}
+.brand{display:inline-flex;gap:.45rem;align-items:center;text-decoration:none;font-size:1.65rem;letter-spacing:-.06em}
+.mark,.accent{color:var(--accent)}
+.mark{line-height:1;font:2rem/1 system-ui,sans-serif}
+.product,.eyebrow,.pill,dt{font:650 .72rem/1.5 ui-monospace,monospace;letter-spacing:.095em}
+.product,dt{color:var(--muted)}
+.pill{padding:.4rem .65rem;border:1px solid #665042;border-radius:100px;color:#ffb18c;white-space:nowrap}
+.intro{padding:clamp(36px,6vw,86px) 0 28px}
+.eyebrow{margin:0;color:var(--accent)}
+.eyebrow span{display:inline-block;width:.48em;height:.48em;border-radius:50%;background:currentColor;margin:0 .55em .15em 0}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(2.55rem,6vw,5rem);letter-spacing:-.072em;line-height:1.04;margin:.2em 0 .16em}
+p,small,footer,.actions span{color:var(--muted)}
+.status{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:#13151a;gap:1px;border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:0 0 18px}
+.status div{padding:16px 18px;background:#101217}
+dd{margin:3px 0 0;font-size:1.1rem;font-weight:700;font-variant-numeric:tabular-nums}
+.status small{font-size:.77rem}
+.workspace{display:grid;grid-template-columns:minmax(235px,1fr) minmax(0,2fr);gap:16px;align-items:start}
+.panel{background:linear-gradient(155deg,#151820,var(--panel) 65%);border:1px solid var(--line);border-radius:14px;padding:clamp(16px,2.6vw,30px);min-width:0}
+.panel-head{margin-bottom:18px}
+.evidence-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
+h2{font-size:clamp(1.35rem,2.5vw,2rem);line-height:1.17;letter-spacing:-.045em;margin-top:.25em}
+h3{font-size:.92rem}
+label{display:block;font-size:.82rem;color:var(--muted);margin:0 0 5px}
+select,button{font:inherit;color:inherit;cursor:pointer;border:1px solid #424954;border-radius:8px;min-height:44px;background:#191d25}
+select{width:100%;padding:0 10px}
+.queue-list{padding:0;list-style:none;display:grid;gap:8px;margin:15px 0 0}
+.incident{width:100%;text-align:left;padding:10px 12px;display:grid;gap:3px;box-shadow:inset 3px 0 transparent}
+.incident[aria-current="true"]{background:#2a201d;border-color:#a16a51;box-shadow:inset 3px 0 var(--accent)}
+.incident:hover,select:hover{border-color:var(--accent)}
+.incident small{overflow-wrap:anywhere}
+.evidence,.recommendation{margin-top:16px;border:1px solid var(--line);border-radius:10px;padding:12px 15px}
+.evidence ol,.evidence ul{margin:8px 0 0;padding-left:1.35rem;color:#d9dee6;font-size:.9rem;overflow-wrap:anywhere}
+#lineage{font-family:monospace}
+.recommendation{border-inline-start:3px solid var(--accent)}
+.recommendation p{font-size:.9rem;margin-top:4px}
+.actions{margin-top:18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:.82rem}
+#review{color:#21110a;background:var(--accent);font-weight:750;border-color:transparent;padding:0 15px}
+#review:hover{background:var(--focus)}
+footer{border-bottom:0;justify-content:space-between;font-size:.8rem}
+:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+.sr,.skip:not(:focus){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.skip:focus{position:absolute;z-index:1;top:8px;left:8px;padding:8px;background:var(--panel)}
+@media(max-width:850px){.product{display:none}}
+@media(max-width:720px){header,main,footer{width:calc(100% - 28px)}.workspace{grid-template-columns:minmax(0,1fr)}footer{align-items:flex-start;flex-direction:column;gap:5px}}
+@media(max-width:440px){.status{grid-template-columns:minmax(0,1fr)}.status div{padding:9px 12px}.pill{letter-spacing:.03em}header{gap:8px}}
+@media(forced-colors:active){.incident[aria-current="true"]{outline:2px solid Highlight}}

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<title>403 | Incident Review</title>
+<link rel="stylesheet" href="console.css">
+<script src="console.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to review queue</a>
+<header>
+  <a href="../" class="brand" aria-label="403 project home"><span class="mark" aria-hidden="true">◇</span><strong>403</strong></a>
+  <span class="product">ENDPOINT SECURITY / DESKTOP PREVIEW</span>
+  <span class="pill demo">DEMO · NO LIVE MONITORING</span>
+</header>
+<main id="main" tabindex="-1">
+  <section class="intro" aria-labelledby="title">
+    <p class="eyebrow"><span></span> INCIDENT REVIEW</p>
+    <h1>Security console<span class="accent">.</span></h1>
+    <p>Follow the evidence before deciding what needs your attention.</p>
+  </section>
+  <dl class="status" aria-label="Service and sample status">
+    <div><dt>Windows service</dt><dd>Not connected</dd><small>No protection status available</small></div>
+    <div><dt>Evidence source</dt><dd>Sample events</dd><small>No device activity is collected</small></div>
+    <div><dt>Queue remaining</dt><dd id="remaining">3 of 3</dd><small>Review marks reset on reload</small></div>
+  </dl>
+  <div class="workspace">
+    <section class="queue panel" aria-labelledby="queue-title">
+      <div class="panel-head"><p class="eyebrow">01 / QUEUE</p><h2 id="queue-title">Review queue</h2></div>
+      <label for="filter">Show</label>
+      <select id="filter"><option value="all">All incidents</option><option value="open">Needs review</option><option value="reviewed">Reviewed</option></select>
+      <ul id="queue" class="queue-list"></ul>
+      <p id="queue-empty" hidden>No incidents match this filter.</p>
+    </section>
+    <section class="detail panel" aria-labelledby="detail-title">
+      <div class="panel-head evidence-head"><div><p class="eyebrow">02 / EVIDENCE</p><h2 id="detail-title" tabindex="-1">Incident details</h2></div><span class="pill" id="severity" hidden></span></div>
+      <div id="detail-body" hidden>
+        <p id="summary"></p>
+        <div class="evidence"><h3>Process lineage</h3><ol id="lineage"></ol></div>
+        <div class="evidence"><h3>Observed signals</h3><ul id="signals"></ul></div>
+        <div class="recommendation"><h3>Suggested next step</h3><p id="recommendation"></p></div>
+        <div class="actions"><button id="review" type="button">Mark reviewed</button><span>Changes the sample queue only. No system actions.</span></div>
+      </div>
+      <p id="detail-empty">Select a sample incident to inspect its evidence.</p>
+    </section>
+  </div>
+  <p class="sr" role="status" id="announcement"></p>
+</main>
+<footer><span>403 / Local-first endpoint security</span><span>Development preview · No inference or remediation</span></footer>
+</body>
+</html>
