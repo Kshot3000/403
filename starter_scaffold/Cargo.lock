@@ -1025,6 +1025,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "common",
+ "jsonschema",
  "rusqlite",
  "serde",
  "serde_json",

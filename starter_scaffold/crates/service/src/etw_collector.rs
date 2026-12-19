@@ -5,6 +5,7 @@
 pub mod authenticode;
 pub mod ingress;
 pub mod kernel_process;
+pub mod session;
 
 use crate::{ingest_event, BaselineStore, SharedProcessTreeGraph};
 use anyhow::{bail, ensure, Result};
@@ -110,6 +111,7 @@ pub async fn forward_lifecycle(
     }))
 }
 
+#[cfg(test)]
 fn fixture(pid: u32, ppid: u32, image: &str) -> ProcessInfo {
     ProcessInfo {
         pid,
@@ -125,36 +127,108 @@ fn fixture(pid: u32, ppid: u32, image: &str) -> ProcessInfo {
     }
 }
 
-/// Exercise the real bounded channel and guardrail evaluator without opening
-/// a file, starting IPC, subscribing to providers or applying any decision.
+/// Packed synthetic Kernel-Process v3 start and v2 stop payloads. Use a
+/// 100 ns offset so accidental timestamp rounding is visible in the replay.
+const FIXTURE_TIME: u64 = 133_485_408_000_000_001;
+const SECOND: u64 = 10_000_000;
+
+struct Demo {
+    pid: u32,
+    parent: u32,
+    sequence: u64,
+    created: u64,
+    path: &'static str,
+}
+
+impl Demo {
+    fn payload(&self, exit: Option<u64>) -> Vec<u8> {
+        let mut data = self.pid.to_le_bytes().to_vec();
+        data.extend(self.sequence.to_le_bytes());
+        data.extend(self.created.to_le_bytes());
+        if let Some(end) = exit {
+            data.extend(end.to_le_bytes());
+            data.extend([0; 56]);
+            data.extend(b"ignored.exe\0");
+        } else {
+            data.extend(self.parent.to_le_bytes());
+            data.extend(self.sequence.saturating_sub(1).to_le_bytes());
+            data.extend([0; 16]); // session, flags, elevation
+            data.extend([1, 1, 0, 0, 0, 0, 0, 16, 0, 32, 0, 0]); // synthetic SID
+            data.extend(
+                self.path
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes),
+            );
+            data.extend([0; 12]); // checksum, timestamp, two empty package strings
+        }
+        data
+    }
+}
+
+/// Exercise decoding, pairing, loss accounting and the in-memory guardrail
+/// pipeline. Synthetic signature evidence and loss samples stay in this replay.
 pub async fn self_test() -> Result<()> {
+    replay(Some(session::Loss::default()), |_| Ok(())).await
+}
+
+async fn replay(
+    final_loss: Option<session::Loss>,
+    mut inspect: impl FnMut(&TelemetryEvent) -> Result<()>,
+) -> Result<()> {
+    use kernel_process::{Evidence, Instance, Signature};
     let tree = SharedProcessTreeGraph::new();
     let store = BaselineStore::open_in_memory()?;
     let (tx, mut rx) = mpsc::channel(1);
-    let t = DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000);
-    let (input, worker, stats) = ingress::channel();
-    let child_start = t + Duration::seconds(1);
-    let parent = fixture(100, 0, "DemoEditor.exe");
-    let child = fixture(200, 100, "DemoViewer.exe");
-    for (offset, kind, process) in [
-        (0, Lifecycle::Start, parent.clone()),
-        (1, Lifecycle::Start, child.clone()),
-        (
-            2,
-            Lifecycle::Stop {
-                started_at: child_start,
+    let t = DateTime::<Utc>::from_timestamp(1_704_067_200, 100).unwrap();
+    let (mut source, worker) = session::Session::new(1);
+    let provider = Uuid::parse_str(GUID_KERNEL_PROCESS)?;
+    let parent = Demo {
+        pid: 100,
+        parent: 0,
+        sequence: 1,
+        created: FIXTURE_TIME,
+        path: r"C:\Synthetic\DemoEditor.exe",
+    };
+    let child = Demo {
+        pid: 200,
+        parent: 100,
+        sequence: 2,
+        created: FIXTURE_TIME + SECOND,
+        path: r"C:\Synthetic\DemoViewer.exe",
+    };
+    for (offset, demo) in [&parent, &child, &child, &parent].into_iter().enumerate() {
+        let (id, version, exit) = if offset < 2 {
+            (1, 3, None)
+        } else {
+            (2, 2, Some(FIXTURE_TIME + offset as u64 * SECOND))
+        };
+        let result = source.ingest(
+            provider,
+            id,
+            version,
+            &demo.payload(exit),
+            |pairs, record| {
+                pairs.start(
+                    record,
+                    Evidence {
+                        instance: Instance {
+                            pid: demo.pid,
+                            created: t + Duration::seconds(offset as i64),
+                            sequence: Some(demo.sequence),
+                        },
+                        image_path: demo.path,
+                        signature: Signature::Unsigned,
+                    },
+                )
             },
-            child,
-        ),
-        (3, Lifecycle::Stop { started_at: t }, parent),
-    ] {
-        let at = t + Duration::seconds(offset);
+        );
         ensure!(
-            input.submit(kind, at, process) == ingress::Submit::Queued,
-            "Fixture queue rejected input"
+            result == Ok(ingress::Submit::Queued),
+            "Fixture admission failed"
         );
     }
-    drop(input);
+    let pending = source.finish(1, final_loss);
     let graph = &tree;
     let forward = async move { worker.run(graph, &tx).await };
     let consume = async {
@@ -169,22 +243,35 @@ pub async fn self_test() -> Result<()> {
                 .with_graph_mut(|g| g.guardrail_context(event.process.pid, event.process.ppid, at));
             let decision = ingest_event(&store, &event, name, count, entropy, false, at)?;
             ensure!(!decision.triggered(), "Unexpected alert on benign fixture");
-            let expected = if offset == 1 || offset == 2 { 2 } else { 1 };
+            let (demo, lineage): (_, &[&str]) = if offset == 1 || offset == 2 {
+                (&child, &["DemoEditor.exe", "DemoViewer.exe"])
+            } else {
+                (&parent, &["DemoEditor.exe"])
+            };
+            let kind = if offset < 2 {
+                EventType::ProcessStart
+            } else {
+                EventType::ProcessStop
+            };
             ensure!(
-                event.process.lineage.len() == expected,
-                "Unexpected process lineage"
+                event.event_type == kind
+                    && event.process.pid == demo.pid
+                    && event.process.ppid == demo.parent
+                    && event.process.image_path == demo.path
+                    && event.process.lineage == lineage,
+                "Unexpected fixture identity or lineage"
             );
+            inspect(&event)?;
         }
+        ensure!(rx.recv().await.is_none(), "Unexpected extra fixture");
         Ok::<(), anyhow::Error>(())
     };
     tokio::try_join!(forward, consume)?;
-    let expected = ingress::Counts {
-        submitted: 2,
-        forwarded: 2,
-        ..Default::default()
-    };
+    let report = pending.report();
     ensure!(
-        stats.starts() == expected && stats.stops() == expected,
+        report.all_observed_forwarded()
+            && report.starts.observed == 2
+            && report.stops.observed == 2,
         "Incomplete lifecycle accounting"
     );
     tree.with_graph_mut(|g| g.prune(t + Duration::seconds(64)));
@@ -212,6 +299,54 @@ mod tests {
     #[tokio::test]
     async fn benign_replay_runs_end_to_end() -> Result<()> {
         self_test().await
+    }
+
+    #[tokio::test]
+    async fn replay_checks_serialized_contract_and_private_fields() -> Result<()> {
+        let schema = serde_json::from_str(include_str!(
+            "../../../../schemas/telemetry_event.schema.json"
+        ))?;
+        let validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .unwrap();
+        let mut ids = std::collections::HashSet::new();
+        replay(Some(session::Loss::default()), |event| {
+            let mut value = serde_json::to_value(event)?;
+            assert!(validator.is_valid(&value));
+            assert!(ids.insert(event.event_id));
+            assert_eq!(value["process"]["is_signed"], false);
+            for field in ["command_line", "signer_name", "sha256", "sequence", "sid"] {
+                assert!(value["process"].get(field).is_none());
+            }
+            assert_eq!(
+                serde_json::from_value::<TelemetryEvent>(value.clone())?,
+                *event
+            );
+            value["process"]
+                .as_object_mut()
+                .unwrap()
+                .remove("is_signed");
+            assert!(!validator.is_valid(&value));
+            Ok(())
+        })
+        .await?;
+        assert_eq!(ids.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_missing_or_lossy_final_sample() {
+        for sample in [
+            None,
+            Some(session::Loss {
+                events: 1,
+                ..Default::default()
+            }),
+        ] {
+            let err = replay(sample, |_| Ok(())).await.unwrap_err();
+            assert_eq!(err.to_string(), "Incomplete lifecycle accounting");
+        }
     }
 
     #[tokio::test]
