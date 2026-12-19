@@ -1,0 +1,608 @@
+//! Bounded, non-blocking intake from native ETW callbacks to one serialized
+//! decoder worker. Callbacks never wait on the process-tree lock or the
+//! downstream telemetry channel.
+
+use super::dispatch::{Context, Counts as DispatchCounts, Decoded, ProcessRecord, Router};
+use super::packed::MAX_RECORD_BYTES;
+use crate::SharedProcessTreeGraph;
+use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
+use common::{ProcessInfo, TelemetryEvent};
+use std::sync::{
+    atomic::{AtomicU64, Ordering::Relaxed},
+    Arc,
+};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+/// Default bounded intake depth. Native callbacks drop rather than block
+/// once this many raw records are waiting for the worker.
+pub const QUEUE_CAPACITY: usize = 1024;
+
+/// Raw ETW metadata copied out of a native callback. `version` is required
+/// by the packed decoders even though it is not part of the schema event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawRecord {
+    pub provider: Uuid,
+    pub event_id: u16,
+    pub version: u8,
+    pub process_id: u32,
+    pub timestamp: DateTime<Utc>,
+    pub user_data: Vec<u8>,
+}
+
+/// Result of a non-blocking producer submit. Full and closed never wait.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum Submit {
+    Queued,
+    Full,
+    Closed,
+    Oversize,
+}
+
+/// Intake counters. Read after producers are dropped and the worker exits
+/// for a final accounting. Concurrent snapshots are approximate.
+#[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
+pub struct IntakeCounts {
+    pub submitted: u64,
+    pub queued: u64,
+    pub dropped_full: u64,
+    pub dropped_closed: u64,
+    pub dropped_oversize: u64,
+    pub forwarded: u64,
+    pub normalize_failed: u64,
+}
+
+/// Combined intake and decoder accounting for one bridge lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    pub intake: IntakeCounts,
+    pub dispatch: DispatchCounts,
+}
+
+#[derive(Default)]
+struct Totals {
+    submitted: AtomicU64,
+    queued: AtomicU64,
+    dropped_full: AtomicU64,
+    dropped_closed: AtomicU64,
+    dropped_oversize: AtomicU64,
+    forwarded: AtomicU64,
+    normalize_failed: AtomicU64,
+}
+
+impl Totals {
+    fn snapshot(&self) -> IntakeCounts {
+        IntakeCounts {
+            submitted: self.submitted.load(Relaxed),
+            queued: self.queued.load(Relaxed),
+            dropped_full: self.dropped_full.load(Relaxed),
+            dropped_closed: self.dropped_closed.load(Relaxed),
+            dropped_oversize: self.dropped_oversize.load(Relaxed),
+            forwarded: self.forwarded.load(Relaxed),
+            normalize_failed: self.normalize_failed.load(Relaxed),
+        }
+    }
+}
+
+/// Shared counters that stay readable after the worker exits.
+#[derive(Clone, Default)]
+pub struct Stats {
+    totals: Arc<Totals>,
+}
+
+impl Stats {
+    pub fn snapshot(&self) -> IntakeCounts {
+        self.totals.snapshot()
+    }
+}
+
+/// Non-blocking producer handle for native ETW callbacks.
+#[derive(Clone)]
+pub struct Producer {
+    tx: mpsc::Sender<RawRecord>,
+    stats: Stats,
+}
+
+/// Serialized consumer that owns the dispatcher state.
+pub struct Worker {
+    rx: mpsc::Receiver<RawRecord>,
+    stats: Stats,
+}
+
+/// Create a bounded bridge. Drop every [`Producer`] clone to drain the worker.
+pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
+    let capacity = capacity.max(1);
+    let (tx, rx) = mpsc::channel(capacity);
+    let stats = Stats::default();
+    (
+        Producer {
+            tx,
+            stats: stats.clone(),
+        },
+        Worker {
+            rx,
+            stats: stats.clone(),
+        },
+        stats,
+    )
+}
+
+impl Producer {
+    /// Copy one raw record into the bounded queue. Never waits, never locks
+    /// [`SharedProcessTreeGraph`], and never touches the telemetry output.
+    pub fn try_submit(&self, record: RawRecord) -> Submit {
+        self.stats.totals.submitted.fetch_add(1, Relaxed);
+        if record.user_data.len() > MAX_RECORD_BYTES {
+            self.stats.totals.dropped_oversize.fetch_add(1, Relaxed);
+            return Submit::Oversize;
+        }
+        match self.tx.try_send(record) {
+            Ok(()) => {
+                self.stats.totals.queued.fetch_add(1, Relaxed);
+                Submit::Queued
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.stats.totals.dropped_full.fetch_add(1, Relaxed);
+                Submit::Full
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.stats.totals.dropped_closed.fetch_add(1, Relaxed);
+                Submit::Closed
+            }
+        }
+    }
+}
+
+impl Worker {
+    /// Decode queued records until every producer is dropped. Graph updates
+    /// happen only on this worker. A closed telemetry receiver fails the run
+    /// after accounting remaining work as unfinished.
+    pub async fn run(
+        mut self,
+        tree: &SharedProcessTreeGraph,
+        tx: &mpsc::Sender<TelemetryEvent>,
+    ) -> Result<Report> {
+        let mut dispatcher = Router::new();
+        while let Some(record) = self.rx.recv().await {
+            if let Ok(decoded) = dispatcher.decode(
+                record.provider,
+                record.event_id,
+                record.version,
+                &record.user_data,
+            ) {
+                let (process, timestamp) = resolve_context(tree, &record, &decoded);
+                let normalized = tree.with_graph_mut(|graph| {
+                    dispatcher.normalize(
+                        graph,
+                        decoded,
+                        Context {
+                            timestamp,
+                            process,
+                            sample: None,
+                        },
+                    )
+                });
+                match normalized {
+                    Ok(event) => {
+                        tx.send(event)
+                            .await
+                            .map_err(|_| anyhow!("Telemetry receiver closed"))?;
+                        self.stats.totals.forwarded.fetch_add(1, Relaxed);
+                    }
+                    Err(_) => {
+                        self.stats.totals.normalize_failed.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
+        Ok(Report {
+            intake: self.stats.snapshot(),
+            dispatch: dispatcher.counts(),
+        })
+    }
+}
+
+fn stub_process(pid: u32) -> ProcessInfo {
+    ProcessInfo {
+        pid,
+        ppid: 0,
+        image_name: String::new(),
+        image_path: String::new(),
+        command_line: None,
+        sha256: None,
+        is_signed: false,
+        signer_name: None,
+        integrity_level: None,
+        lineage: Vec::new(),
+    }
+}
+
+fn image_name(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+fn process_from_graph(tree: &SharedProcessTreeGraph, pid: u32) -> ProcessInfo {
+    tree.with_graph(|graph| {
+        graph.get(pid).map_or_else(
+            || stub_process(pid),
+            |node| ProcessInfo {
+                pid: node.pid,
+                ppid: node.parent_pid,
+                image_name: node.image_name.clone(),
+                image_path: node.image_path.clone(),
+                command_line: node.command_line.clone(),
+                sha256: None,
+                is_signed: false,
+                signer_name: None,
+                integrity_level: None,
+                lineage: Vec::new(),
+            },
+        )
+    })
+}
+
+fn resolve_context(
+    tree: &SharedProcessTreeGraph,
+    record: &RawRecord,
+    decoded: &Decoded,
+) -> (ProcessInfo, DateTime<Utc>) {
+    match decoded {
+        Decoded::Process(ProcessRecord::Start {
+            pid,
+            parent_pid,
+            image_path,
+            created,
+        }) => (
+            ProcessInfo {
+                pid: *pid,
+                ppid: *parent_pid,
+                image_name: image_name(image_path),
+                image_path: image_path.clone(),
+                command_line: None,
+                sha256: None,
+                is_signed: false,
+                signer_name: None,
+                integrity_level: None,
+                lineage: Vec::new(),
+            },
+            *created,
+        ),
+        Decoded::Process(ProcessRecord::Stop { pid, exit, .. }) => {
+            (process_from_graph(tree, *pid), *exit)
+        }
+        Decoded::Tcp(super::tcpip::Record::Connect { pid: Some(pid), .. }) => {
+            (process_from_graph(tree, *pid), record.timestamp)
+        }
+        _ => (
+            process_from_graph(tree, record.process_id),
+            record.timestamp,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::etw_collector::{
+        GUID_DNS_CLIENT, GUID_KERNEL_FILE, GUID_KERNEL_PROCESS, GUID_POWERSHELL, GUID_TCPIP,
+    };
+    use common::EventType;
+
+    const TIME: u64 = 133_485_408_000_000_001;
+
+    fn guid(value: &str) -> Uuid {
+        Uuid::parse_str(value).unwrap()
+    }
+
+    fn at() -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_704_067_200, 100).unwrap()
+    }
+
+    fn wide(data: &mut Vec<u8>, text: &str) {
+        data.extend(text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
+
+    fn kernel_start(pid: u32, parent: u32, path: &str) -> Vec<u8> {
+        let mut data = pid.to_le_bytes().to_vec();
+        data.extend(TIME.to_le_bytes());
+        data.extend(parent.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        wide(&mut data, path);
+        data
+    }
+
+    fn file_write() -> Vec<u8> {
+        let mut data = 0u64.to_le_bytes().to_vec();
+        data.extend(0x11u64.to_le_bytes());
+        data.extend(0x33u64.to_le_bytes());
+        data.extend(0x44u64.to_le_bytes());
+        data.extend(7u32.to_le_bytes());
+        data.extend(4096u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data
+    }
+
+    fn ipv4(ip: [u8; 4], port: u16) -> Vec<u8> {
+        let mut addr = vec![0u8; 16];
+        addr[0..2].copy_from_slice(&2u16.to_le_bytes());
+        addr[2..4].copy_from_slice(&port.to_be_bytes());
+        addr[4..8].copy_from_slice(&ip);
+        addr
+    }
+
+    fn tcp_connect(tcb: u64, remote: &[u8]) -> Vec<u8> {
+        let local = ipv4([10, 0, 0, 2], 50000);
+        let mut data = tcb.to_le_bytes().to_vec();
+        data.extend((local.len() as u32).to_le_bytes());
+        data.extend(local);
+        data.extend((remote.len() as u32).to_le_bytes());
+        data.extend(remote);
+        data.extend([0; 8]);
+        data
+    }
+
+    fn dns_query(name: &str) -> Vec<u8> {
+        let mut data = Vec::new();
+        wide(&mut data, name);
+        data.extend(1u32.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        wide(&mut data, "");
+        data.extend([0; 16]);
+        data
+    }
+
+    fn powershell_4104(text: &str) -> Vec<u8> {
+        let mut data = 1i32.to_le_bytes().to_vec();
+        data.extend(1i32.to_le_bytes());
+        wide(&mut data, text);
+        wide(&mut data, "11111111-1111-1111-1111-111111111111");
+        wide(&mut data, "");
+        data
+    }
+
+    fn raw(provider: &str, event_id: u16, version: u8, pid: u32, user_data: Vec<u8>) -> RawRecord {
+        RawRecord {
+            provider: guid(provider),
+            event_id,
+            version,
+            process_id: pid,
+            timestamp: at(),
+            user_data,
+        }
+    }
+
+    #[tokio::test]
+    async fn five_providers_decode_through_the_worker() {
+        let (producer, worker, stats) = channel(16);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        assert_eq!(
+            producer.try_submit(raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(200, 100, r"C:\Synthetic\locker.exe"),
+            )),
+            Submit::Queued
+        );
+        assert_eq!(
+            producer.try_submit(raw(GUID_KERNEL_FILE, 16, 1, 200, file_write())),
+            Submit::Queued
+        );
+        assert_eq!(
+            producer.try_submit(raw(
+                GUID_TCPIP,
+                1002,
+                0,
+                200,
+                tcp_connect(0xABC, &ipv4([203, 0, 113, 10], 443)),
+            )),
+            Submit::Queued
+        );
+        assert_eq!(
+            producer.try_submit(raw(
+                GUID_DNS_CLIENT,
+                3006,
+                0,
+                200,
+                dns_query(" Example.TEST. "),
+            )),
+            Submit::Queued
+        );
+        assert_eq!(
+            producer.try_submit(raw(
+                GUID_POWERSHELL,
+                4104,
+                1,
+                200,
+                powershell_4104("Get-Process"),
+            )),
+            Submit::Queued
+        );
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        drop(tx);
+
+        let start = rx.recv().await.unwrap();
+        assert_eq!(start.event_type, EventType::ProcessStart);
+        assert_eq!(start.process.pid, 200);
+        assert_eq!(start.process.image_name, "locker.exe");
+        assert_eq!(
+            rx.recv().await.unwrap().event_type,
+            EventType::FileWriteBurst
+        );
+        let connect = rx.recv().await.unwrap();
+        assert_eq!(connect.event_type, EventType::NetworkConnect);
+        assert_eq!(
+            connect
+                .network_detail
+                .as_ref()
+                .and_then(|detail| detail.remote_ip.as_deref()),
+            Some("203.0.113.10")
+        );
+        let dns = rx.recv().await.unwrap();
+        assert_eq!(dns.event_type, EventType::DnsQuery);
+        assert_eq!(
+            dns.network_detail
+                .as_ref()
+                .and_then(|detail| detail.dns_domain.as_deref()),
+            Some("example.test")
+        );
+        assert_eq!(
+            rx.recv().await.unwrap().event_type,
+            EventType::PowershellScriptBlock
+        );
+        assert!(rx.recv().await.is_none());
+        assert_eq!(report.dispatch.decoded, 5);
+        assert_eq!(report.dispatch.unknown_provider, 0);
+        assert_eq!(report.intake.forwarded, 5);
+        assert_eq!(stats.snapshot().dropped_full, 0);
+        assert!(tree.with_graph(|graph| graph.get(200).is_some()));
+    }
+
+    #[tokio::test]
+    async fn unknown_guid_fails_closed_without_emitting() {
+        let (producer, worker, _) = channel(4);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        assert_eq!(
+            producer.try_submit(RawRecord {
+                provider: Uuid::nil(),
+                event_id: 1,
+                version: 0,
+                process_id: 7,
+                timestamp: at(),
+                user_data: kernel_start(7, 1, r"C:\Synthetic\demo.exe"),
+            }),
+            Submit::Queued
+        );
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+        assert_eq!(report.dispatch.unknown_provider, 1);
+        assert_eq!(report.dispatch.decoded, 0);
+        assert_eq!(report.intake.forwarded, 0);
+        assert!(tree.with_graph(|graph| graph.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn malformed_payloads_are_counted_and_skipped() {
+        let (producer, worker, _) = channel(8);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        for (provider, id, version) in [
+            (GUID_KERNEL_FILE, 16, 1),
+            (GUID_TCPIP, 1002, 0),
+            (GUID_DNS_CLIENT, 3006, 0),
+            (GUID_POWERSHELL, 4104, 1),
+            (GUID_KERNEL_PROCESS, 1, 0),
+        ] {
+            assert_eq!(
+                producer.try_submit(raw(provider, id, version, 9, vec![1, 2, 3])),
+                Submit::Queued
+            );
+        }
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+        assert_eq!(report.dispatch.malformed, 5);
+        assert_eq!(report.dispatch.decoded, 0);
+        assert_eq!(report.intake.forwarded, 0);
+    }
+
+    #[test]
+    fn full_queue_drops_without_touching_the_graph() {
+        let (producer, worker, stats) = channel(1);
+        let tree = SharedProcessTreeGraph::new();
+        let record = raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(11, 1, r"C:\Synthetic\demo.exe"),
+        );
+        assert_eq!(producer.try_submit(record.clone()), Submit::Queued);
+        assert_eq!(producer.try_submit(record), Submit::Full);
+        assert_eq!(stats.snapshot().dropped_full, 1);
+        assert_eq!(stats.snapshot().queued, 1);
+        assert!(tree.with_graph(|graph| graph.is_empty()));
+        drop(producer);
+        drop(worker);
+    }
+
+    #[tokio::test]
+    async fn dropping_producers_drains_then_closes() {
+        let (producer, worker, stats) = channel(4);
+        let clone = producer.clone();
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        assert_eq!(
+            producer.try_submit(raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(21, 1, r"C:\Synthetic\one.exe"),
+            )),
+            Submit::Queued
+        );
+        drop(producer);
+        assert_eq!(
+            clone.try_submit(raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(22, 1, r"C:\Synthetic\two.exe"),
+            )),
+            Submit::Queued
+        );
+        drop(clone);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        drop(tx);
+        assert_eq!(rx.recv().await.unwrap().process.pid, 21);
+        assert_eq!(rx.recv().await.unwrap().process.pid, 22);
+        assert!(rx.recv().await.is_none());
+        assert_eq!(report.intake.queued, 2);
+        assert_eq!(report.intake.forwarded, 2);
+        assert_eq!(stats.snapshot().dropped_closed, 0);
+    }
+
+    #[test]
+    fn submit_after_worker_drop_counts_closed() {
+        let (producer, worker, stats) = channel(2);
+        drop(worker);
+        assert_eq!(
+            producer.try_submit(raw(GUID_DNS_CLIENT, 3006, 0, 1, dns_query("closed.test"))),
+            Submit::Closed
+        );
+        assert_eq!(stats.snapshot().dropped_closed, 1);
+    }
+
+    #[test]
+    fn oversize_user_data_is_rejected_before_queueing() {
+        let (producer, _worker, stats) = channel(2);
+        assert_eq!(
+            producer.try_submit(RawRecord {
+                provider: guid(GUID_KERNEL_FILE),
+                event_id: 16,
+                version: 1,
+                process_id: 1,
+                timestamp: at(),
+                user_data: vec![0; MAX_RECORD_BYTES + 1],
+            }),
+            Submit::Oversize
+        );
+        assert_eq!(stats.snapshot().dropped_oversize, 1);
+        assert_eq!(stats.snapshot().queued, 0);
+    }
+}

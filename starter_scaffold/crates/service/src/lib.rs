@@ -1,8 +1,9 @@
 //! 403 local endpoint defense service library.
 //!
-//! Cross-platform process-tree tracking, SQLite baseline, guardrails, and IPC
-//! framing live here so Linux CI can test them. Live ETW / Win32 / Named Pipe
-//! collection is compiled only for Windows targets.
+//! Cross-platform process-tree tracking, SQLite baseline, guardrails, IPC
+//! framing, and the bounded ETW intake bridge live here so Linux CI can test
+//! them. Live `ferrisetw` / Win32 / Named Pipe collection is compiled only
+//! for Windows targets.
 
 pub mod baseline;
 pub mod engine;
