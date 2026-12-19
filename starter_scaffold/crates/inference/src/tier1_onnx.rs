@@ -10,6 +10,7 @@ use serde::Deserialize;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 /// Alert threshold used by the architecture (`risk_score >= 0.65`).
 pub const ALERT_THRESHOLD: f32 = 0.65;
@@ -144,6 +145,7 @@ impl Tier1Scorer {
     }
 
     pub fn from_model_path(path: impl AsRef<Path>) -> Result<Self, ScorerError> {
+        ensure_runtime()?;
         let path = path.as_ref();
         let classifier = Session::builder()
             .map_err(|err| ScorerError::ModelLoad(err.to_string()))?
@@ -336,6 +338,58 @@ pub fn default_model_path() -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
+fn default_runtime_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "onnxruntime.dll"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "libonnxruntime.dylib"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "libonnxruntime.so"
+    }
+}
+
+/// Candidate ONNX Runtime shared libraries. Compile does not download a runtime.
+pub fn runtime_library_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(explicit) = std::env::var("ORT_DYLIB_PATH") {
+        if !explicit.is_empty() {
+            paths.push(PathBuf::from(explicit));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join(default_runtime_name()));
+        }
+    }
+    paths.push(PathBuf::from(default_runtime_name()));
+    paths
+}
+
+pub fn runtime_library_path() -> Option<PathBuf> {
+    runtime_library_candidates()
+        .into_iter()
+        .find(|path| path.exists())
+}
+
+fn ensure_runtime() -> Result<(), ScorerError> {
+    static INIT: Once = Once::new();
+    let Some(path) = runtime_library_path() else {
+        return Err(ScorerError::ModelLoad(
+            "ONNX Runtime library not found; set ORT_DYLIB_PATH to libonnxruntime.so / onnxruntime.dll"
+                .into(),
+        ));
+    };
+    INIT.call_once(|| {
+        let _ = ort::init_from(path.to_string_lossy().as_ref()).commit();
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +443,13 @@ mod tests {
             );
             return;
         };
+
+        if runtime_library_path().is_none() {
+            eprintln!(
+                "skipping ONNX end-to-end test: set ORT_DYLIB_PATH to a local ONNX Runtime library"
+            );
+            return;
+        }
 
         let mut scorer = Tier1Scorer::from_model_path(&model_path).expect("load ONNX model");
         assert_eq!(scorer.backend_name(), "onnx");

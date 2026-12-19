@@ -28,25 +28,27 @@ cargo test -p inference
 cargo test --workspace
 ```
 
-`ort` 2.0.0-rc.10 is pinned. The first `cargo test -p inference` downloads the CPU ONNX Runtime
-binary (network required once). Later builds reuse the cache.
+`ort` 2.0.0-rc.10 is pinned with `load-dynamic`, so `cargo test -p inference` compiles without
+downloading ONNX Runtime. To run the ONNX scoring test, point `ORT_DYLIB_PATH` at a local CPU
+runtime that matches ONNX Runtime 1.22.x:
 
-This Linux VM needed:
-- current stable Rust (`edition2024` crate metadata on crates.io no longer parses with Cargo 1.83)
-- `libssl-dev`, `g++`, and `libstdc++-dev`
-- if `rust-lld` cannot find `-lstdc++`:
-  `export LIBRARY_PATH="/usr/lib/gcc/x86_64-linux-gnu/13:/usr/lib/x86_64-linux-gnu"`
+```bash
+export ORT_DYLIB_PATH=/path/to/libonnxruntime.so
+cargo test -p inference
+```
+
+If the model or runtime is absent, extractor/fallback tests still run and the ONNX end-to-end
+test skips instead of failing the crate build.
 
 ## Offline build
 
 1. Vendor Python wheels and install with `pip install --no-index --find-links <wheelhouse> -r requirements.txt`.
 2. Train on a machine that already has the wheels; copy `tier1_classifier.onnx` next to the service.
-3. Pre-seed the `ort` download cache (`~/.cache/ort.pyke.io`) or vendor a CPU ONNX Runtime
-   library. If the runtime cannot be fetched, `cargo test -p inference` still passes through the
-   heuristic fallback as long as the crate itself compiled.
+3. Copy a CPU ONNX Runtime 1.22.x library onto the machine and set `ORT_DYLIB_PATH`.
+   The inference crate uses `ort` `load-dynamic` and does not download the runtime at build time.
 4. If the ONNX model or runtime is missing, `Tier1Scorer::load_default()` uses the deterministic
    heuristic fallback and `cargo test -p inference` still passes. The 1,000-vector ONNX latency
-   test runs only when `tier1_classifier.onnx` is present.
+   test runs only when both `tier1_classifier.onnx` and the runtime library are present.
 
 ## Mordor / OTRF JSONL
 
