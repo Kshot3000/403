@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>403 — Local AI security for Windows</title>
+<meta name="description" content="Explore 403, an open-source Windows security project designed to analyze suspicious behavior on your PC. Try the interactive detection simulation.">
+<meta name="theme-color" content="#08090b">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 44'%3E%3Cpath fill='%23ff682a' d='M2 7L20 1 38 7V20Q38 34 20 43Q2 34 2 20Z'/%3E%3C/svg%3E">
+<style>
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:25px}body{margin:0;background:#08090b;color:#fafafa;font:16px Arial,Helvetica,sans-serif;--hot:#ff692e;--line:#ffffff22;--dim:#a6a8af}a,button{color:inherit;text-decoration:none;font:inherit;cursor:pointer}button{background:none;border:none;padding:0}a:hover,button:hover{color:var(--hot)}:focus-visible{outline:2px solid #ff996c;outline-offset:5px}svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}.wrap{width:87%;max-width:1390px;margin:auto}header,nav,.row,.brand,.btn,.label,.actions,footer,.scope{display:flex;align-items:center}header,footer,.row{justify-content:space-between}header{height:92px;position:relative;z-index:2;border-bottom:1px solid var(--line)}.brand{font-size:34px;font-weight:1000;letter-spacing:-2px;gap:10px}.brand svg{width:37px;height:42px;color:var(--hot)}nav{gap:38px;font-size:14px;color:#bbbcc2}nav a:first-child{color:white;position:relative}nav a:first-child:after{content:'';position:absolute;bottom:-12px;left:0;width:18px;height:2px;background:var(--hot)}.btn{justify-content:center;gap:11px;padding:0 21px;height:52px;font-size:15px;font-weight:600;border:1px solid #ffffff38;border-radius:8px;background:#101114a6;transition:.2s}.btn:hover{border-color:var(--hot);transform:translateY(-2px)}header .btn{height:41px;padding:0 15px;font-size:14px}.primary,.primary:hover{background:var(--hot);color:#100b08;border-color:transparent;box-shadow:0 4px 32px #ff60201e}.primary:hover{background:#ff8852}.hero{position:relative;isolation:isolate;overflow:hidden;margin-top:-92px;padding-top:92px;background:radial-gradient(ellipse at 74% 46%,#2b110990,transparent 46%)}.intro{position:relative;display:flex;align-items:center;min-height:clamp(565px,44vw,760px);padding:64px 0}.copy{position:relative;z-index:1;pointer-events:none}.copy a,.copy button{pointer-events:auto}.label,.mono,.scope{font:11px 'Courier New',monospace;letter-spacing:1.5px;text-transform:uppercase;font-weight:bold}.label{color:var(--hot);gap:12px}.label:before{content:'';height:2px;width:28px;background:currentColor}h1,h2,h3,p{margin:0}h1{font-size:clamp(66px,6.64vw,110px);line-height:.99;letter-spacing:-.071em;margin:27px 0 23px}em{color:var(--hot);font-style:normal}p{color:#b4b5bc;line-height:1.6}.copy p{font-size:clamp(17px,1.36vw,22px);max-width:26em}.actions{flex-wrap:wrap;gap:14px;margin-top:32px}.fine{display:flex;align-items:center;gap:10px;color:var(--dim);font-size:13px;margin-top:25px}.fine svg{width:15px}.dot{display:inline-block;width:6px;height:6px;background:var(--hot);box-shadow:0 0 11px #ff692eb0;border-radius:50%}.scene{position:absolute;inset:0 -8% 0 42%;z-index:0}.scene canvas{position:absolute;top:-10%;left:-19%;width:138%;height:120%;mask-image:linear-gradient(90deg,transparent,#000 25%),linear-gradient(transparent,#000 18% 82%,transparent);mask-composite:intersect}.scope{position:absolute;right:13%;bottom:7%;gap:10px;color:#ccc1bb;font-size:10px}.pause{width:34px;height:34px;border:1px solid #ffffff33;border-radius:50%;display:grid;place-items:center}.pause svg{width:14px}.monitor{position:relative;border:1px solid #ffffff25;border-radius:14px;background:linear-gradient(115deg,#141519dc,#0c0d10da);padding:22px 28px 26px}.monitor .row{padding-bottom:20px;border-bottom:1px solid var(--line)}.monitor .mono{display:flex;align-items:center;gap:11px;color:#d7d8db}.monitor .mono svg,.signal svg{color:var(--hot)}.tag{font:11px monospace;color:#ff9463;letter-spacing:1px;text-transform:uppercase}.signals{display:grid;grid-template-columns:repeat(3,1fr);margin-top:22px}.signal{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 2.6vw;border-right:1px solid var(--line)}.signal:first-child{padding-left:0}.signal:last-child{border:none;padding-right:0}.signal span{color:var(--dim);font-size:14px;white-space:nowrap}.signal strong{display:block;font-size:30px;letter-spacing:-1px;margin-top:6px;font-variant-numeric:tabular-nums}.signal canvas{width:49%;min-width:0;height:56px}.section{padding:105px 0;border-bottom:1px solid var(--line)}h2{font-size:clamp(37px,4.3vw,68px);letter-spacing:-.055em;margin:20px 0 35px}.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:4vw}.steps article{border-top:1px solid var(--line);padding-top:25px}.steps svg{width:28px;height:28px;color:var(--hot)}h3{font-size:23px;letter-spacing:-.04em;margin:20px 0 12px}.section p{max-width:620px}footer{padding:36px 0;font-size:14px;color:var(--dim)}.repo{display:flex;align-items:center;gap:8px}dialog{background:#121316;color:white;width:min(92%,580px);border:1px solid #ffffff33;padding:30px;border-radius:16px}dialog::backdrop{background:#000b;backdrop-filter:blur(8px)}dialog h2{font-size:34px;margin-bottom:12px}dialog p{font-size:15px}#next{width:100%;margin-top:22px}select{color:white;font:inherit;background:#202126;border:1px solid #ffffff35;border-radius:7px;padding:12px;width:100%;margin:20px 0}#trace{border-left:2px solid var(--hot);padding:6px 0 6px 20px;min-height:155px}#trace h3{margin-top:10px}#close{font-size:28px;width:36px}
+@media(max-width:950px){nav{gap:20px}.wrap{width:90%}.copy p{max-width:22em}.btn{font-size:14px;padding:0 15px}.scene{left:46%}.signal canvas{width:38%}.signal{padding:0 2vw}.intro{min-height:520px}h1{font-size:6.9vw}}
+@media(max-width:740px){nav{display:none}header{height:72px}.brand{font-size:29px}.brand svg{width:30px}header .btn{height:38px}.hero{padding-top:72px;margin-top:-72px}.intro{display:flex;flex-direction:column;align-items:stretch;padding:46px 0 0}.copy p{font-size:16px;max-width:420px}.copy{width:100%}h1{font-size:clamp(45px,12.6vw,76px);margin:21px 0 18px}.actions{margin-top:23px;gap:9px}.actions .btn{font-size:13px;height:46px;gap:7px;padding:0 12px}.fine{margin-top:16px;font-size:12px}.scene{position:relative;inset:auto;height:clamp(320px,90vw,460px);margin:-8px -5vw 0}.scene canvas{width:144%;left:-22%}.scope{right:6%;bottom:4%;font-size:9px}.label{font-size:10px}.signals,.steps{grid-template-columns:1fr;gap:22px}.monitor{padding:18px}.monitor .mono,.tag{font-size:10px;letter-spacing:1px}.signal{border:none;padding:0}.signal canvas{width:56%;height:44px}.signal strong{font-size:24px}.section{padding:65px 0}.steps article{padding-top:20px}.steps h3{margin-top:10px}dialog{padding:20px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+</style>
+</head>
+<body id="overview">
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+<symbol id="mark" viewBox="0 0 40 44"><path stroke="none" fill="currentColor" d="M1 7 20 0l19 7v6L20 6 7 11v10q0 10 13 17 11-7 12-16l-12-5-6 2v-6l6-2 19 7q0 17-19 26Q1 34 1 21ZM12 23l8-3 7 3q-1 6-7 10-7-5-8-10Z"/></symbol>
+<symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+<symbol id="external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+<symbol id="git" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 0C5.37 0 0 5.37 0 12c0 5.3 3.44 9.8 8.2 11.4.6.1.82-.26.82-.58v-2.23c-3.34.73-4.04-1.42-4.04-1.42-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.08 1.84 1.24 1.84 1.24 1.07 1.83 2.8 1.3 3.49 1 .11-.78.42-1.3.76-1.6-2.66-.3-5.46-1.34-5.46-5.94 0-1.3.46-2.38 1.24-3.22-.13-.3-.54-1.52.11-3.18 0 0 1.01-.32 3.3 1.23a11.6 11.6 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.65 1.66.24 2.88.12 3.18a4.66 4.66 0 0 1 1.23 3.22c0 4.62-2.8 5.63-5.48 5.93.43.37.81 1.1.81 2.22v3.29c0 .32.22.69.83.57A12 12 0 0 0 12 0"/></symbol>
+</svg>
+<header class="wrap"><a class="brand" href="#overview"><svg><use href="#mark"/></svg>403</a>
+<nav><a href="#overview">Overview</a><a href="#architecture">How it works</a><a href="#roadmap">Roadmap</a></nav>
+<a class="btn" href="https://github.com/Kshot3000/403"><svg><use href="#git"/></svg>GitHub<svg><use href="#external"/></svg></a></header>
+<main>
+<div class="hero"><div class="wrap intro">
+<div class="copy"><div class="label">AI endpoint security</div>
+<h1>Security that<br><em>stays local.</em></h1>
+<p>403 is an open-source security project for Windows. It’s designed to spot suspicious activity and explain it using AI that runs entirely on your PC.</p>
+<div class="actions"><button class="btn primary" id="demo"><svg viewBox="0 0 24 24"><path d="M6 4v16l13-8z" fill="currentColor"/></svg>Run simulation</button><a class="btn" href="#architecture">How it works<svg><use href="#arrow"/></svg></a></div>
+<div class="fine"><span class="dot"></span>In development &nbsp; / &nbsp; Windows 10 &amp; 11</div></div>
+<div class="scene"><canvas id="field" aria-hidden="true"></canvas><div class="scope"><button class="pause" id="pause" aria-label="Pause animation"><svg viewBox="0 0 20 20"><path stroke-width="3" d="M7 5v10M13 5v10"/></svg></button></div></div>
+</div>
+<section class="monitor wrap" aria-label="Simulated events in the last minute"><div class="row"><div class="mono"><svg viewBox="0 0 24 24"><path d="M1 12h6l3-9 4 18 3-9h6"/></svg>Event stream</div><span class="tag">Simulated · 60s</span></div>
+<div class="signals"><div class="signal"><div><span>Process events</span><strong>1,284</strong></div><canvas aria-hidden="true"></canvas></div><div class="signal"><div><span>File operations</span><strong>8,492</strong></div><canvas aria-hidden="true"></canvas></div><div class="signal"><div><span>Network events</span><strong>362</strong></div><canvas aria-hidden="true"></canvas></div></div></section></div>
+<section class="wrap section" id="architecture"><div class="label">How it works</div><h2>From activity to <em>answers.</em></h2>
+<div class="steps">
+<article><svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="6"/><path d="M12 8v5H5v3m7-3h7v3"/><rect x="2" y="16" width="6" height="6"/><rect x="16" y="16" width="6" height="6"/></svg><h3>Connect the events</h3><p>The planned Windows service links each process to the app that launched it. That gives a file change or network request a history you can follow.</p></article>
+<article><svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg><h3>Spot unusual patterns</h3><p>A lightweight model will compare activity with your PC’s usual behavior. A sudden burst of file changes could deserve a closer look.</p></article>
+<article><svg viewBox="0 0 24 24"><path d="M3 3h18v14H9l-6 5zM7 8h10M7 12h6"/></svg><h3>Explain the alert</h3><p>For flagged events, a second model will load on demand to explain what changed and suggest a next step. The design keeps that analysis on your device.</p></article>
+</div></section>
+<section class="wrap section" id="roadmap"><div class="label">Development roadmap</div><h2>Building the Windows service.</h2><p>The starter code, data formats and model training pipeline are available on GitHub. The first milestone is reliable event collection under normal desktop use. There’s no installable protection release yet.</p>
+<div class="actions"><a class="btn primary" href="https://github.com/Kshot3000/403/blob/main/ROADMAP_AND_MILESTONES.md">Full roadmap<svg><use href="#external"/></svg></a><a class="btn" href="https://github.com/Kshot3000/403/blob/main/ARCHITECTURE.md">Architecture<svg><use href="#external"/></svg></a></div></section>
+</main>
+<footer class="wrap"><a class="brand" href="#overview"><svg><use href="#mark"/></svg>403</a><a class="repo" href="https://github.com/Kshot3000/403">View source<svg><use href="#external"/></svg></a></footer>
+<dialog id="lab" aria-labelledby="title"><div class="row"><div class="label">Interactive demo</div><button id="close" aria-label="Close simulation">×</button></div>
+<h2 id="title">Trace an event</h2><p>These examples use fictional activity. This page can’t scan your PC or change any files.</p>
+<select aria-label="Scenario" id="scenario"><option>Unexpected file changes</option><option>Routine backup</option><option>Unusual app launch</option></select>
+<div id="trace" aria-live="polite"><div class="tag"></div><h3></h3><p></p></div><button id="next" class="btn primary"></button></dialog>
+<script>
+const $=s=>document.querySelector(s);
+const cases=[
+[['A folder changes rapidly','An unfamiliar app rewrites 86 documents in under three seconds. Several files now have a different extension.'],['A pattern worth checking','The burst is unusual for this app. It has no known backup history and the original documents are disappearing.'],['Review recommended','This could be unwanted encryption. Check which app started the changes and whether you expected it to run.']],
+[['Hundreds of files copied','A scheduled backup copies 420 files to an external drive. The original files remain in place.'],['The context matches','The same signed app runs at this time every evening. The destination and file types match earlier runs.'],['No alert in this example','The copy fits an established routine. The number of files alone doesn’t tell us if the activity is harmful.']],
+[['A document opens a shell','A document editor starts a command shell while opening a downloaded invoice.'],['An unusual parent process','On this example PC, the editor normally opens documents without launching other tools. The new process also requests a network connection.'],['Check the source','An unexpected tool launch deserves review. Verify who sent the document before allowing further activity.']]
+];
+let step=0;
+function showStep(){
+ const [heading,description]=cases[$('#scenario').selectedIndex][step];
+ $('#trace .tag').textContent=['01 / Windows events','02 / Behavioral analysis','03 / Local AI explanation'][step];
+ $('#trace h3').textContent=heading;$('#trace p').textContent=description;
+ $('#next').textContent=['Analyze behavior →','See explanation →','Replay scenario ↻'][step];
+}
+$('#demo').onclick=()=>{step=0;showStep();$('#lab').showModal()};
+$('#close').onclick=()=>$('#lab').close();
+$('#scenario').onchange=()=>{step=0;showStep()};
+$('#next').onclick=()=>{step=(step+1)%3;showStep()};
+
+const field=$('#field'),ctx=field.getContext('2d'),shell=document.createElement('canvas'),ink=shell.getContext('2d');
+const tau=2*Math.PI,cos=Math.cos,sin=Math.sin;
+let seed=403;
+function rand(){seed=(seed*16807)%2147483647;return seed/2147483647}
+function glow(c,x,y,r,color){
+ const g=c.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,color);g.addColorStop(1,'transparent');
+ c.fillStyle=g;c.fillRect(x-r,y-r,2*r,2*r);
+}
+// A convex shield traced in depth, from the rear rim to the raised face.
+shell.width=shell.height=1500;ink.setTransform(2.5,0,0,2.5,750,750);
+const guide=document.createElementNS('http://www.w3.org/2000/svg','path');
+guide.setAttribute('d','M0 -218 C62 -181 115 -167 181 -154 L178 -28 C176 92 102 166 0 223 C-102 166 -176 92 -178 -28 L-181 -154 C-115 -167 -62 -181 0 -218Z');
+const count=530,lengthOfPath=guide.getTotalLength();
+const rim=Array.from({length:count},(_,i)=>guide.getPointAtLength(i/count*lengthOfPath));
+function pose(x,y,z){
+ const k=1/(1+x*.00061);
+ return [(x*.88-z*.45+19)*k,(y+x*.09-z*.08)*k];
+}
+ink.globalCompositeOperation='lighter';
+for(let layer=0;layer<147;layer++){
+ const edge=layer<24,r=edge?1:1-(layer-24)/125,z=edge?layer*1.36:33+68*(1-r*r);
+ const bright=[0,20,23,24,26,34,35,39,48].includes(layer);
+ const line=new Path2D();
+ for(let i=0;i<count;i++){
+  const p=rim[i],x=p.x*r,y=p.y*r;
+  const wave=sin(6*r+p.y*.032+p.x*.016)*sin(Math.PI*r);
+  const [a,b]=pose(x,y,z+wave*21);
+  if(i===0)line.moveTo(a,b);else line.lineTo(a,b);
+  if(rand()<.58*r+.12){
+   const size=rand()**4*1.65+.36;
+   ink.fillStyle='rgba(255,'+Math.floor(64+rand()*76)+',22,'+(rand()*(bright?.92:.52))+')';
+   ink.fillRect(a+rand()*2,b+rand()*2,size,size);
+  }
+ }
+ line.closePath();
+ ink.lineWidth=bright?1.25:.52;
+ ink.strokeStyle=bright?'#ff772ba6':edge?'#ff4f101c':'#fc490e29';
+ if(bright){ink.shadowColor='#ff4b09';ink.shadowBlur=24}
+ ink.stroke(line);ink.shadowBlur=0;
+}
+for(let i=0;i<9000;i++){
+ const p=rim[Math.floor(rand()*count)],d=rand()**3*29;
+ const [x,y]=pose(p.x+sin(i)*d,p.y+cos(i)*d,rand()*34);
+ ink.fillStyle='rgba(255,90,22,'+rand()*.8+')';const w=rand()**5*2+.38;ink.fillRect(x,y,w,w);
+}
+for(const [x,y] of [[0,-218],[-181,-154],[181,-154],[0,223],[-157,55]]){
+ const [a,b]=pose(x,y,33);glow(ink,a,b,62,'#ff4309a0');glow(ink,a,b,14,'#ffca8a');
+}
+ink.globalCompositeOperation='source-over';
+ink.save();ink.translate(-26,-13);ink.transform(.93,.09,-.01,1,0,0);
+const key=new Path2D('M-14 4 A34 34 0 1 1 14 4 L24 62 H-24Z');
+ink.shadowColor='#ff6b16';ink.shadowBlur=45;ink.strokeStyle='#ff9b58';ink.lineWidth=2;ink.stroke(key);ink.fillStyle='#130b09';ink.fill(key);ink.restore();
+const dust=Array.from({length:1650},()=>[rand()*1200-600,rand()*800-400,rand()**5*1.9+.29,rand()*tau]);
+let time=0,px=0,py=0,tx=0,ty=0,scale;
+function size(){
+ const d=Math.min(devicePixelRatio,2);field.width=field.clientWidth*d;field.height=field.clientHeight*d;
+ scale=Math.min(field.height/774,field.width/688);draw();
+}
+function draw(){
+ const c=ctx,t=time;
+ c.setTransform(scale,0,0,scale,field.width/2,field.height/2);
+ c.clearRect(-1500,-600,3000,1200);
+ px+=(tx-px)*.08;py+=(ty-py)*.08;
+ c.translate(px*8,py*6);
+ glow(c,0,0,350,'#ff4b072b');
+ c.lineWidth=.65;
+ for(let j=0;j<3;j++){
+  c.beginPath();c.arc(0,0,268+j*11,0,tau);c.strokeStyle=['#f2773529','#ef82424a','#ff80401c'][j];
+  c.setLineDash(j===1?[1,7]:[]);c.stroke();
+ }
+ c.setLineDash([]);
+ for(let i=0;i<144;i++){
+  c.save();c.rotate(i*tau/144+t*.014);c.fillStyle=i%12?'#f28d493d':'#ff9749b0';c.fillRect(268,0,i%12?4:14,1);c.restore();
+ }
+ for(const [x,y,s,f] of dust){
+  const a=x+sin(t*.3+f)*18,b=y+cos(t*.4+f)*15;
+  c.fillStyle='rgba(255,112,45,'+(.47+.37*sin(f+t))+')';c.fillRect(a,b,s,s);
+  if(s>1.9)glow(c,a,b,7,'#ff5d1450');
+ }
+ // Sweeping data filaments behind the shield.
+ for(let j=0;j<38;j++){
+  c.beginPath();
+  for(let x=-720;x<=720;x+=7){
+   const y=44+sin(x*.007+t*.37+j*.023)*68+sin(x*.012-t*.45+j*.04)*28+(j-19)*(1.7+sin(x*.009+t*.35));
+   c.lineTo(x,y);
+  }
+  c.strokeStyle=j%6?'#ff511118':'#ff7f343f';c.stroke();
+ }
+ c.save();c.translate(11+px*10,5*sin(t*1.05)+py*8);c.rotate(.018*sin(t*.55)+px*.04);c.scale(1+.042*sin(t*.72)+px*.05,1);
+ c.drawImage(shell,-300,-300,600,600);c.restore();
+ for(let j=0;j<2;j++){
+  c.save();c.rotate(-.4+j*.68);
+  c.beginPath();c.ellipse(0,0,355+j*26,95+j*13,0,0,Math.PI);c.strokeStyle='#ff89482e';c.stroke();
+  for(let i=0;i<125;i++){
+   const f=(i*.93+t*.35+j)%tau;if(f>Math.PI)continue;
+   const x=cos(f)*(355+j*26),y=sin(f)*(95+j*13);
+   c.fillStyle='#ffa568';c.fillRect(x,y,1.35,1.35);
+   if(i%48===0){glow(c,x,y,19,'#ff5809');c.fillStyle='white';c.fillRect(x-2,y-2,4,4)}
+  }c.restore();
+ }
+}
+const charts=[...document.querySelectorAll('.signal canvas')].map((el,i)=>{
+ el.width=480;el.height=140;
+ return {el,i,data:Array.from({length:90},()=>rand()**5*100+rand()*22)};
+});
+function graph(advance){
+ for(const {el,i,data} of charts){
+  if(advance){data.shift();data.push(rand()**5*100+rand()*22)}
+  const c=el.getContext('2d');c.clearRect(0,0,480,140);
+  c.beginPath();data.forEach((v,n)=>c.lineTo(n*480/89,128-v));c.lineWidth=3;c.strokeStyle='#ff793d';c.stroke();
+  const g=c.createLinearGradient(0,0,0,140);g.addColorStop(0,'#ff692e90');g.addColorStop(1,'#ff692e04');
+  c.lineTo(480,140);c.lineTo(0,140);c.fillStyle=g;c.fill();
+  el.previousElementSibling.querySelector('strong').textContent=([1284,8492,362][i]+Math.round(data.reduce((a,b)=>a+b,0)/8-310)).toLocaleString('en-US');
+ }
+}
+let paused=matchMedia('(prefers-reduced-motion: reduce)').matches,last=0,tick=0;
+function frame(now){
+ if(paused)return;
+ if(now-last>32){
+  time+=Math.min(now-last,70)/1000;last=now;draw();
+  if(now-tick>650){tick=now;graph(true)}
+ }
+ requestAnimationFrame(frame);
+}
+function playback(){
+ $('#pause').setAttribute('aria-label',paused?'Play animation':'Pause animation');
+ $('#pause path').setAttribute('d',paused?'M6 4v12l10-6z':'M7 5v10M13 5v10');
+ if(!paused)requestAnimationFrame(frame);
+}
+$('#pause').onclick=()=>{paused=!paused;playback()};
+field.onpointermove=e=>{const b=field.getBoundingClientRect();tx=(e.clientX-b.left)/b.width*2-1;ty=(e.clientY-b.top)/b.height*2-1};
+field.onpointerleave=()=>{tx=ty=0};
+window.addEventListener('resize',size);size();graph(false);playback();
+</script>
+</body></html>
