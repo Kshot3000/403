@@ -5,6 +5,7 @@
 pub mod authenticode;
 pub mod ingress;
 pub mod kernel_process;
+pub mod session;
 
 use crate::{ingest_event, BaselineStore, SharedProcessTreeGraph};
 use anyhow::{bail, ensure, Result};
