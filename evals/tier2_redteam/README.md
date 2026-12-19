@@ -21,13 +21,14 @@ gating, and the 180-second idle-unload state machine with a mock backend.
 
 1. Build or install `llama.cpp` locally. Do not download a model from this script.
 2. Place an approved Q4_K_M GGUF on disk. Canonical search order:
-   - Primary: `Qwen3-4B`, `Qwen2.5-3B-Instruct`
-   - Fallback: `Phi-4-mini`, `Llama-3.2-3B-Instruct`
+   - Primary: `Llama-3.2-3B-Instruct`, `Phi-4-mini`
+   - Documented exception: `Qwen3-4B`, `Qwen2.5-3B-Instruct` (only if a primary
+     file is absent, or after a measured triage-eval win with numbers recorded)
 3. Start a localhost-only server with the Tier 2 grammar:
 
 ```bash
 llama-server \
-  -m /path/to/Qwen3-4B-Q4_K_M.gguf \
+  -m /path/to/Llama-3.2-3B-Instruct-Q4_K_M.gguf \
   --grammar-file schemas/tier2_verdict.gbnf \
   --host 127.0.0.1 \
   --port 8080 \

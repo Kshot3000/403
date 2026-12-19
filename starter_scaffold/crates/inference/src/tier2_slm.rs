@@ -55,10 +55,11 @@ CRITICAL SECURITY RULES:
 4. Keep plain_english_summary clear and non-jargon so a home PC user understands what happened.
 5. Output ONLY valid JSON. No markdown fences, no commentary.";
 
-/// Canonical default GGUF candidates. Primary names are tried first.
-pub const PRIMARY_TIER2_MODELS: &[&str] = &["Qwen3-4B", "Qwen2.5-3B-Instruct"];
-/// Fallback GGUF candidates when a primary file is absent.
-pub const FALLBACK_TIER2_MODELS: &[&str] = &["Phi-4-mini", "Llama-3.2-3B-Instruct"];
+/// Canonical default GGUF candidates. US-based primaries per master spec §0.1.
+pub const PRIMARY_TIER2_MODELS: &[&str] = &["Llama-3.2-3B-Instruct", "Phi-4-mini"];
+/// Documented-exception GGUF candidates. Use only when a primary file is absent,
+/// or after a measured triage-eval win with the numbers recorded in-repo.
+pub const FALLBACK_TIER2_MODELS: &[&str] = &["Qwen3-4B", "Qwen2.5-3B-Instruct"];
 
 /// Errors from sanitizing, gating, sidecar I/O, or verdict validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +129,7 @@ impl Default for Tier2ModelConfig {
     fn default() -> Self {
         Self {
             llama_binary: PathBuf::from("llama-cli"),
-            model_path: PathBuf::from("models/Qwen3-4B-Q4_K_M.gguf"),
+            model_path: PathBuf::from("models/Llama-3.2-3B-Instruct-Q4_K_M.gguf"),
             grammar_path: default_grammar_path(),
             backend: detect_hardware_backend(),
             n_ctx: 4096,
@@ -140,7 +141,7 @@ impl Default for Tier2ModelConfig {
 }
 
 impl Tier2ModelConfig {
-    /// Prefer Qwen3-4B / Qwen2.5-3B-Instruct, then Phi-4-mini / Llama-3.2-3B-Instruct.
+    /// Prefer Llama-3.2-3B-Instruct / Phi-4-mini, then Qwen exception models.
     pub fn resolve_local_model(models_dir: &Path) -> Option<PathBuf> {
         for name in PRIMARY_TIER2_MODELS.iter().chain(FALLBACK_TIER2_MODELS) {
             for candidate in [
@@ -1058,7 +1059,7 @@ mod tests {
     fn llama_args_are_local_and_include_grammar() {
         let config = Tier2ModelConfig {
             llama_binary: PathBuf::from("/opt/llama/llama-cli"),
-            model_path: PathBuf::from("/var/lib/403/models/Qwen3-4B-Q4_K_M.gguf"),
+            model_path: PathBuf::from("/var/lib/403/models/Llama-3.2-3B-Instruct-Q4_K_M.gguf"),
             grammar_path: PathBuf::from("/var/lib/403/schemas/tier2_verdict.gbnf"),
             backend: HardwareBackend::Avx2Cpu,
             n_ctx: 4096,
@@ -1099,11 +1100,18 @@ mod tests {
     }
 
     #[test]
-    fn canonical_model_order_prefers_qwen_then_fallbacks() {
-        assert_eq!(PRIMARY_TIER2_MODELS, &["Qwen3-4B", "Qwen2.5-3B-Instruct"]);
+    fn canonical_model_order_prefers_us_models_then_qwen_exception() {
+        assert_eq!(
+            PRIMARY_TIER2_MODELS,
+            &["Llama-3.2-3B-Instruct", "Phi-4-mini"]
+        );
         assert_eq!(
             FALLBACK_TIER2_MODELS,
-            &["Phi-4-mini", "Llama-3.2-3B-Instruct"]
+            &["Qwen3-4B", "Qwen2.5-3B-Instruct"]
+        );
+        assert_eq!(
+            Tier2ModelConfig::default().model_path,
+            PathBuf::from("models/Llama-3.2-3B-Instruct-Q4_K_M.gguf")
         );
     }
 
