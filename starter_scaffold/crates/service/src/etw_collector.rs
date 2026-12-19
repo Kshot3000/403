@@ -1,6 +1,9 @@
 //! Process lifecycle normalization shared by the offline replay and a future
 //! Windows provider. No platform produces live events in this build.
 
+pub mod ingress;
+pub mod kernel_process;
+
 use crate::{ingest_event, BaselineStore, SharedProcessTreeGraph};
 use anyhow::{bail, ensure, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -127,6 +130,7 @@ pub async fn self_test() -> Result<()> {
     let store = BaselineStore::open_in_memory()?;
     let (tx, mut rx) = mpsc::channel(1);
     let t = DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000);
+    let (input, worker, stats) = ingress::channel();
     let child_start = t + Duration::seconds(1);
     let parent = fixture(100, 0, "DemoEditor.exe");
     let child = fixture(200, 100, "DemoViewer.exe");
@@ -144,20 +148,43 @@ pub async fn self_test() -> Result<()> {
     ] {
         let at = t + Duration::seconds(offset);
         ensure!(
-            forward_lifecycle(&tree, &tx, kind, at, process).await?,
-            "Rejected fixture"
-        );
-        let event = rx.try_recv()?;
-        let (name, count, entropy) =
-            tree.with_graph_mut(|g| g.guardrail_context(event.process.pid, event.process.ppid, at));
-        let decision = ingest_event(&store, &event, name, count, entropy, false, at)?;
-        ensure!(!decision.triggered(), "Unexpected alert on benign fixture");
-        let expected = if offset == 1 || offset == 2 { 2 } else { 1 };
-        ensure!(
-            event.process.lineage.len() == expected,
-            "Unexpected process lineage"
+            input.submit(kind, at, process) == ingress::Submit::Queued,
+            "Fixture queue rejected input"
         );
     }
+    drop(input);
+    let graph = &tree;
+    let forward = async move { worker.run(graph, &tx).await };
+    let consume = async {
+        for offset in 0..4 {
+            let at = t + Duration::seconds(offset);
+            let event = rx
+                .recv()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("Missing fixture"))?;
+            ensure!(event.timestamp_utc == at, "Fixture events out of order");
+            let (name, count, entropy) = tree
+                .with_graph_mut(|g| g.guardrail_context(event.process.pid, event.process.ppid, at));
+            let decision = ingest_event(&store, &event, name, count, entropy, false, at)?;
+            ensure!(!decision.triggered(), "Unexpected alert on benign fixture");
+            let expected = if offset == 1 || offset == 2 { 2 } else { 1 };
+            ensure!(
+                event.process.lineage.len() == expected,
+                "Unexpected process lineage"
+            );
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::try_join!(forward, consume)?;
+    let expected = ingress::Counts {
+        submitted: 2,
+        forwarded: 2,
+        ..Default::default()
+    };
+    ensure!(
+        stats.starts() == expected && stats.stops() == expected,
+        "Incomplete lifecycle accounting"
+    );
     tree.with_graph_mut(|g| g.prune(t + Duration::seconds(64)));
     ensure!(
         tree.with_graph(|g| g.is_empty()),
