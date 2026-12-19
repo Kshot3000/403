@@ -4,8 +4,8 @@
 //! which always marks an immediate `SuspendProcessTree` override before Tier 2.
 
 use common::{
-    is_protected_containment_target, is_protected_os_process, shannon_entropy, ContainmentAction,
-    ProcessInfo,
+    is_lolbin_image, is_office_or_browser_image, is_protected_containment_target,
+    is_protected_os_process, shannon_entropy, ContainmentAction, ProcessInfo,
 };
 
 /// Command-line Shannon entropy threshold for encoded PowerShell.
@@ -17,22 +17,12 @@ pub const RANSOMWARE_ENTROPY_THRESHOLD: f32 = 7.2;
 /// Burst window used by the ransomware fast-path.
 pub const RANSOMWARE_WINDOW_SECS: i64 = 3;
 
-const OFFICE_OR_BROWSER_PARENTS: &[&str] = &[
-    "winword.exe",
-    "excel.exe",
-    "powerpnt.exe",
-    "outlook.exe",
-    "onenote.exe",
-    "mspub.exe",
-    "chrome.exe",
-    "msedge.exe",
-    "firefox.exe",
-    "iexplore.exe",
-    "brave.exe",
-    "opera.exe",
-];
-
-const LOLBIN_CHILDREN: &[&str] = &["powershell.exe", "cmd.exe", "wscript.exe", "mshta.exe"];
+// Rule 1's parent/child image sets are common's canonical
+// `OFFICE_OR_BROWSER_IMAGE_NAMES` / `LOLBIN_IMAGE_NAMES`, shared with the
+// Tier 1 extractor. This module previously kept private copies that had
+// drifted: the parents missed `msaccess.exe`/`visio.exe` and the children
+// missed `pwsh.exe`/`cscript.exe`/`rundll32.exe`/`certutil.exe`, so those
+// spawns scored in Tier 1 but never fired this deterministic rule.
 
 /// One guardrail rule identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,17 +233,11 @@ fn rule_credential_access(observation: &GuardrailObservation) -> Option<Guardrai
 }
 
 pub fn is_office_or_browser(name_or_path: &str) -> bool {
-    let name = file_name(name_or_path);
-    OFFICE_OR_BROWSER_PARENTS
-        .iter()
-        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+    is_office_or_browser_image(name_or_path)
 }
 
 pub fn is_lolbin_child(name_or_path: &str) -> bool {
-    let name = file_name(name_or_path);
-    LOLBIN_CHILDREN
-        .iter()
-        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+    is_lolbin_image(name_or_path)
 }
 
 pub fn is_powershell(name_or_path: &str) -> bool {
@@ -360,6 +344,31 @@ mod tests {
         assert!(decision.triggered());
         assert_eq!(decision.action, ContainmentAction::LogOnly);
         assert!(!decision.fast_path_override);
+    }
+
+    #[test]
+    fn rule1_covers_every_canonical_parent_and_lolbin_child() {
+        // Regression for the set drift fixed by moving both lists to
+        // common: msaccess.exe/visio.exe parents and pwsh/cscript/
+        // rundll32/certutil children previously never fired rule 1.
+        for parent in common::OFFICE_OR_BROWSER_IMAGE_NAMES {
+            for child in common::LOLBIN_IMAGE_NAMES {
+                let mut obs = observation(process(
+                    child,
+                    r"C:\Windows\System32\child.exe",
+                    Some(child),
+                    true,
+                ));
+                obs.parent_image_name = Some(parent.to_string());
+                assert!(
+                    evaluate(&obs, false)
+                        .hits
+                        .iter()
+                        .any(|hit| hit.rule == GuardrailRule::OfficeBrowserLolbinSpawn),
+                    "expected rule 1 for {parent} -> {child}"
+                );
+            }
+        }
     }
 
     #[test]
