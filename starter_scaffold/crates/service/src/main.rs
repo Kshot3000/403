@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use common::{BASELINE_DB_PATH, SERVICE_NAME};
 use service::{
     ingest_event, start_etw_pipeline, start_ipc_server, BaselineStore, SharedBaselineStore,
@@ -46,13 +46,8 @@ async fn main() -> anyhow::Result<()> {
 
     while let Some(event) = rx.recv().await {
         let now = Utc::now();
-        let parent_image_name = tree.with_graph(|graph| {
-            graph
-                .get(event.process.ppid)
-                .map(|node| node.image_name.clone())
-        });
-        let (mutation_count_3s, avg_entropy_3s) = tree.with_graph_mut(|graph| {
-            graph.file_mutations_in(event.process.pid, now, Duration::seconds(3))
+        let (parent_image_name, mutation_count_3s, avg_entropy_3s) = tree.with_graph_mut(|graph| {
+            graph.guardrail_context(event.process.pid, event.process.ppid, event.timestamp_utc)
         });
 
         let decision = {
