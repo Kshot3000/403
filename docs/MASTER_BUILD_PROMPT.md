@@ -7,6 +7,31 @@ IPC pipe name: `\\.\pipe\403Ipc`, not the starter kit's `LocalAISecurityIpc`).
 403 is a 100% offline, local-first AI Endpoint Detection & Response (EDR) application
 for consumer Windows 10/11 PCs.
 
+## 0. Product Positioning (Kyle, 2026-12-18)
+**403 is to consumer security what Norton 360 / McAfee are — a complete, all-in-one,
+set-and-forget protection suite for ordinary PC users — except every detection and
+triage decision is made by AI models running locally on the PC instead of cloud
+signatures and cloud reputation lookups.** The suite experience consumers already
+understand is the bar; local AI is the engine and the differentiator.
+
+Suite-parity expectations (the experience, not the branding — never copy Norton/McAfee
+names, trade dress, or assets):
+- One dashboard, one tray icon, one plain-language protection status at all times
+  (Protected / At Risk / Action Required).
+- Real-time protection always on, plus on-demand and scheduled scans
+  (quick / full / custom) driven by the local models and behavioral engine.
+- Quarantine with one-click restore, firewall controls, and an alert history whose
+  explanations a non-technical user can understand (Tier 2 plain-English summaries
+  are the headline feature here).
+- Set-and-forget operation inside the resource budgets in §2 — a consumer suite that
+  slows the PC down has failed, however good its detection is.
+- Model/component updates are explicit, user-approved downloads; protection itself
+  never depends on them and works fully offline. No cloud reputation lookups, no
+  telemetry leaving the PC, no account required to be protected.
+- Non-goals for v1 unless Kyle directs otherwise: VPN, password manager, cloud
+  backup, and identity-theft bundles (the paid add-on sprawl of the incumbent
+  suites is part of what 403 is *not*).
+
 ## 1. Project Identity & System Identifiers
 - **Product Name:** 403 (Local AI Endpoint Defense)
 - **Repository:** `Kshot3000/403`
