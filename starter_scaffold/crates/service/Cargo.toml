@@ -34,3 +34,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Security_WinTrust", "Win3
 # Exercise the actual WinTrust request layout with a fake provider on Linux.
 [target.'cfg(not(windows))'.dev-dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Security_WinTrust", "Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+jsonschema.workspace = true
