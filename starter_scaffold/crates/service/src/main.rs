@@ -9,6 +9,17 @@ use tokio::sync::mpsc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(arg) = args.next() {
+        anyhow::ensure!(
+            arg == "--self-test" && args.next().is_none(),
+            "Usage: 403d [--self-test]"
+        );
+        service::etw_collector::self_test().await?;
+        println!("Synthetic self-test passed: 4 lifecycle events, in-memory baseline, no live monitoring.");
+        return Ok(());
+    }
+    service::etw_collector::require_live_collector()?;
     tracing_subscriber::fmt::init();
     tracing::info!(service = SERVICE_NAME, "{SERVICE_NAME} booting...");
 
@@ -37,11 +48,7 @@ async fn main() -> anyhow::Result<()> {
 
     let collector_handle = tokio::spawn({
         let tree = Arc::clone(&tree);
-        async move {
-            if let Err(e) = start_etw_pipeline(tree, tx).await {
-                tracing::error!("ETW pipeline error: {e:?}");
-            }
-        }
+        async move { start_etw_pipeline(tree, tx).await }
     });
 
     while let Some(event) = rx.recv().await {
@@ -80,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
         // 3. If score >= 0.65 -> dispatch to Tier 2 SLM + Containment Engine
     }
 
-    collector_handle.await?;
+    collector_handle.await??;
     Ok(())
 }
 
