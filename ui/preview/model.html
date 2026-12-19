@@ -8,7 +8,9 @@
 <title>403 | Local model</title>
 <link rel="stylesheet" href="console.css">
 <link rel="stylesheet" href="model.css">
+<link rel="stylesheet" href="tier1-status.css">
 <script src="model.js" defer></script>
+<script src="tier1-status.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to model check</a>
@@ -51,6 +53,14 @@
       </ul>
     </aside>
   </div>
+  <section class="panel tier1-probe" aria-labelledby="probe-title">
+    <div class="panel-head"><p class="eyebrow">03 / OFFLINE DIAGNOSTIC</p><h2 id="probe-title">Tier 1 model-load receipt</h2></div>
+    <p id="probe-scope">Import a receipt from a separate local test. This is not live service status and never indicates protection is active.</p>
+    <label for="probe-file" class="probe-label">Choose a Tier 1 receipt</label>
+    <input type="file" id="probe-file" accept=".json,application/json" aria-describedby="probe-scope">
+    <p id="probe-result" class="model-result" role="status">No receipt selected. Running model status is unknown.</p>
+    <button id="probe-clear" class="clear" type="button" disabled>Clear receipt</button>
+  </section>
 </main>
 <footer><span>403 / Local-first endpoint security</span><span>Development preview · Header inspection only</span></footer>
 </body>
