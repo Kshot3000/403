@@ -3,6 +3,9 @@
 //! Layout reference (ProcessStartArgs, ProcessRundownArgs_V1, ProcessStopArgs):
 //! https://github.com/repnz/etw-providers-docs/blob/d5f68e8acda5da154ab44e405b610dd8c2ba1164/Manifests-Win10-18990/Microsoft-Windows-Kernel-Process.xml
 
+#[cfg(any(windows, test))]
+mod binding;
+
 use super::{
     ingress::{Ingress, Submit},
     Lifecycle, GUID_KERNEL_PROCESS,
@@ -252,7 +255,17 @@ impl ProcessPairs {
         if instance != evidence.instance || image_path != evidence.image_path {
             return Err(Error::Mismatch);
         }
-        let is_signed = match evidence.signature {
+        self.admit_start(instance, parent_pid, image_path, evidence.signature)
+    }
+
+    fn admit_start(
+        &mut self,
+        instance: Instance,
+        parent_pid: u32,
+        image_path: String,
+        signature: Signature,
+    ) -> Result<Submit, Error> {
+        let is_signed = match signature {
             Signature::Verified => true,
             Signature::Unsigned => false,
             Signature::Unknown => return Err(Error::Unverified),
