@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 pub mod identifiers;
 pub mod ipc;
+pub mod status_client;
 
 pub use identifiers::{
     is_protected_os_process, BASELINE_DB_PATH, FIREWALL_RULE_PREFIX, IPC_PIPE_NAME,
