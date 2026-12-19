@@ -9,6 +9,19 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod identifiers;
+pub mod ipc;
+
+pub use identifiers::{
+    is_protected_os_process, BASELINE_DB_PATH, FIREWALL_RULE_PREFIX, IPC_PIPE_NAME,
+    LEARNING_MODE_DAYS, PROTECTED_OS_PROCESSES, QUARANTINE_VAULT_DIR, SERVICE_BINARY, SERVICE_NAME,
+    UI_BINARY,
+};
+pub use ipc::{
+    read_frame, write_frame, AlertRecord, IpcRequest, IpcResponse, QuarantineRecord,
+    IPC_MAX_FRAME_BYTES,
+};
+
 /// Number of floats in the Tier 1 ONNX input vector.
 pub const TIER1_FEATURE_COUNT: usize = 20;
 
@@ -237,9 +250,7 @@ impl Tier2TriageVerdict {
         }
         for (idx, indicator) in self.key_indicators.iter().enumerate() {
             if indicator.chars().count() > 120 {
-                return Err(format!(
-                    "key_indicators[{idx}] exceeds 120 characters"
-                ));
+                return Err(format!("key_indicators[{idx}] exceeds 120 characters"));
             }
         }
         Ok(())
@@ -334,7 +345,8 @@ mod tests {
             confidence: 0.91,
             mitre_tactic: MitreTactic::ImpactRansomware,
             recommended_action: ContainmentAction::SuspendProcessTree,
-            plain_english_summary: "A process wrote many high-entropy files in a few seconds.".to_string(),
+            plain_english_summary: "A process wrote many high-entropy files in a few seconds."
+                .to_string(),
             key_indicators: vec![
                 "high-entropy writes".to_string(),
                 "unsigned binary".to_string(),
