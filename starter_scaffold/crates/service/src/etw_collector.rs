@@ -2,6 +2,7 @@
 //! Windows provider. No platform produces live events in this build.
 
 pub mod ingress;
+pub mod kernel_process;
 
 use crate::{ingest_event, BaselineStore, SharedProcessTreeGraph};
 use anyhow::{bail, ensure, Result};
