@@ -1,6 +1,8 @@
 //! Process lifecycle normalization shared by the offline replay and a future
 //! Windows provider. No platform produces live events in this build.
 
+#[cfg(any(windows, test))]
+pub mod authenticode;
 pub mod ingress;
 pub mod kernel_process;
 
