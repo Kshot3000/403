@@ -32,6 +32,27 @@ names, trade dress, or assets):
   backup, and identity-theft bundles (the paid add-on sprawl of the incumbent
   suites is part of what 403 is *not*).
 
+## 0.1 US-Based Open-Source Preference (Kyle, 2026-12-18)
+**Prefer United States–based open-source models and tools wherever a comparable
+option exists.** This is a preference, not an absolute ban: a non-US component may
+be used only when there is no comparable US-based alternative, or it measurably
+outperforms the US option — and the reason must be documented in the repo where the
+choice is made.
+
+Applied to the current stack:
+- **Tier 2 models — US first:** Llama-3.2-3B-Instruct (Meta, USA) and Phi-4-mini
+  (Microsoft, USA) are now the **primary** Tier 2 models. Qwen3-4B /
+  Qwen2.5-3B-Instruct (Alibaba, China) are demoted to documented-exception status:
+  use them only if they measurably beat the US models on the triage eval suite,
+  with the numbers recorded.
+- **Already US-based, keep:** ONNX Runtime and LightGBM (Microsoft), PyRIT
+  (Microsoft), Sysmon (Microsoft), Garak (NVIDIA), Atomic Red Team (Red Canary),
+  OSQuery (Meta), Promptfoo, Guardrails AI.
+- **Non-US exceptions already in the stack (no comparable US equivalent — kept and
+  flagged, not hidden):** llama.cpp (community project originated in Bulgaria),
+  scikit-learn (originated in France), ferrisetw. If a comparable US-based
+  alternative emerges, evaluate it first.
+
 ## 1. Project Identity & System Identifiers
 - **Product Name:** 403 (Local AI Endpoint Defense)
 - **Repository:** `Kshot3000/403`
@@ -71,7 +92,7 @@ names, trade dress, or assets):
 
 ### Tier 2: Local SLM Inference & Models
 - **llama.cpp** (Primary) — quantized GGUF models with Vulkan/DirectML auto-detection, AVX2 CPU fallback, native `--grammar-file` GBNF enforcement. *(Optional prototyping/Rust-native alternatives: **Kinetic** or **LocalAI**.)*
-- **Open-Weight Models (3B–4B `Q4_K_M`, ~2–2.5 GB):** **Qwen3-4B** / **Qwen2.5-3B-Instruct** primary; **Phi-4-mini** and **Llama-3.2-3B-Instruct** as supported fallbacks.
+- **Open-Weight Models (3B–4B `Q4_K_M`, ~2–2.5 GB):** **Llama-3.2-3B-Instruct** (Meta, USA) and **Phi-4-mini** (Microsoft, USA) primary per the §0.1 US-based preference; **Qwen3-4B** / **Qwen2.5-3B-Instruct** only as a documented, measured exception (see §0.1).
 
 ### AI Red-Teaming & Prompt-Injection Hardening
 - **Promptfoo** — local CLI and CI test runner for automated prompt-injection and structured-output regression testing.
