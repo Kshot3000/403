@@ -71,8 +71,24 @@ fn verify_member(
     status == 0 && close == 0
 }
 
+// WinTrust and catalog hashing share a dedicated handle. Never assume
+// that the embedded check left its cursor at the beginning of the file.
+fn from_start<S: std::io::Seek>(stream: &mut S, inspect: impl FnOnce(&mut S) -> bool) -> bool {
+    use std::io::SeekFrom;
+    let Ok(saved) = stream.stream_position() else {
+        return false;
+    };
+    let accepted = stream.rewind().is_ok() && inspect(stream);
+    matches!(stream.seek(SeekFrom::Start(saved)), Ok(pos) if pos == saved) && accepted
+}
+
 #[cfg(windows)]
-pub(super) fn lookup(file: &std::fs::File, member: &[u16]) -> bool {
+pub(super) fn lookup(mut file: &std::fs::File, member: &[u16]) -> bool {
+    from_start(&mut file, |image| lookup_at_start(image, member))
+}
+
+#[cfg(windows)]
+fn lookup_at_start(file: &std::fs::File, member: &[u16]) -> bool {
     use std::{os::windows::io::AsRawHandle, ptr};
     use windows_sys::Win32::{
         Security::Cryptography::{Catalog::*, BCRYPT_SHA256_ALGORITHM},
@@ -143,6 +159,51 @@ pub(super) fn lookup(file: &std::fs::File, member: &[u16]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_restores_cursor_after_both_outcomes() {
+        use std::io::{Cursor, Read};
+        for accepted in [true, false] {
+            let mut image = Cursor::new(b"fixture");
+            image.set_position(5);
+            assert_eq!(
+                from_start(&mut image, |reader| {
+                    let mut first = [0; 2];
+                    reader.read_exact(&mut first).unwrap();
+                    assert_eq!(first, *b"fi");
+                    accepted
+                }),
+                accepted
+            );
+            assert_eq!(image.position(), 5);
+        }
+    }
+
+    #[test]
+    fn failed_seek_cannot_verify_a_member() {
+        use std::io::{self, Seek, SeekFrom};
+        struct Fault(usize);
+        impl Seek for Fault {
+            fn seek(&mut self, origin: SeekFrom) -> io::Result<u64> {
+                self.0 = self.0.saturating_sub(1);
+                if self.0 == 0 {
+                    return Err(io::Error::other("synthetic seek error"));
+                }
+                Ok(match origin {
+                    SeekFrom::Start(n) => n,
+                    _ => 5,
+                })
+            }
+        }
+        for step in 1..=3 {
+            let mut called = false;
+            assert!(!from_start(&mut Fault(step), |_| {
+                called = true;
+                true
+            }));
+            assert_eq!(called, step == 3);
+        }
+    }
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
