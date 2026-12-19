@@ -1025,6 +1025,8 @@ dependencies = [
  "anyhow",
  "chrono",
  "common",
+ "containment",
+ "inference",
  "jsonschema",
  "rusqlite",
  "serde",

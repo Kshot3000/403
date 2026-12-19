@@ -9,11 +9,18 @@ pub mod engine;
 pub mod etw_collector;
 pub mod guardrails;
 pub mod ipc;
+pub mod pipeline;
 pub mod process_tree;
+pub mod runtime;
 
 pub use baseline::BaselineStore;
 pub use engine::ingest_event;
 pub use etw_collector::start_etw_pipeline;
 pub use guardrails::{evaluate, GuardrailDecision, GuardrailObservation};
 pub use ipc::{handle_request, start_ipc_server, SharedBaselineStore};
+pub use pipeline::{
+    block_outbound_ip, process_event, process_event_with, quarantine_file, PipelineObservation,
+    PipelineOutcome,
+};
 pub use process_tree::{ProcessTreeGraph, SharedProcessTreeGraph};
+pub use runtime::{runtime_vault_root, PlatformContainmentEngine, ServiceRuntime, SharedRuntime};

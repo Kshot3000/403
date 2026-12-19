@@ -103,6 +103,11 @@ impl<P: ProcessController, F: FirewallController> ContainmentEngine<P, F> {
         self.ledger.get(action_id)
     }
 
+    /// Rehydrates a persisted rollback receipt so 1-click rollback survives restart.
+    pub fn remember_receipt(&mut self, receipt: RollbackReceipt) {
+        self.ledger.insert(receipt.action_id.clone(), receipt);
+    }
+
     /// Execute one locked [`ContainmentAction`].
     pub fn execute(&mut self, request: ContainmentRequest) -> Result<RollbackReceipt> {
         match request.action {
