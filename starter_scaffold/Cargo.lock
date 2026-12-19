@@ -1122,6 +1122,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows 0.57.0",
  "windows-sys",
 ]
 

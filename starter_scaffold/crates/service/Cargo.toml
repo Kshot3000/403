@@ -31,6 +31,9 @@ rusqlite.workspace = true
 # require a Windows 10/11 test VM with Administrator or SYSTEM privileges.
 [target.'cfg(windows)'.dependencies]
 ferrisetw = "1.2"
+# Same `windows` crate/version ferrisetw 1.2 uses, so EventRecord can be read
+# as that crate's EVENT_RECORD rather than a foreign windows-sys layout.
+windows = { version = "0.57.0", features = ["Win32_System_Diagnostics_Etw"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Diagnostics_Etw"] }
 
 # Exercise the actual WinTrust request layout with a fake provider on Linux.

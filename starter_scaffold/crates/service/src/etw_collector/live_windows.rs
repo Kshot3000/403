@@ -2,6 +2,7 @@
 //! into the bounded intake bridge; decoding stays on the serialized worker.
 
 use super::bridge::{self, Producer, RawRecord, QUEUE_CAPACITY};
+use super::session::Loss;
 use super::PROVIDERS;
 use crate::SharedProcessTreeGraph;
 use anyhow::{anyhow, Context, Result};
@@ -11,15 +12,33 @@ use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use ferrisetw::EventRecord;
+use std::mem::{align_of, offset_of, size_of};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD;
+use windows::Win32::System::Diagnostics::Etw::EVENT_RECORD as FerrisEventRecord;
+use windows_sys::Win32::System::Diagnostics::Etw::{
+    ControlTraceW, CONTROLTRACE_HANDLE, EVENT_RECORD as SysEventRecord, EVENT_TRACE_CONTROL_QUERY,
+    EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
+};
 
 /// Dedicated real-time session name used by `403Service`.
 pub const SESSION_NAME: &str = "403Service-ETW";
 
 const FILETIME_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+const LOSS_QUERY_BYTES: usize = 1024;
+
+/// ferrisetw 1.2 wraps the `windows` 0.57 `EVENT_RECORD` in a
+/// `#[repr(transparent)]` newtype. UserData is read through that type, not a
+/// foreign `windows-sys` layout. Size equality alone is not treated as proof.
+const _: () = {
+    assert!(size_of::<EventRecord>() == size_of::<FerrisEventRecord>());
+    assert!(align_of::<EventRecord>() == align_of::<FerrisEventRecord>());
+    assert!(offset_of!(FerrisEventRecord, UserData) == offset_of!(SysEventRecord, UserData));
+    assert!(
+        offset_of!(FerrisEventRecord, UserDataLength) == offset_of!(SysEventRecord, UserDataLength)
+    );
+};
 
 /// Run the five-provider live collector until the telemetry receiver closes
 /// or the ETW session fails. Linux builds never compile this module.
@@ -28,7 +47,8 @@ pub async fn run(
     tx: mpsc::Sender<TelemetryEvent>,
 ) -> Result<()> {
     let (producer, worker, _stats) = bridge::channel(QUEUE_CAPACITY);
-    let worker_task = tokio::spawn(async move { worker.run(&tree, &tx).await });
+    let output = tx.clone();
+    let mut worker_task = tokio::spawn(async move { worker.run(&tree, &tx).await });
 
     let trace = match start_session(producer.clone()).context("start 403Service ETW session") {
         Ok(trace) => trace,
@@ -39,17 +59,30 @@ pub async fn run(
         }
     };
     drop(producer);
+    log_session_loss(query_session_loss());
 
-    // Callbacks keep producer clones alive, so the worker runs until the
-    // telemetry receiver closes or decoding fails. Then stop the session.
-    let report = worker_task
-        .await
-        .map_err(|err| anyhow!("ETW intake worker panicked: {err}"))?;
-    let _ = trace.stop();
-    let report = report?;
+    // `start_and_process` runs ProcessTrace on a background thread. Callbacks
+    // keep Producer clones alive, so the worker cannot drain until the trace
+    // stops. Watch the telemetry receiver and stop the session first.
+    let report = tokio::select! {
+        result = &mut worker_task => {
+            log_session_loss(query_session_loss());
+            let _ = trace.stop();
+            result.map_err(|err| anyhow!("ETW intake worker panicked: {err}"))??
+        }
+        _ = output.closed() => {
+            log_session_loss(query_session_loss());
+            let _ = trace.stop();
+            drop(output);
+            worker_task
+                .await
+                .map_err(|err| anyhow!("ETW intake worker panicked: {err}"))??
+        }
+    };
     tracing::info!(
         forwarded = report.intake.forwarded,
         dropped_full = report.intake.dropped_full,
+        unfinished = report.intake.unfinished,
         unknown_provider = report.dispatch.unknown_provider,
         malformed = report.dispatch.malformed,
         "ETW intake worker stopped"
@@ -101,21 +134,54 @@ fn timestamp_from_filetime(raw: i64) -> Option<DateTime<Utc>> {
 }
 
 fn copy_user_data(record: &EventRecord) -> Vec<u8> {
-    // ferrisetw 1.2 keeps EventRecord::user_buffer crate-private. The packed
-    // Project 403 decoders need the original UserData bytes, so the callback
-    // copies them while the EVENT_RECORD is still valid. EventRecord is
-    // repr(transparent) over EVENT_RECORD.
-    const _: () = assert!(
-        std::mem::size_of::<EventRecord>() == std::mem::size_of::<EVENT_RECORD>(),
-        "ferrisetw EventRecord must stay layout-compatible with EVENT_RECORD"
-    );
+    // SAFETY: ferrisetw 1.2 declares `EventRecord` as
+    // `#[repr(transparent)] struct EventRecord(windows::Win32::...::EVENT_RECORD)`.
+    // The compile-time asserts above lock size, alignment, and the UserData
+    // field offsets against both the ferrisetw crate type and windows-sys.
+    // The returned slice is valid only for this callback; the bytes are copied
+    // before try_submit returns.
     unsafe {
-        let raw = &*(record as *const EventRecord as *const EVENT_RECORD);
+        let raw = &*(record as *const EventRecord as *const FerrisEventRecord);
         if raw.UserData.is_null() || raw.UserDataLength == 0 {
             Vec::new()
         } else {
             std::slice::from_raw_parts(raw.UserData as *const u8, raw.UserDataLength as usize)
                 .to_vec()
         }
+    }
+}
+
+fn query_session_loss() -> Option<Loss> {
+    let mut buffer = vec![0u8; size_of::<EVENT_TRACE_PROPERTIES>() + LOSS_QUERY_BYTES];
+    let properties = buffer.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+    unsafe {
+        (*properties).Wnode.BufferSize = buffer.len() as u32;
+        (*properties).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        (*properties).LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+    }
+    let mut name: Vec<u16> = SESSION_NAME.encode_utf16().chain([0]).collect();
+    let status = unsafe {
+        ControlTraceW(
+            CONTROLTRACE_HANDLE { Value: 0 },
+            name.as_mut_ptr(),
+            properties,
+            EVENT_TRACE_CONTROL_QUERY,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    Some(Loss::from(unsafe { &*properties }))
+}
+
+fn log_session_loss(sample: Option<Loss>) {
+    match sample {
+        Some(loss) => tracing::info!(
+            events_lost = loss.events,
+            realtime_buffers_lost = loss.realtime_buffers,
+            log_buffers_lost = loss.log_buffers,
+            "ETW session loss sample"
+        ),
+        None => tracing::warn!("ETW session loss query failed"),
     }
 }

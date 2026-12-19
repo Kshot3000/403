@@ -5,7 +5,7 @@
 use super::dispatch::{Context, Counts as DispatchCounts, Decoded, ProcessRecord, Router};
 use super::packed::MAX_RECORD_BYTES;
 use crate::SharedProcessTreeGraph;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use common::{ProcessInfo, TelemetryEvent};
 use std::sync::{
@@ -51,6 +51,7 @@ pub struct IntakeCounts {
     pub dropped_oversize: u64,
     pub forwarded: u64,
     pub normalize_failed: u64,
+    pub unfinished: u64,
 }
 
 /// Combined intake and decoder accounting for one bridge lifetime.
@@ -69,6 +70,7 @@ struct Totals {
     dropped_oversize: AtomicU64,
     forwarded: AtomicU64,
     normalize_failed: AtomicU64,
+    unfinished: AtomicU64,
 }
 
 impl Totals {
@@ -81,6 +83,7 @@ impl Totals {
             dropped_oversize: self.dropped_oversize.load(Relaxed),
             forwarded: self.forwarded.load(Relaxed),
             normalize_failed: self.normalize_failed.load(Relaxed),
+            unfinished: self.unfinished.load(Relaxed),
         }
     }
 }
@@ -156,8 +159,9 @@ impl Producer {
 
 impl Worker {
     /// Decode queued records until every producer is dropped. Graph updates
-    /// happen only on this worker. A closed telemetry receiver fails the run
-    /// after accounting remaining work as unfinished.
+    /// happen only on this worker. A closed telemetry receiver stops
+    /// forwarding, counts the current record and any still-queued records as
+    /// unfinished, and returns the report.
     pub async fn run(
         mut self,
         tree: &SharedProcessTreeGraph,
@@ -185,9 +189,13 @@ impl Worker {
                 });
                 match normalized {
                     Ok(event) => {
-                        tx.send(event)
-                            .await
-                            .map_err(|_| anyhow!("Telemetry receiver closed"))?;
+                        if tx.send(event).await.is_err() {
+                            self.stats.totals.unfinished.fetch_add(1, Relaxed);
+                            while self.rx.try_recv().is_ok() {
+                                self.stats.totals.unfinished.fetch_add(1, Relaxed);
+                            }
+                            break;
+                        }
                         self.stats.totals.forwarded.fetch_add(1, Relaxed);
                     }
                     Err(_) => {
@@ -586,6 +594,39 @@ mod tests {
             Submit::Closed
         );
         assert_eq!(stats.snapshot().dropped_closed, 1);
+    }
+
+    #[tokio::test]
+    async fn closed_telemetry_receiver_counts_unfinished_records() {
+        let (producer, worker, stats) = channel(4);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        assert_eq!(
+            producer.try_submit(raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(31, 1, r"C:\Synthetic\one.exe"),
+            )),
+            Submit::Queued
+        );
+        assert_eq!(
+            producer.try_submit(raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(32, 1, r"C:\Synthetic\two.exe"),
+            )),
+            Submit::Queued
+        );
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        assert_eq!(report.intake.forwarded, 0);
+        assert_eq!(report.intake.unfinished, 2);
+        assert_eq!(stats.snapshot().unfinished, 2);
     }
 
     #[test]
