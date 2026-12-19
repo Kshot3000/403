@@ -1,0 +1,104 @@
+//! System tray state and minimize-to-tray RAM budget targets.
+
+use crate::protocol::IncidentRecord;
+use serde::{Deserialize, Serialize};
+
+/// Active window budget from the master spec.
+pub const ACTIVE_RAM_BUDGET_MB: u32 = 80;
+/// Minimized-to-tray budget from the master spec.
+pub const TRAY_RAM_BUDGET_MB: u32 = 15;
+
+/// Tray icon / tooltip state. Green / amber / red match the handoff spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayState {
+    Disconnected,
+    Protected,
+    TriageActive,
+    ActionRequired,
+}
+
+impl TrayState {
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Disconnected => "403 — Not connected",
+            Self::Protected => "403 — Protected",
+            Self::TriageActive => "403 — Triage active",
+            Self::ActionRequired => "403 — Action required",
+        }
+    }
+
+    pub fn protection_label(self) -> &'static str {
+        match self {
+            Self::Disconnected => "Not connected",
+            Self::Protected => "Protected",
+            Self::TriageActive => "At Risk",
+            Self::ActionRequired => "Action Required",
+        }
+    }
+}
+
+/// Window visibility for the minimize-to-tray architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    Visible,
+    HiddenToTray,
+}
+
+impl WindowMode {
+    pub fn ram_budget_mb(self) -> u32 {
+        match self {
+            Self::Visible => ACTIVE_RAM_BUDGET_MB,
+            Self::HiddenToTray => TRAY_RAM_BUDGET_MB,
+        }
+    }
+}
+
+/// Derive tray state from connectivity and open containment.
+pub fn derive_tray_state(connected: bool, incidents: &[IncidentRecord]) -> TrayState {
+    if !connected {
+        return TrayState::Disconnected;
+    }
+    let action_required = incidents.iter().any(|incident| {
+        incident.suspended || incident.firewall_rule.is_some() || incident.quarantine_id.is_some()
+    });
+    if action_required {
+        return TrayState::ActionRequired;
+    }
+    let triage = incidents.iter().any(|incident| incident.risk_score >= 0.65);
+    if triage {
+        return TrayState::TriageActive;
+    }
+    TrayState::Protected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockService;
+
+    #[test]
+    fn budgets_match_master_spec() {
+        assert_eq!(WindowMode::Visible.ram_budget_mb(), 80);
+        assert_eq!(WindowMode::HiddenToTray.ram_budget_mb(), 15);
+    }
+
+    #[test]
+    fn seeded_mock_requires_action() {
+        let mock = MockService::seeded();
+        assert_eq!(
+            derive_tray_state(true, &mock.incidents),
+            TrayState::ActionRequired
+        );
+        assert_eq!(
+            derive_tray_state(false, &mock.incidents),
+            TrayState::Disconnected
+        );
+    }
+
+    #[test]
+    fn empty_connected_feed_is_protected() {
+        assert_eq!(derive_tray_state(true, &[]), TrayState::Protected);
+    }
+}
