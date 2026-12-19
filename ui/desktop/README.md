@@ -1,0 +1,32 @@
+# 403 desktop (`403.exe`)
+
+Tauri v2 console and tray app for Project 403. The React UI talks to `403Service` over `\\.\pipe\403Ipc`. Pure command, tray, and IPC logic lives in `crates/desktop-core` so Linux CI can run `cargo test` without WebKit2GTK.
+
+## Layout
+
+- `crates/desktop-core` — identifiers, mock transport, Windows named-pipe client (`cfg(windows)`), rollback commands, tray state
+- `src-tauri` — `403.exe` shell, `tauri.conf.json`, capabilities. Build the real binary with `--features tauri-runtime`
+- React + TypeScript + Vite frontend in `src/`
+
+## Linux verification
+
+```bash
+cd ui/desktop
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+npm install
+npm run typecheck
+npm test
+npm run build
+```
+
+## Windows
+
+```powershell
+cd ui/desktop
+npm install
+npm run build
+cargo build -p desktop-app --features tauri-runtime --release
+```
+
+The UI is 100% offline: strict CSP, no CDNs, no remote fonts, no telemetry.

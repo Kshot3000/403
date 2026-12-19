@@ -5,3 +5,8 @@ __pycache__/
 *.onnx
 models/
 .DS_Store
+node_modules/
+**/node_modules/
+ui/desktop/dist/
+ui/desktop/src-tauri/gen/
+

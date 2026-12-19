@@ -1,0 +1,12 @@
+[package]
+name = "desktop-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Testable 403 desktop command, tray, and IPC logic (no Tauri runtime)"
+
+[dependencies]
+common = { path = "../../../../starter_scaffold/crates/common" }
+containment = { path = "../../../../starter_scaffold/crates/containment" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
