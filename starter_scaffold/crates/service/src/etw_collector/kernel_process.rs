@@ -49,6 +49,8 @@ pub enum Error {
     Sid,
     Image,
     Mismatch,
+    Unverified,
+    Capacity,
 }
 
 struct Fields<'a>(&'a [u8]);
@@ -85,8 +87,10 @@ impl<'a> Fields<'a> {
     fn wide(&mut self) -> Result<&'a [u8], Error> {
         let units = self
             .0
-            .chunks_exact(2)
-            .position(|u| u == [0, 0])
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|u| *u == [0, 0])
             .ok_or(Error::Truncated)?;
         let value = self.take(units * 2)?;
         self.take(2)?;
@@ -172,8 +176,11 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
     let mut image_path = String::with_capacity(image.len() / 2 * 3);
     for unit in char::decode_utf16(
         image
-            .chunks_exact(2)
-            .map(|u| u16::from_le_bytes([u[0], u[1]])),
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes),
     ) {
         image_path.push(unit.map_err(|_| Error::Image)?);
     }
@@ -188,57 +195,139 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
     })
 }
 
-impl Record {
-    /// Supply independently enriched metadata for this exact instance. In
-    /// particular, missing Authenticode evidence must not become is_signed=false.
-    /// Stop payloads have no PPID or full path, so use the saved start metadata.
-    pub fn submit(
-        self,
-        input: &Ingress,
-        key: Instance,
-        process: ProcessInfo,
-    ) -> Result<Submit, Error> {
-        if key.pid != process.pid {
+/// Result supplied by an offline verifier. A lookup error, an unsupported
+/// signature format or a missing catalog check is not evidence of absence.
+#[derive(Clone, Copy)]
+pub enum Signature {
+    Verified,
+    Unsigned,
+    Unknown,
+}
+
+/// Evidence must refer to the decoded start. The verifier remains responsible
+/// for establishing file identity and detecting replacement during the check.
+pub struct Evidence<'a> {
+    pub instance: Instance,
+    pub image_path: &'a str,
+    pub signature: Signature,
+}
+
+/// One serialized owner per provider session. Discard on session reset.
+/// Only accepted starts are retained. Stops reuse exactly the saved metadata,
+/// without copying command lines, package strings or caller-provided lineage.
+/// Errors precede queue admission and must be counted by the provider.
+pub struct ProcessPairs {
+    input: Ingress,
+    active: std::collections::HashMap<u32, (Instance, ProcessInfo)>,
+    string_bytes: usize,
+}
+
+impl ProcessPairs {
+    pub const MAX_ACTIVE: usize = 4096;
+    pub const MAX_STRING_BYTES: usize = 4 * 1024 * 1024;
+
+    pub fn new(input: Ingress) -> Self {
+        Self {
+            input,
+            active: Default::default(),
+            string_bytes: 0,
+        }
+    }
+
+    fn bytes(process: &ProcessInfo) -> usize {
+        process.image_name.capacity() + process.image_path.capacity()
+    }
+
+    /// Submit in provider order. Preserve the old entry on intake failure.
+    /// Capacity exhaustion is explicit, never a silent eviction of a live PID.
+    pub fn start(&mut self, record: Record, evidence: Evidence<'_>) -> Result<Submit, Error> {
+        let Record::Start {
+            instance,
+            parent_pid,
+            image_path,
+        } = record
+        else {
+            return Err(Error::Mismatch);
+        };
+        if instance != evidence.instance || image_path != evidence.image_path {
             return Err(Error::Mismatch);
         }
-        match self {
-            Self::Start {
-                instance,
-                parent_pid,
-                image_path,
-            } => {
-                if key != instance
-                    || parent_pid != process.ppid
-                    || image_path != process.image_path
-                    || image_path.rsplit(['\\', '/']).next() != Some(process.image_name.as_str())
-                {
-                    return Err(Error::Mismatch);
-                }
-                Ok(input.submit(Lifecycle::Start, instance.created, process))
+        let is_signed = match evidence.signature {
+            Signature::Verified => true,
+            Signature::Unsigned => false,
+            Signature::Unknown => return Err(Error::Unverified),
+        };
+        let previous = self.active.get(&instance.pid);
+        if let Some((old, _)) = previous {
+            // The graph cannot distinguish two starts in one clock tick.
+            if instance.created <= old.created {
+                return Err(Error::Mismatch);
             }
-            Self::Stop { instance, exit } => {
-                if key != instance {
-                    return Err(Error::Mismatch);
-                }
-                Ok(input.submit(
-                    Lifecycle::Stop {
-                        started_at: instance.created,
-                    },
-                    exit,
-                    process,
-                ))
-            }
+        } else if self.active.len() >= Self::MAX_ACTIVE {
+            return Err(Error::Capacity);
         }
+        if image_path.capacity() > Self::MAX_STRING_BYTES {
+            return Err(Error::Capacity);
+        }
+        let name = image_path
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Image)?;
+        let process = ProcessInfo {
+            pid: instance.pid,
+            ppid: parent_pid,
+            image_name: name.to_owned(),
+            image_path,
+            command_line: None,
+            sha256: None,
+            is_signed,
+            signer_name: None,
+            integrity_level: None,
+            lineage: Vec::new(),
+        };
+        let next_bytes = self.string_bytes - previous.map_or(0, |(_, old)| Self::bytes(old))
+            + Self::bytes(&process);
+        if next_bytes > Self::MAX_STRING_BYTES {
+            return Err(Error::Capacity);
+        }
+        let outcome = self
+            .input
+            .submit(Lifecycle::Start, instance.created, process.clone());
+        if outcome == Submit::Queued {
+            self.active.insert(instance.pid, (instance, process));
+            self.string_bytes = next_bytes;
+        }
+        Ok(outcome)
+    }
+
+    pub fn stop(&mut self, record: Record) -> Result<Submit, Error> {
+        let Record::Stop { instance, exit } = record else {
+            return Err(Error::Mismatch);
+        };
+        let (key, process) = self.active.get(&instance.pid).ok_or(Error::Mismatch)?;
+        if *key != instance || exit < instance.created {
+            return Err(Error::Mismatch);
+        }
+        let outcome = self.input.submit(
+            Lifecycle::Stop {
+                started_at: instance.created,
+            },
+            exit,
+            process.clone(),
+        );
+        if outcome == Submit::Queued {
+            self.string_bytes -= Self::bytes(process);
+            self.active.remove(&instance.pid);
+        }
+        Ok(outcome)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        etw_collector::{fixture, ingress},
-        SharedProcessTreeGraph,
-    };
+    use crate::{etw_collector::ingress, SharedProcessTreeGraph};
     use common::EventType;
     use tokio::sync::mpsc;
 
@@ -379,36 +468,35 @@ mod tests {
         let Record::Start { instance, .. } = record else {
             panic!()
         };
-        let process = fixture(42, 7, "Demo🌙.exe");
+        let mut pairs = ProcessPairs::new(input);
         let wrong = Instance {
             sequence: Some(78),
             ..instance
         };
+        let evidence = Evidence {
+            instance,
+            image_path: PATH,
+            signature: Signature::Verified,
+        };
+        assert_eq!(pairs.start(record, evidence), Ok(Submit::Queued));
         assert_eq!(
-            decode(PROVIDER, 2, 2, &stop(2))
-                .unwrap()
-                .submit(&input, wrong, process.clone()),
+            pairs.stop(Record::Stop {
+                instance: wrong,
+                exit: instance.created
+            }),
             Err(Error::Mismatch)
         );
         assert_eq!(
-            decode(PROVIDER, 1, 3, &start(3)).unwrap().submit(
-                &input,
-                instance,
-                fixture(42, 8, "Demo🌙.exe")
-            ),
+            pairs.stop(decode(PROVIDER, 2, 2, &stop(2)).unwrap()),
+            Ok(Submit::Queued)
+        );
+        assert_eq!(
+            pairs.stop(decode(PROVIDER, 2, 2, &stop(2)).unwrap()),
             Err(Error::Mismatch)
         );
-        assert_eq!(
-            record.submit(&input, instance, process.clone()),
-            Ok(Submit::Queued)
-        );
-        assert_eq!(
-            decode(PROVIDER, 2, 2, &stop(2))
-                .unwrap()
-                .submit(&input, instance, process),
-            Ok(Submit::Queued)
-        );
-        drop(input);
+        assert!(pairs.active.is_empty());
+        assert_eq!(pairs.string_bytes, 0);
+        drop(pairs);
         worker.run(&tree, &tx).await.unwrap();
         assert_eq!(stats.starts().submitted, 1);
         assert_eq!(stats.stops().submitted, 1);
@@ -416,10 +504,189 @@ mod tests {
         let exit = rx.try_recv().unwrap();
         assert_eq!(exit.event_type, EventType::ProcessStop);
         assert_eq!(exit.process.image_path, PATH);
+        assert!(exit.process.is_signed);
+        assert_eq!(exit.process.ppid, 7);
+        assert!(exit.process.command_line.is_none());
         assert_eq!(exit.process.lineage, ["Demo🌙.exe"]);
         assert_eq!(
             tree.with_graph(|g| g.get(42).unwrap().stopped_at),
             Some(exit.timestamp_utc)
         );
+    }
+
+    fn instance(pid: u32, ticks: i64) -> Instance {
+        Instance {
+            pid,
+            created: DateTime::UNIX_EPOCH + chrono::Duration::nanoseconds(ticks * 100),
+            sequence: Some(ticks as u64),
+        }
+    }
+
+    fn begin(
+        pairs: &mut ProcessPairs,
+        key: Instance,
+        path: &str,
+        signature: Signature,
+    ) -> Result<Submit, Error> {
+        pairs.start(
+            Record::Start {
+                instance: key,
+                parent_pid: 1,
+                image_path: path.to_owned(),
+            },
+            Evidence {
+                instance: key,
+                image_path: path,
+                signature,
+            },
+        )
+    }
+
+    fn end(key: Instance) -> Record {
+        Record::Stop {
+            instance: key,
+            exit: key.created + chrono::Duration::seconds(1),
+        }
+    }
+
+    #[test]
+    fn missing_or_mismatched_signing_evidence_never_enters_the_queue() {
+        let (input, _worker, stats) = ingress::channel();
+        let mut pairs = ProcessPairs::new(input);
+        let key = instance(42, 1);
+        assert_eq!(
+            begin(&mut pairs, key, PATH, Signature::Unknown),
+            Err(Error::Unverified)
+        );
+        for (other, path) in [(key, "other.exe"), (instance(42, 2), PATH)] {
+            let record = Record::Start {
+                instance: key,
+                parent_pid: 1,
+                image_path: PATH.to_owned(),
+            };
+            assert_eq!(
+                pairs.start(
+                    record,
+                    Evidence {
+                        instance: other,
+                        image_path: path,
+                        signature: Signature::Verified
+                    }
+                ),
+                Err(Error::Mismatch)
+            );
+        }
+        assert_eq!(stats.starts().submitted, 0);
+        assert_eq!(pairs.stop(end(key)), Err(Error::Mismatch));
+        assert_eq!(pairs.string_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn only_the_new_lifetime_can_supply_exit_metadata() {
+        let (input, worker, stats) = ingress::channel();
+        let mut pairs = ProcessPairs::new(input);
+        let old = instance(42, 1);
+        let new = instance(42, 2);
+        let collision = Instance {
+            sequence: Some(99),
+            ..new
+        };
+        assert_eq!(
+            begin(&mut pairs, old, PATH, Signature::Verified),
+            Ok(Submit::Queued)
+        );
+        assert_eq!(
+            begin(&mut pairs, new, "other.exe", Signature::Unsigned),
+            Ok(Submit::Queued)
+        );
+        for stale in [old, collision, new] {
+            assert_eq!(
+                begin(&mut pairs, stale, PATH, Signature::Verified),
+                Err(Error::Mismatch)
+            );
+        }
+        for stale in [
+            old,
+            collision,
+            Instance {
+                sequence: None,
+                ..new
+            },
+        ] {
+            assert_eq!(pairs.stop(end(stale)), Err(Error::Mismatch));
+        }
+        assert_eq!(pairs.stop(end(new)), Ok(Submit::Queued));
+        assert_eq!(pairs.string_bytes, 0);
+        drop(pairs);
+        let (tx, mut rx) = mpsc::channel(3);
+        worker
+            .run(&SharedProcessTreeGraph::new(), &tx)
+            .await
+            .unwrap();
+        assert_eq!(stats.starts().forwarded, 2);
+        assert_eq!(stats.stops().forwarded, 1);
+        assert!(rx.try_recv().unwrap().process.is_signed);
+        let replacement = rx.try_recv().unwrap();
+        let exit = rx.try_recv().unwrap();
+        assert_eq!(replacement.process, exit.process);
+        assert!(!exit.process.is_signed);
+        assert_eq!(exit.process.image_name, "other.exe");
+    }
+
+    #[test]
+    fn failed_handoffs_do_not_overwrite_or_remove_saved_metadata() {
+        let (input, worker, stats) = ingress::channel();
+        let mut pairs = ProcessPairs::new(input);
+        for pid in 1..=ingress::QUEUE_CAPACITY as u32 {
+            assert_eq!(
+                begin(&mut pairs, instance(pid, 1), PATH, Signature::Verified),
+                Ok(Submit::Queued)
+            );
+        }
+        let bytes = pairs.string_bytes;
+        let old = instance(1, 1);
+        assert_eq!(
+            begin(&mut pairs, instance(1, 2), "later.exe", Signature::Unsigned),
+            Ok(Submit::Full)
+        );
+        assert_eq!(pairs.stop(end(old)), Ok(Submit::Full));
+        drop(worker);
+        assert_eq!(pairs.stop(end(old)), Ok(Submit::Closed));
+        assert_eq!(pairs.active[&1].0, old);
+        assert_eq!(pairs.string_bytes, bytes);
+        assert_eq!(stats.starts().full, 1);
+        assert_eq!(stats.stops().closed, 1);
+    }
+
+    #[test]
+    fn retained_capacity_is_charged_before_queue_admission() {
+        let (input, _worker, stats) = ingress::channel();
+        let mut pairs = ProcessPairs::new(input);
+        let key = instance(1, 1);
+        let mut path = String::with_capacity(ProcessPairs::MAX_STRING_BYTES);
+        path.push_str(PATH);
+        assert_eq!(
+            pairs.start(
+                Record::Start {
+                    instance: key,
+                    parent_pid: 1,
+                    image_path: path
+                },
+                Evidence {
+                    instance: key,
+                    image_path: PATH,
+                    signature: Signature::Verified
+                }
+            ),
+            Err(Error::Capacity)
+        );
+        assert_eq!(pairs.string_bytes, 0);
+        assert_eq!(stats.starts().submitted, 0);
+        assert_eq!(
+            begin(&mut pairs, key, &"a".repeat(9000), Signature::Verified),
+            Ok(Submit::Oversize)
+        );
+        assert_eq!(pairs.string_bytes, 0);
+        assert!(pairs.active.is_empty());
     }
 }
