@@ -28,5 +28,6 @@ rusqlite.workspace = true
 # Live Kernel-Process / Kernel-File / DNS / PowerShell subscription and `\\.\pipe\403Ipc`
 # require a Windows 10/11 test VM with Administrator or SYSTEM privileges.
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization"] }
 # ferrisetw = "1.1"
 # windows = { version = "0.58", features = ["Win32_System_Threading", "Win32_Security_WinTrust"] }

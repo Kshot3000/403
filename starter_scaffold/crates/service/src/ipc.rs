@@ -100,20 +100,114 @@ pub async fn start_ipc_server(store: SharedBaselineStore) -> Result<()> {
 mod windows_pipe {
     use super::*;
     use super::timed_frames::{read_timed, write_timed};
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr::{self, NonNull};
     use std::time::Duration;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use tokio::sync::Semaphore;
 
     const MAX_SESSIONS: usize = 8;
     const FRAME_DEADLINE: Duration = Duration::from_secs(5);
 
+    // Owner and sole allow entry: LocalSystem. Ignore inherited access rules.
+    // Interactive accounts remain excluded until an approved-user policy exists.
+    const SYSTEM_ONLY_SDDL: &str = "O:SYD:P(A;;GA;;;SY)";
+
+    struct PipeDescriptor(NonNull<c_void>);
+
+    impl PipeDescriptor {
+        fn system_only() -> io::Result<Self> {
+            let wide: Vec<u16> = SYSTEM_ONLY_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut raw = ptr::null_mut();
+            // SAFETY: wide is NUL-terminated and valid for the call; raw is a writable out-pointer.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut raw,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            NonNull::new(raw)
+                .map(Self)
+                .ok_or_else(|| io::Error::other("Windows returned an empty pipe descriptor"))
+        }
+    }
+
+    impl Drop for PipeDescriptor {
+        fn drop(&mut self) {
+            // SAFETY: the successful conversion returned one LocalAlloc-owned allocation.
+            unsafe { LocalFree(self.0.as_ptr()) };
+        }
+    }
+
     fn listener(first_instance: bool) -> Result<NamedPipeServer> {
-        ServerOptions::new()
+        let descriptor = PipeDescriptor::system_only().context("build LocalSystem-only pipe ACL")?;
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0.as_ptr(),
+            bInheritHandle: 0,
+        };
+        let mut options = ServerOptions::new();
+        options
             .reject_remote_clients(true)
             .first_pipe_instance(first_instance)
-            .max_instances(MAX_SESSIONS + 1)
-            .create(IPC_PIPE_NAME)
-            .with_context(|| format!("failed to create named pipe {IPC_PIPE_NAME}"))
+            .max_instances(MAX_SESSIONS + 1);
+        // SAFETY: attributes and its owned descriptor remain valid until this
+        // synchronous Win32 creation returns. The new handle is not inheritable.
+        unsafe {
+            options.create_with_security_attributes_raw(
+                IPC_PIPE_NAME,
+                ptr::from_mut(&mut attributes).cast::<c_void>(),
+            )
+        }
+        .with_context(|| format!("failed to create LocalSystem-only pipe {IPC_PIPE_NAME}"))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn pipe_descriptor_has_protected_local_system_only_dacl() {
+        use windows_sys::Win32::Security::{
+            GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+            GetSecurityDescriptorOwner, IsWellKnownSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
+            SE_DACL_PROTECTED,
+        };
+
+        let descriptor = PipeDescriptor::system_only().unwrap();
+        let p = descriptor.0.as_ptr();
+        let (mut control, mut revision) = (0, 0);
+        let (mut present, mut defaulted) = (0, 0);
+        let mut acl = ptr::null_mut();
+        let mut owner = ptr::null_mut();
+        // SAFETY: Windows created the descriptor, which outlives all returned pointers.
+        unsafe {
+            assert_ne!(GetSecurityDescriptorControl(p, &mut control, &mut revision), 0);
+            assert_ne!(control & SE_DACL_PROTECTED, 0);
+            assert_ne!(GetSecurityDescriptorOwner(p, &mut owner, &mut defaulted), 0);
+            assert!(!owner.is_null());
+            assert_ne!(IsWellKnownSid(owner, WinLocalSystemSid), 0);
+            assert_ne!(GetSecurityDescriptorDacl(p, &mut present, &mut acl, &mut defaulted), 0);
+            assert_ne!(present, 0);
+            assert_eq!(defaulted, 0);
+            assert!(!acl.is_null());
+            assert_eq!((*acl).AceCount, 1);
+            let mut raw_ace = ptr::null_mut();
+            assert_ne!(GetAce(acl, 0, &mut raw_ace), 0);
+            assert!(!raw_ace.is_null());
+            let ace = &*raw_ace.cast::<ACCESS_ALLOWED_ACE>();
+            assert_eq!(ace.Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
+            let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast::<c_void>();
+            assert_ne!(IsWellKnownSid(sid, WinLocalSystemSid), 0);
+        }
     }
 
     pub async fn serve(store: SharedBaselineStore) -> Result<()> {
