@@ -7,4 +7,4 @@ pub mod features;
 pub mod tier1_onnx;
 
 pub use features::{extract_features, FeatureWindow};
-pub use tier1_onnx::{HeuristicScorer, RiskScorer, Tier1Scorer};
+pub use tier1_onnx::{HeuristicScorer, RiskScorer, Tier1BackendStatus, Tier1Scorer};
