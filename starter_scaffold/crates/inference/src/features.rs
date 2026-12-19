@@ -506,4 +506,38 @@ mod tests {
         let uniform: Vec<u8> = (0..=255).collect();
         assert!((shannon_entropy_bytes(&uniform) - 8.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn empty_window_still_emits_twenty_features() {
+        let features = extract_features(&FeatureWindow::default());
+        assert_eq!(features.len(), TIER1_FEATURE_COUNT);
+        assert_eq!(features[6], 0.0);
+        assert_eq!(features[11], 1.0);
+        assert_eq!(features[18], 1.0);
+        assert_eq!(features[19], 2.0);
+    }
+
+    #[test]
+    fn cmdline_length_clips_at_4096() {
+        let window = FeatureWindow {
+            process: ProcessWindow {
+                image_name: Some("cmd.exe".into()),
+                image_path: Some(r"C:\Windows\System32\cmd.exe".into()),
+                command_line: Some("A".repeat(5000)),
+                is_signed: Some(true),
+                signer_name: Some("Microsoft Windows".into()),
+                integrity_level: Some("medium".into()),
+                lineage: vec!["cmd.exe".into()],
+            },
+            ..FeatureWindow::default()
+        };
+        let features = extract_features(&window);
+        assert_eq!(features[6], 4096.0);
+    }
+
+    #[test]
+    fn fixture_json_rejects_invalid_payload() {
+        let err = serde_json::from_str::<FeatureFixtureFile>("{\"cases\":[]}").unwrap_err();
+        assert!(err.to_string().contains("feature_count") || err.is_data());
+    }
 }

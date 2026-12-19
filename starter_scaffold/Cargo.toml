@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/common",
     "crates/service",
+    "crates/containment",
     "crates/inference",
 ]
 
@@ -24,3 +25,7 @@ anyhow = "1.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # MIT-licensed JSON Schema validator. HTTP resolution is disabled so tests stay offline.
 jsonschema = { version = "0.66", default-features = false }
+# Quarantine vault crypto: MIT/Apache-2.0 RustCrypto crates, fully offline.
+aes-gcm = "0.10"
+rand = "0.8"
+sha2 = "0.10"

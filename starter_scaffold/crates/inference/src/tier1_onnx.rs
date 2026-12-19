@@ -436,6 +436,32 @@ mod tests {
     }
 
     #[test]
+    fn missing_model_path_returns_load_error() {
+        let missing = PathBuf::from("/tmp/403-missing-tier1-classifier.onnx");
+        let err = Tier1Scorer::from_model_path(&missing).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("ONNX Runtime library not found") || message.contains("missing"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn heuristic_scores_stay_in_unit_interval() {
+        let mut scorer = HeuristicScorer;
+        for features in [
+            [0.0f32; TIER1_FEATURE_COUNT],
+            [1.0f32; TIER1_FEATURE_COUNT],
+        ] {
+            let risk = scorer.score(&features).unwrap();
+            assert!((0.0..=1.0).contains(&risk), "risk {risk}");
+        }
+    }
+
+    /// Live ONNX scoring. Skips unless both `tier1_classifier.onnx` and a local
+    /// ONNX Runtime library (`ORT_DYLIB_PATH`) are present. Compile does not
+    /// download the runtime.
+    #[test]
     fn onnx_scores_thousand_vectors_and_flags_attacks() {
         let Some(model_path) = default_model_path() else {
             eprintln!(

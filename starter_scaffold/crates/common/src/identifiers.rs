@@ -39,10 +39,15 @@ pub const PROTECTED_OS_PROCESSES: &[&str] = &[
     "winlogon.exe",
 ];
 
+/// Kernel PIDs that containment must never suspend, terminate, or quarantine.
+/// PID 0 is the Idle process; PID 4 is `System`.
+pub const PROTECTED_OS_PIDS: &[u32] = &[0, 4];
+
 /// Returns true when `name_or_path` refers to a protected OS process.
 ///
-/// Matching is case-insensitive and accepts either a bare image name
-/// (`lsass.exe`) or a full path (`C:\Windows\System32\lsass.exe`).
+/// Matching is case-insensitive and path-normalized: mixed separators,
+/// `\\?\` prefixes, and surrounding whitespace are accepted for either a
+/// bare image name (`lsass.exe`) or a full path (`C:\Windows\System32\lsass.exe`).
 pub fn is_protected_os_process(name_or_path: &str) -> bool {
     let file_name = process_file_name(name_or_path);
     PROTECTED_OS_PROCESSES
@@ -50,11 +55,27 @@ pub fn is_protected_os_process(name_or_path: &str) -> bool {
         .any(|protected| file_name.eq_ignore_ascii_case(protected))
 }
 
-fn process_file_name(name_or_path: &str) -> &str {
-    name_or_path
+/// Returns true when `pid` is a protected kernel process identifier.
+pub fn is_protected_os_pid(pid: u32) -> bool {
+    PROTECTED_OS_PIDS.contains(&pid)
+}
+
+/// Returns true when a containment target is protected by PID or image identity.
+pub fn is_protected_containment_target(pid: u32, name_or_path: &str) -> bool {
+    is_protected_os_pid(pid) || is_protected_os_process(name_or_path)
+}
+
+/// Extracts the file-name component after path normalization.
+pub fn process_file_name(name_or_path: &str) -> &str {
+    let trimmed = name_or_path.trim();
+    let without_prefix = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    without_prefix
         .rsplit(['\\', '/'])
         .next()
-        .unwrap_or(name_or_path)
+        .unwrap_or(without_prefix)
         .trim()
 }
 
@@ -99,5 +120,33 @@ mod tests {
         assert!(!is_protected_os_process("notepad.exe"));
         assert!(!is_protected_os_process(r"C:\Windows\System32\notepad.exe"));
         assert!(!is_protected_os_process(""));
+    }
+
+    #[test]
+    fn is_protected_os_process_normalizes_mixed_separators_and_prefixes() {
+        assert!(is_protected_os_process(r"C:/Windows/System32/lsass.exe"));
+        assert!(is_protected_os_process(
+            r"\\?\C:\Windows\System32\CSRSS.EXE"
+        ));
+        assert!(is_protected_os_process("  Winlogon.EXE  "));
+        assert!(is_protected_os_process(r"C:\Windows\System32\smss.exe"));
+        assert_eq!(
+            process_file_name(r"C:/Windows/System32/services.exe"),
+            "services.exe"
+        );
+    }
+
+    #[test]
+    fn protected_pids_cover_idle_and_system() {
+        assert_eq!(PROTECTED_OS_PIDS, &[0, 4]);
+        assert!(is_protected_os_pid(0));
+        assert!(is_protected_os_pid(4));
+        assert!(!is_protected_os_pid(4242));
+        assert!(is_protected_containment_target(4, "notepad.exe"));
+        assert!(is_protected_containment_target(
+            512,
+            r"C:\Windows\System32\lsass.exe"
+        ));
+        assert!(!is_protected_containment_target(512, "notepad.exe"));
     }
 }
