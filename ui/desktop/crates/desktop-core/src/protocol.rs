@@ -26,12 +26,22 @@ pub enum DesktopRequest {
 
 impl DesktopRequest {
     /// Convert a locked common request into the desktop envelope.
-    pub fn from_common(request: IpcRequest) -> Self {
+    ///
+    /// Service rollback ops are keyed by ledger `action_id`, while the desktop
+    /// envelope still uses pid / quarantine row id. Those common variants stay
+    /// unmapped here so this crate keeps compiling when the service contract
+    /// grows.
+    pub fn from_common(request: IpcRequest) -> Option<Self> {
         match request {
-            IpcRequest::Ping => Self::Ping,
-            IpcRequest::GetStatus => Self::GetStatus,
-            IpcRequest::ListAlerts { limit } => Self::ListAlerts { limit },
-            IpcRequest::ListQuarantine => Self::ListQuarantine,
+            IpcRequest::Ping => Some(Self::Ping),
+            IpcRequest::GetStatus => Some(Self::GetStatus),
+            IpcRequest::ListAlerts { limit } => Some(Self::ListAlerts { limit }),
+            IpcRequest::ListQuarantine => Some(Self::ListQuarantine),
+            IpcRequest::ListContainmentActions { .. }
+            | IpcRequest::RollbackContainment { .. }
+            | IpcRequest::ResumeProcess { .. }
+            | IpcRequest::RemoveFirewallRule { .. }
+            | IpcRequest::RestoreQuarantine { .. } => None,
         }
     }
 
@@ -122,6 +132,17 @@ impl DesktopResponse {
             },
             IpcResponse::Alerts { alerts } => Self::Alerts { alerts },
             IpcResponse::Quarantine { entries } => Self::Quarantine { entries },
+            IpcResponse::ContainmentRolledBack { action } => Self::Rollback {
+                action: format!("{:?}", action.action_kind),
+                detail: action.action_id,
+            },
+            IpcResponse::RollbackRejected { error } => Self::Error {
+                message: error.message,
+            },
+            IpcResponse::ContainmentActions { .. } => Self::Error {
+                message: "containment ledger listing is not mapped in the desktop envelope yet"
+                    .to_string(),
+            },
             IpcResponse::Error { message } => Self::Error { message },
         }
     }
@@ -145,11 +166,15 @@ mod tests {
 
     #[test]
     fn common_ping_is_wire_compatible() {
-        let desktop = DesktopRequest::from_common(IpcRequest::Ping);
+        let desktop = DesktopRequest::from_common(IpcRequest::Ping).unwrap();
         let mut buf = Vec::new();
         write_frame(&mut buf, &desktop).unwrap();
         let decoded: IpcRequest = read_frame(&mut Cursor::new(buf)).unwrap();
         assert_eq!(decoded, IpcRequest::Ping);
+        assert!(DesktopRequest::from_common(IpcRequest::ResumeProcess {
+            action_id: "act-1".into(),
+        })
+        .is_none());
     }
 
     #[test]

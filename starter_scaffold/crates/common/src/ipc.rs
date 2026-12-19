@@ -37,7 +37,45 @@ pub struct QuarantineRecord {
     pub restored: bool,
 }
 
+/// Lifecycle of one persisted containment action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainmentLedgerStatus {
+    Active,
+    RolledBack,
+}
+
+/// One reversible containment action recorded for 1-click rollback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainmentLedgerRecord {
+    pub action_id: String,
+    pub alert_id: Option<i64>,
+    pub event_id: String,
+    pub action_kind: ContainmentAction,
+    pub target_pid: Option<u32>,
+    pub target_ip: Option<String>,
+    pub target_path: Option<String>,
+    pub vault_id: Option<String>,
+    pub firewall_rule: Option<String>,
+    pub timestamp_utc: String,
+    pub status: ContainmentLedgerStatus,
+    pub rollback_at_utc: Option<String>,
+    pub rollback_error: Option<String>,
+    /// JSON rollback metadata (`RollbackDetails`) used to resume, unblock, or restore.
+    pub rollback_handle: String,
+}
+
+/// Structured rollback / containment IPC failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcRollbackError {
+    pub action_id: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
 /// UI -> service request.
+///
+/// Existing variants stay backward-compatible. New containment ops are additive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -45,6 +83,11 @@ pub enum IpcRequest {
     GetStatus,
     ListAlerts { limit: u32 },
     ListQuarantine,
+    ListContainmentActions { limit: u32 },
+    RollbackContainment { action_id: String },
+    ResumeProcess { action_id: String },
+    RemoveFirewallRule { action_id: String },
+    RestoreQuarantine { action_id: String },
 }
 
 /// Service -> UI response.
@@ -65,6 +108,15 @@ pub enum IpcResponse {
     },
     Quarantine {
         entries: Vec<QuarantineRecord>,
+    },
+    ContainmentActions {
+        actions: Vec<ContainmentLedgerRecord>,
+    },
+    ContainmentRolledBack {
+        action: ContainmentLedgerRecord,
+    },
+    RollbackRejected {
+        error: IpcRollbackError,
     },
     Error {
         message: String,
@@ -159,6 +211,99 @@ mod tests {
         write_frame(&mut buf, &IpcRequest::ListAlerts { limit: 25 }).unwrap();
         let decoded: IpcRequest = read_frame(&mut Cursor::new(buf)).unwrap();
         assert_eq!(decoded, IpcRequest::ListAlerts { limit: 25 });
+    }
+
+    fn sample_ledger_record() -> ContainmentLedgerRecord {
+        ContainmentLedgerRecord {
+            action_id: "act-1".to_string(),
+            alert_id: Some(7),
+            event_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            action_kind: crate::ContainmentAction::SuspendProcessTree,
+            target_pid: Some(4242),
+            target_ip: None,
+            target_path: Some(r"C:\Users\Public\locker.exe".to_string()),
+            vault_id: None,
+            firewall_rule: None,
+            timestamp_utc: "2026-12-19T04:00:00Z".to_string(),
+            status: ContainmentLedgerStatus::Active,
+            rollback_at_utc: None,
+            rollback_error: None,
+            rollback_handle: r#"{"kind":"suspended","pids":[4242],"root_pid":4242}"#.to_string(),
+        }
+    }
+
+    #[test]
+    fn containment_ledger_record_roundtrip() {
+        let record = sample_ledger_record();
+        let encoded = serde_json::to_vec(&record).unwrap();
+        let decoded: ContainmentLedgerRecord = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, record);
+        assert_eq!(decoded.status, ContainmentLedgerStatus::Active);
+    }
+
+    #[test]
+    fn containment_ipc_requests_roundtrip() {
+        let requests = [
+            IpcRequest::ListContainmentActions { limit: 10 },
+            IpcRequest::RollbackContainment {
+                action_id: "act-1".into(),
+            },
+            IpcRequest::ResumeProcess {
+                action_id: "act-1".into(),
+            },
+            IpcRequest::RemoveFirewallRule {
+                action_id: "act-2".into(),
+            },
+            IpcRequest::RestoreQuarantine {
+                action_id: "act-3".into(),
+            },
+        ];
+        for request in requests {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &request).unwrap();
+            let decoded: IpcRequest = read_frame(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(decoded, request);
+        }
+    }
+
+    #[test]
+    fn containment_ipc_responses_roundtrip() {
+        let record = sample_ledger_record();
+        let responses = [
+            IpcResponse::ContainmentActions {
+                actions: vec![record.clone()],
+            },
+            IpcResponse::ContainmentRolledBack {
+                action: ContainmentLedgerRecord {
+                    status: ContainmentLedgerStatus::RolledBack,
+                    rollback_at_utc: Some("2026-12-19T04:01:00Z".to_string()),
+                    ..record
+                },
+            },
+            IpcResponse::RollbackRejected {
+                error: IpcRollbackError {
+                    action_id: Some("act-1".to_string()),
+                    code: "already_rolled_back".to_string(),
+                    message: "action act-1 was already rolled back".to_string(),
+                },
+            },
+        ];
+        for response in responses {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &response).unwrap();
+            let decoded: IpcResponse = read_frame(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(decoded, response);
+        }
+    }
+
+    #[test]
+    fn legacy_ipc_ops_remain_backward_compatible() {
+        let ping: IpcRequest = serde_json::from_str(r#"{"op":"ping"}"#).unwrap();
+        assert_eq!(ping, IpcRequest::Ping);
+        let list: IpcRequest = serde_json::from_str(r#"{"op":"list_alerts","limit":25}"#).unwrap();
+        assert_eq!(list, IpcRequest::ListAlerts { limit: 25 });
+        let quarantine: IpcRequest = serde_json::from_str(r#"{"op":"list_quarantine"}"#).unwrap();
+        assert_eq!(quarantine, IpcRequest::ListQuarantine);
     }
 
     #[test]

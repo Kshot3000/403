@@ -1,8 +1,8 @@
 use chrono::Utc;
 use common::{BASELINE_DB_PATH, SERVICE_NAME};
 use service::{
-    ingest_event, start_etw_pipeline, start_ipc_server, BaselineStore, SharedBaselineStore,
-    SharedProcessTreeGraph,
+    process_event, start_etw_pipeline, start_ipc_server, PipelineObservation, ServiceRuntime,
+    SharedProcessTreeGraph, SharedRuntime,
 };
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -24,21 +24,24 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(service = SERVICE_NAME, "{SERVICE_NAME} booting...");
 
     let db_path = baseline_db_path();
-    let store = BaselineStore::open(&db_path)?;
-    store.verify_wal_mode()?;
-    store.ensure_learning_mode_started(Utc::now())?;
-    store.prune_expired_baseline(Utc::now())?;
+    let vault_root = service::runtime_vault_root();
+    let runtime = ServiceRuntime::open(&db_path, &vault_root)?;
+    runtime.store.verify_wal_mode()?;
+    runtime.store.ensure_learning_mode_started(Utc::now())?;
+    runtime.store.prune_expired_baseline(Utc::now())?;
     tracing::info!(
-        path = %store.path().display(),
-        journal_mode = %store.journal_mode()?,
-        learning_mode = store.is_learning_mode(Utc::now())?,
-        "Opened 7-day behavioral baseline"
+        path = %runtime.store.path().display(),
+        journal_mode = %runtime.store.journal_mode()?,
+        learning_mode = runtime.store.is_learning_mode(Utc::now())?,
+        vault = %runtime.vault_root().display(),
+        scorer = runtime.scorer.backend_name(),
+        "Opened 7-day behavioral baseline, Tier 1 scorer, and containment vault"
     );
-    let store: SharedBaselineStore = Arc::new(Mutex::new(store));
+    let runtime: SharedRuntime = Arc::new(Mutex::new(runtime));
 
-    let ipc_store = Arc::clone(&store);
+    let ipc_runtime = Arc::clone(&runtime);
     tokio::spawn(async move {
-        if let Err(err) = start_ipc_server(ipc_store).await {
+        if let Err(err) = start_ipc_server(ipc_runtime).await {
             tracing::error!("IPC server error: {err:?}");
         }
     });
@@ -57,18 +60,20 @@ async fn main() -> anyhow::Result<()> {
             graph.guardrail_context(event.process.pid, event.process.ppid, event.timestamp_utc)
         });
 
-        let decision = {
-            let guard = store
+        let outcome = {
+            let mut guard = runtime
                 .lock()
-                .map_err(|_| anyhow::anyhow!("baseline store lock poisoned"))?;
-            ingest_event(
-                &guard,
+                .map_err(|_| anyhow::anyhow!("service runtime lock poisoned"))?;
+            process_event(
+                &mut guard,
                 &event,
-                parent_image_name,
-                mutation_count_3s,
-                avg_entropy_3s,
-                false,
-                now,
+                PipelineObservation {
+                    parent_image_name,
+                    mutation_count_3s,
+                    avg_entropy_3s,
+                    opened_lsass_handle: false,
+                    now,
+                },
             )?
         };
 
@@ -76,15 +81,14 @@ async fn main() -> anyhow::Result<()> {
             event_id = %event.event_id,
             proc = %event.process.image_name,
             pid = event.process.pid,
-            hits = decision.hits.len(),
-            action = ?decision.action,
-            fast_path = decision.fast_path_override,
+            hits = outcome.decision.hits.len(),
+            action = ?outcome.decision.action,
+            fast_path = outcome.decision.fast_path_override,
+            risk_score = outcome.risk_score,
+            tier2_recommended = outcome.tier2_recommended,
+            contained = outcome.containment.is_some(),
             "Captured normalized telemetry event"
         );
-        // Next steps for Workstream 2:
-        // 1. Extract 20-dim Tier1FeatureVector
-        // 2. Score via ONNX Runtime (< 1ms)
-        // 3. If score >= 0.65 -> dispatch to Tier 2 SLM + Containment Engine
     }
 
     collector_handle.await??;

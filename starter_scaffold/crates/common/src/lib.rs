@@ -20,8 +20,8 @@ pub use identifiers::{
     SERVICE_BINARY, SERVICE_NAME, UI_BINARY,
 };
 pub use ipc::{
-    read_frame, write_frame, AlertRecord, IpcRequest, IpcResponse, QuarantineRecord,
-    IPC_MAX_FRAME_BYTES,
+    read_frame, write_frame, AlertRecord, ContainmentLedgerRecord, ContainmentLedgerStatus,
+    IpcRequest, IpcResponse, IpcRollbackError, QuarantineRecord, IPC_MAX_FRAME_BYTES,
 };
 
 /// Number of floats in the Tier 1 ONNX input vector.

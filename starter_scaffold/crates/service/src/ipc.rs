@@ -4,39 +4,72 @@
 //! serving is `#[cfg(windows)]`-gated and requires a Windows 10/11 VM.
 
 use crate::baseline::BaselineStore;
+use crate::runtime::{receipt_from_record, ServiceRuntime, SharedRuntime};
 use anyhow::{Context, Result};
 use chrono::Utc;
-use common::{read_frame, write_frame, IpcRequest, IpcResponse, IPC_PIPE_NAME, SERVICE_NAME};
+use common::{
+    read_frame, write_frame, ContainmentAction, ContainmentLedgerRecord, ContainmentLedgerStatus,
+    IpcRequest, IpcResponse, IpcRollbackError, IPC_PIPE_NAME, SERVICE_NAME,
+};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-/// Shared store handle used by the IPC dispatcher.
+/// Shared store handle used by older call sites that only need baseline reads.
 pub type SharedBaselineStore = Arc<Mutex<BaselineStore>>;
 
-/// Dispatches one request against the baseline store.
-pub fn handle_request(store: &BaselineStore, request: IpcRequest) -> IpcResponse {
+/// Protected DACL for `\\.\pipe\403Ipc`.
+///
+/// SYSTEM and Administrators get full control. Interactive users get read/write
+/// so `403.exe` can request 1-click rollback. The descriptor is protected so
+/// the default Everyone/anonymous ACLs are never applied.
+pub const IPC_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+
+/// Dispatches one request against the service runtime.
+pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcResponse {
     match request {
         IpcRequest::Ping => IpcResponse::Pong {
             service_name: SERVICE_NAME.to_string(),
         },
-        IpcRequest::GetStatus => match status_response(store) {
+        IpcRequest::GetStatus => match status_response(&runtime.store) {
             Ok(response) => response,
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },
         },
-        IpcRequest::ListAlerts { limit } => match store.list_alerts(limit.max(1)) {
+        IpcRequest::ListAlerts { limit } => match runtime.store.list_alerts(limit.max(1)) {
             Ok(alerts) => IpcResponse::Alerts { alerts },
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },
         },
-        IpcRequest::ListQuarantine => match store.list_quarantine() {
+        IpcRequest::ListQuarantine => match runtime.store.list_quarantine() {
             Ok(entries) => IpcResponse::Quarantine { entries },
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },
         },
+        IpcRequest::ListContainmentActions { limit } => {
+            match runtime.store.list_containment_actions(limit.max(1)) {
+                Ok(actions) => IpcResponse::ContainmentActions { actions },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::RollbackContainment { action_id } => rollback_action(runtime, &action_id, None),
+        IpcRequest::ResumeProcess { action_id } => rollback_action(
+            runtime,
+            &action_id,
+            Some(ContainmentAction::SuspendProcessTree),
+        ),
+        IpcRequest::RemoveFirewallRule { action_id } => rollback_action(
+            runtime,
+            &action_id,
+            Some(ContainmentAction::BlockOutboundIp),
+        ),
+        IpcRequest::RestoreQuarantine { action_id } => {
+            rollback_action(runtime, &action_id, Some(ContainmentAction::QuarantineFile))
+        }
     }
 }
 
@@ -50,16 +83,118 @@ fn status_response(store: &BaselineStore) -> Result<IpcResponse> {
     })
 }
 
+fn rollback_action(
+    runtime: &mut ServiceRuntime,
+    action_id: &str,
+    expected: Option<ContainmentAction>,
+) -> IpcResponse {
+    match rollback_action_inner(runtime, action_id, expected) {
+        Ok(action) => IpcResponse::ContainmentRolledBack { action },
+        Err(error) => IpcResponse::RollbackRejected { error },
+    }
+}
+
+fn rollback_action_inner(
+    runtime: &mut ServiceRuntime,
+    action_id: &str,
+    expected: Option<ContainmentAction>,
+) -> std::result::Result<ContainmentLedgerRecord, IpcRollbackError> {
+    let record = runtime
+        .store
+        .get_containment_action(action_id)
+        .map_err(|err| rollback_error(Some(action_id), "store_error", err.to_string()))?
+        .ok_or_else(|| {
+            rollback_error(
+                Some(action_id),
+                "unknown_action",
+                format!("unknown containment action id {action_id}"),
+            )
+        })?;
+
+    if record.status == ContainmentLedgerStatus::RolledBack {
+        return Err(rollback_error(
+            Some(action_id),
+            "already_rolled_back",
+            format!("action {action_id} was already rolled back"),
+        ));
+    }
+
+    if let Some(expected) = expected {
+        if record.action_kind != expected {
+            return Err(rollback_error(
+                Some(action_id),
+                "kind_mismatch",
+                format!(
+                    "action {action_id} is {:?}, expected {:?}",
+                    record.action_kind, expected
+                ),
+            ));
+        }
+    }
+
+    if runtime.engine.receipt(action_id).is_none() {
+        let receipt = receipt_from_record(&record)
+            .map_err(|err| rollback_error(Some(action_id), "invalid_handle", err.to_string()))?;
+        runtime.engine.remember_receipt(receipt);
+    }
+
+    match runtime.engine.rollback(action_id) {
+        Ok(_) => {
+            if let Some(vault_id) = record.vault_id.as_deref() {
+                let vault_path = runtime
+                    .engine
+                    .vault()
+                    .root()
+                    .join(format!("{vault_id}.bin"))
+                    .to_string_lossy()
+                    .into_owned();
+                runtime
+                    .store
+                    .mark_quarantine_restored(&vault_path)
+                    .map_err(|err| {
+                        rollback_error(Some(action_id), "store_error", err.to_string())
+                    })?;
+            }
+            runtime
+                .store
+                .mark_containment_rolled_back(action_id, Utc::now())
+                .map_err(|err| rollback_error(Some(action_id), "store_error", err.to_string()))
+        }
+        Err(err) => {
+            let message = err.to_string();
+            let _ = runtime
+                .store
+                .mark_containment_rollback_error(action_id, &message);
+            let code = if message.contains("already rolled back") {
+                "already_rolled_back"
+            } else if message.contains("unknown containment action") {
+                "unknown_action"
+            } else {
+                "rollback_failed"
+            };
+            Err(rollback_error(Some(action_id), code, message))
+        }
+    }
+}
+
+fn rollback_error(action_id: Option<&str>, code: &str, message: String) -> IpcRollbackError {
+    IpcRollbackError {
+        action_id: action_id.map(ToString::to_string),
+        code: code.to_string(),
+        message,
+    }
+}
+
 /// Reads one request frame, handles it, and writes one response frame.
-pub fn serve_one<S: Read + Write>(stream: &mut S, store: &BaselineStore) -> Result<()> {
+pub fn serve_one<S: Read + Write>(stream: &mut S, runtime: &mut ServiceRuntime) -> Result<()> {
     let request: IpcRequest = read_frame(stream).context("failed to read IPC request")?;
-    let response = handle_request(store, request);
+    let response = handle_request(runtime, request);
     write_frame(stream, &response).context("failed to write IPC response")?;
     Ok(())
 }
 
-/// Serves framed requests from a shared store until the stream ends.
-pub fn serve_stream<S: Read + Write>(stream: &mut S, store: &SharedBaselineStore) -> Result<()> {
+/// Serves framed requests from a shared runtime until the stream ends.
+pub fn serve_stream<S: Read + Write>(stream: &mut S, runtime: &SharedRuntime) -> Result<()> {
     loop {
         let request: IpcRequest = match read_frame(stream) {
             Ok(request) => request,
@@ -67,10 +202,10 @@ pub fn serve_stream<S: Read + Write>(stream: &mut S, store: &SharedBaselineStore
             Err(err) => return Err(err).context("failed to read IPC request"),
         };
         let response = {
-            let guard = store
+            let mut guard = runtime
                 .lock()
-                .map_err(|_| anyhow::anyhow!("baseline store lock poisoned"))?;
-            handle_request(&guard, request)
+                .map_err(|_| anyhow::anyhow!("service runtime lock poisoned"))?;
+            handle_request(&mut guard, request)
         };
         write_frame(stream, &response).context("failed to write IPC response")?;
     }
@@ -80,14 +215,14 @@ pub fn serve_stream<S: Read + Write>(stream: &mut S, store: &SharedBaselineStore
 ///
 /// Requires a Windows 10/11 VM. Linux builds compile a stub that returns an error
 /// if called.
-pub async fn start_ipc_server(store: SharedBaselineStore) -> Result<()> {
+pub async fn start_ipc_server(runtime: SharedRuntime) -> Result<()> {
     #[cfg(windows)]
     {
-        windows_pipe::serve(store).await
+        windows_pipe::serve(runtime).await
     }
     #[cfg(not(windows))]
     {
-        let _ = store;
+        let _ = runtime;
         tracing::info!(
             pipe = IPC_PIPE_NAME,
             "Named pipe transport is Windows-only; IPC framing remains available for local tests"
@@ -99,32 +234,102 @@ pub async fn start_ipc_server(store: SharedBaselineStore) -> Result<()> {
 #[cfg(windows)]
 mod windows_pipe {
     use super::*;
+    use anyhow::bail;
+    use std::ffi::c_void;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::windows::named_pipe::ServerOptions;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 
-    pub async fn serve(store: SharedBaselineStore) -> Result<()> {
-        tracing::info!(pipe = IPC_PIPE_NAME, "Starting 403 Named Pipe server");
+    pub async fn serve(runtime: SharedRuntime) -> Result<()> {
+        tracing::info!(
+            pipe = IPC_PIPE_NAME,
+            sddl = IPC_PIPE_SDDL,
+            "Starting 403 Named Pipe server"
+        );
+        let security = PipeSecurity::from_sddl(IPC_PIPE_SDDL)?;
         loop {
-            let server = ServerOptions::new()
-                .first_pipe_instance(false)
-                .create(IPC_PIPE_NAME)
-                .with_context(|| format!("failed to create named pipe {IPC_PIPE_NAME}"))?;
+            let server = create_pipe(&security)?;
             server
                 .connect()
                 .await
                 .context("named pipe client connect failed")?;
-            let store = Arc::clone(&store);
+            let runtime = Arc::clone(&runtime);
             tokio::spawn(async move {
-                if let Err(err) = serve_connected(server, store).await {
+                if let Err(err) = serve_connected(server, runtime).await {
                     tracing::warn!("IPC client session ended: {err:?}");
                 }
             });
         }
     }
 
+    fn create_pipe(security: &PipeSecurity) -> Result<NamedPipeServer> {
+        let mut options = ServerOptions::new();
+        options
+            .first_pipe_instance(false)
+            .reject_remote_clients(true);
+        unsafe {
+            options
+                .create_with_security_attributes_raw(IPC_PIPE_NAME, security.attrs_ptr())
+                .with_context(|| format!("failed to create named pipe {IPC_PIPE_NAME}"))
+        }
+    }
+
+    struct PipeSecurity {
+        descriptor: PSECURITY_DESCRIPTOR,
+        attrs: SECURITY_ATTRIBUTES,
+    }
+
+    impl PipeSecurity {
+        fn from_sddl(sddl: &str) -> Result<Self> {
+            let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || descriptor.is_null() {
+                bail!("failed to convert 403Ipc SDDL");
+            }
+            Ok(Self {
+                descriptor,
+                attrs: SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: descriptor,
+                    bInheritHandle: 0,
+                },
+            })
+        }
+
+        fn attrs_ptr(&self) -> *mut c_void {
+            &self.attrs as *const SECURITY_ATTRIBUTES as *mut c_void
+        }
+    }
+
+    // The descriptor is uniquely owned and only freed on drop.
+    unsafe impl Send for PipeSecurity {}
+
+    impl Drop for PipeSecurity {
+        fn drop(&mut self) {
+            if !self.descriptor.is_null() {
+                unsafe {
+                    LocalFree(self.descriptor as HLOCAL);
+                }
+                self.descriptor = std::ptr::null_mut();
+            }
+        }
+    }
+
     async fn serve_connected(
         mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
-        store: SharedBaselineStore,
+        runtime: SharedRuntime,
     ) -> Result<()> {
         loop {
             let request: IpcRequest = match read_frame_async(&mut pipe).await {
@@ -133,10 +338,10 @@ mod windows_pipe {
                 Err(err) => return Err(err).context("failed to read named pipe request"),
             };
             let response = {
-                let guard = store
+                let mut guard = runtime
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("baseline store lock poisoned"))?;
-                handle_request(&guard, request)
+                    .map_err(|_| anyhow::anyhow!("service runtime lock poisoned"))?;
+                handle_request(&mut guard, request)
             };
             write_frame_async(&mut pipe, &response).await?;
         }
@@ -180,23 +385,66 @@ mod windows_pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::baseline::{BaselineStore, NewAlert};
+    use crate::baseline::NewAlert;
+    #[cfg(not(windows))]
+    use crate::pipeline::{block_outbound_ip, process_event, quarantine_file, PipelineObservation};
+    use crate::runtime::ServiceRuntime;
+    #[cfg(not(windows))]
+    use chrono::TimeZone;
     use common::{ContainmentAction, IpcRequest, IpcResponse};
+    #[cfg(not(windows))]
+    use common::{EventType, IntegrityLevel, ProcessInfo, TelemetryEvent};
+    #[cfg(not(windows))]
+    use containment::{MockProcess, ProcessController};
+    use std::fs;
     use std::io::Cursor;
+    use uuid::Uuid;
 
-    fn store_with_learning() -> BaselineStore {
-        let store = BaselineStore::open_in_memory().unwrap();
-        store.ensure_learning_mode_started(Utc::now()).unwrap();
-        store
+    fn temp_vault() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("403-ipc-{}", Uuid::new_v4().simple()))
+    }
+
+    fn runtime_with_learning() -> (std::path::PathBuf, ServiceRuntime) {
+        let vault = temp_vault();
+        let runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        runtime
+            .store
+            .ensure_learning_mode_started(Utc::now())
+            .unwrap();
+        (vault, runtime)
+    }
+
+    #[cfg(not(windows))]
+    fn sample_event(pid: u32, name: &str, path: &str) -> TelemetryEvent {
+        TelemetryEvent {
+            event_id: Uuid::new_v4(),
+            timestamp_utc: Utc.with_ymd_and_hms(2026, 12, 19, 4, 0, 0).unwrap(),
+            event_type: EventType::FileWriteBurst,
+            process: ProcessInfo {
+                pid,
+                ppid: 1000,
+                image_name: name.to_string(),
+                image_path: path.to_string(),
+                command_line: Some(name.to_string()),
+                sha256: Some("d".repeat(64)),
+                is_signed: false,
+                signer_name: None,
+                integrity_level: Some(IntegrityLevel::Medium),
+                lineage: vec!["explorer.exe".to_string(), name.to_string()],
+            },
+            metrics_window_60s: None,
+            network_detail: None,
+            script_detail: None,
+        }
     }
 
     #[test]
     fn ping_roundtrip_over_memory_stream() {
-        let store = store_with_learning();
+        let (vault, mut runtime) = runtime_with_learning();
         let mut request_bytes = Vec::new();
         write_frame(&mut request_bytes, &IpcRequest::Ping).unwrap();
         let mut duplex = Duplex::new(request_bytes);
-        serve_one(&mut duplex, &store).unwrap();
+        serve_one(&mut duplex, &mut runtime).unwrap();
         let response: IpcResponse = read_frame(&mut Cursor::new(duplex.output)).unwrap();
         assert_eq!(
             response,
@@ -204,12 +452,14 @@ mod tests {
                 service_name: SERVICE_NAME.to_string(),
             }
         );
+        let _ = fs::remove_dir_all(vault);
     }
 
     #[test]
     fn list_alerts_returns_inserted_rows() {
-        let store = store_with_learning();
-        store
+        let (vault, runtime) = runtime_with_learning();
+        runtime
+            .store
             .insert_alert(NewAlert {
                 event_id: "550e8400-e29b-41d4-a716-446655440000",
                 timestamp: Utc::now(),
@@ -223,7 +473,8 @@ mod tests {
                 fast_path_override: false,
             })
             .unwrap();
-        let response = handle_request(&store, IpcRequest::ListAlerts { limit: 5 });
+        let mut runtime = runtime;
+        let response = handle_request(&mut runtime, IpcRequest::ListAlerts { limit: 5 });
         match response {
             IpcResponse::Alerts { alerts } => {
                 assert_eq!(alerts.len(), 1);
@@ -231,12 +482,13 @@ mod tests {
             }
             other => panic!("unexpected response {other:?}"),
         }
+        let _ = fs::remove_dir_all(vault);
     }
 
     #[test]
     fn get_status_reports_learning_mode() {
-        let store = store_with_learning();
-        match handle_request(&store, IpcRequest::GetStatus) {
+        let (vault, mut runtime) = runtime_with_learning();
+        match handle_request(&mut runtime, IpcRequest::GetStatus) {
             IpcResponse::Status {
                 service_name,
                 learning_mode,
@@ -250,6 +502,169 @@ mod tests {
             }
             other => panic!("unexpected response {other:?}"),
         }
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ransomware_suspend_rolls_back_over_ipc() {
+        let (vault, mut runtime) = runtime_with_learning();
+        runtime.engine.process_mut().insert(MockProcess {
+            pid: 4242,
+            parent_pid: 1000,
+            image_name: "locker.exe".into(),
+            image_path: r"C:\Users\Public\locker.exe".into(),
+        });
+        let event = sample_event(4242, "locker.exe", r"C:\Users\Public\locker.exe");
+        let outcome = process_event(
+            &mut runtime,
+            &event,
+            PipelineObservation {
+                parent_image_name: None,
+                mutation_count_3s: 64,
+                avg_entropy_3s: 7.5,
+                opened_lsass_handle: false,
+                now: event.timestamp_utc,
+            },
+        )
+        .unwrap();
+        let action_id = outcome.containment.unwrap().action_id;
+        assert!(runtime.engine.process().is_suspended(4242));
+
+        match handle_request(
+            &mut runtime,
+            IpcRequest::ResumeProcess {
+                action_id: action_id.clone(),
+            },
+        ) {
+            IpcResponse::ContainmentRolledBack { action } => {
+                assert_eq!(action.action_id, action_id);
+                assert_eq!(action.status, ContainmentLedgerStatus::RolledBack);
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+        assert!(!runtime.engine.process().is_suspended(4242));
+
+        match handle_request(
+            &mut runtime,
+            IpcRequest::RollbackContainment {
+                action_id: action_id.clone(),
+            },
+        ) {
+            IpcResponse::RollbackRejected { error } => {
+                assert_eq!(error.code, "already_rolled_back");
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn quarantine_restore_roundtrip_over_ipc() {
+        let (vault, mut runtime) = runtime_with_learning();
+        runtime.engine.process_mut().insert(MockProcess {
+            pid: 5252,
+            parent_pid: 1000,
+            image_name: "dropper.exe".into(),
+            image_path: r"C:\Users\Public\dropper.exe".into(),
+        });
+        let source = vault
+            .parent()
+            .unwrap()
+            .join(format!("403-ipc-src-{}.bin", Uuid::new_v4().simple()));
+        fs::write(&source, b"quarantine-bytes").unwrap();
+        let record = quarantine_file(
+            &mut runtime,
+            "evt-q",
+            5252,
+            "dropper.exe",
+            r"C:\Users\Public\dropper.exe",
+            source.to_str().unwrap(),
+            Utc::now(),
+        )
+        .unwrap();
+        assert!(!source.exists());
+        assert_eq!(record.action_kind, ContainmentAction::QuarantineFile);
+        assert!(record.vault_id.is_some());
+        assert_eq!(runtime.store.list_quarantine().unwrap().len(), 1);
+
+        match handle_request(
+            &mut runtime,
+            IpcRequest::RestoreQuarantine {
+                action_id: record.action_id.clone(),
+            },
+        ) {
+            IpcResponse::ContainmentRolledBack { action } => {
+                assert_eq!(action.status, ContainmentLedgerStatus::RolledBack);
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+        assert_eq!(fs::read(&source).unwrap(), b"quarantine-bytes");
+        assert!(runtime.store.list_quarantine().unwrap()[0].restored);
+        let _ = fs::remove_file(&source);
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn firewall_block_unblocks_over_ipc() {
+        let (vault, mut runtime) = runtime_with_learning();
+        let record = block_outbound_ip(
+            &mut runtime,
+            "evt-fw",
+            4242,
+            "beacon.exe",
+            r"C:\Users\Public\beacon.exe",
+            "203.0.113.10",
+            Utc::now(),
+        )
+        .unwrap();
+        let rule = record.firewall_rule.clone().expect("rule");
+        assert!(rule.starts_with("403-Block-4242"));
+        assert!(runtime.engine.firewall().rules.contains_key(&rule));
+
+        match handle_request(
+            &mut runtime,
+            IpcRequest::RemoveFirewallRule {
+                action_id: record.action_id.clone(),
+            },
+        ) {
+            IpcResponse::ContainmentRolledBack { action } => {
+                assert_eq!(action.status, ContainmentLedgerStatus::RolledBack);
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+        assert!(!runtime.engine.firewall().rules.contains_key(&rule));
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn pipe_sddl_locks_system_admin_and_interactive_user() {
+        assert_eq!(IPC_PIPE_SDDL, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+        assert!(IPC_PIPE_SDDL.contains(";;;SY"));
+        assert!(IPC_PIPE_SDDL.contains(";;;BA"));
+        assert!(IPC_PIPE_SDDL.contains(";;;IU"));
+        assert!(!IPC_PIPE_SDDL.contains(";;;WD"));
+        assert!(!IPC_PIPE_SDDL.contains(";;;AN"));
+    }
+
+    #[test]
+    fn unknown_rollback_returns_structured_error() {
+        let (vault, mut runtime) = runtime_with_learning();
+        match handle_request(
+            &mut runtime,
+            IpcRequest::RollbackContainment {
+                action_id: "missing".into(),
+            },
+        ) {
+            IpcResponse::RollbackRejected { error } => {
+                assert_eq!(error.code, "unknown_action");
+                assert_eq!(error.action_id.as_deref(), Some("missing"));
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+        let _ = fs::remove_dir_all(vault);
     }
 
     /// In-memory duplex: reads consume `input`, writes append to `output`.

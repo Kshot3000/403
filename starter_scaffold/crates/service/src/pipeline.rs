@@ -1,0 +1,620 @@
+//! End-to-end detection and reversible containment pipeline for `403Service`.
+//!
+//! Flow: TelemetryEvent -> baseline + process context -> guardrails (ransomware
+//! fast-path override) -> 20-feature Tier 1 score (`tier2_recommended` at
+//! `risk_score >= 0.65` or a high-signal heuristic) -> ContainmentEngine
+//! (protected OS allowlist + 7-day learning mode) -> persist alert + ledger.
+
+use crate::baseline::{BaselineStore, NewAlert, NewContainmentAction};
+use crate::engine::ingest_event;
+use crate::guardrails::GuardrailDecision;
+use crate::runtime::ServiceRuntime;
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
+use common::{
+    is_protected_containment_target, is_protected_os_process, ContainmentAction,
+    ContainmentLedgerRecord, IntegrityLevel, TelemetryEvent,
+};
+use containment::{
+    ContainmentEngine, ContainmentRequest, FirewallController, ProcessController, RollbackDetails,
+    RollbackReceipt,
+};
+use inference::features::{FeatureWindow, MetricsWindow, NetworkWindow, ProcessWindow};
+use inference::tier1_onnx::ALERT_THRESHOLD;
+use inference::{extract_features, RiskScorer};
+
+/// Outcome of one pipeline evaluation.
+#[derive(Debug, Clone)]
+pub struct PipelineOutcome {
+    pub decision: GuardrailDecision,
+    pub risk_score: f32,
+    pub tier2_recommended: bool,
+    pub features: [f32; common::TIER1_FEATURE_COUNT],
+    pub alert_ids: Vec<i64>,
+    pub containment: Option<ContainmentLedgerRecord>,
+    pub containment_blocked: Option<String>,
+}
+
+/// Inputs that are not carried on [`TelemetryEvent`] itself.
+#[derive(Debug, Clone)]
+pub struct PipelineObservation {
+    pub parent_image_name: Option<String>,
+    pub mutation_count_3s: u32,
+    pub avg_entropy_3s: f32,
+    pub opened_lsass_handle: bool,
+    pub now: DateTime<Utc>,
+}
+
+/// Runs the detection + containment pipeline against a live runtime.
+pub fn process_event(
+    runtime: &mut ServiceRuntime,
+    event: &TelemetryEvent,
+    observation: PipelineObservation,
+) -> Result<PipelineOutcome> {
+    let ServiceRuntime {
+        store,
+        scorer,
+        engine,
+    } = runtime;
+    process_event_with(store, scorer, engine, event, observation)
+}
+
+/// Same pipeline with explicit scorer / engine backends (tests inject mocks).
+pub fn process_event_with<S, P, F>(
+    store: &BaselineStore,
+    scorer: &mut S,
+    engine: &mut ContainmentEngine<P, F>,
+    event: &TelemetryEvent,
+    observation: PipelineObservation,
+) -> Result<PipelineOutcome>
+where
+    S: RiskScorer,
+    P: ProcessController,
+    F: FirewallController,
+{
+    let seen_binary = event
+        .process
+        .sha256
+        .as_deref()
+        .map(|sha| store.binary_seen(sha))
+        .transpose()?
+        .unwrap_or(false);
+    let seen_domain = event
+        .network_detail
+        .as_ref()
+        .and_then(|detail| detail.dns_domain.as_deref())
+        .map(|domain| store.domain_seen(domain))
+        .transpose()?
+        .unwrap_or(true);
+
+    let decision = ingest_event(
+        store,
+        event,
+        observation.parent_image_name.clone(),
+        observation.mutation_count_3s,
+        observation.avg_entropy_3s,
+        observation.opened_lsass_handle,
+        observation.now,
+    )?;
+
+    let window = feature_window(
+        event,
+        observation.parent_image_name.as_deref(),
+        observation.mutation_count_3s,
+        observation.avg_entropy_3s,
+        seen_binary,
+        seen_domain,
+    );
+    let features = extract_features(&window);
+    let risk_score = scorer
+        .score(&features)
+        .map_err(|err| anyhow!("tier 1 scoring failed: {err}"))?;
+    let high_signal = decision.triggered();
+    let tier2_recommended = risk_score >= ALERT_THRESHOLD || high_signal;
+
+    let alert_ids = if decision.triggered() {
+        store
+            .list_alerts(decision.hits.len() as u32)?
+            .into_iter()
+            .filter(|alert| alert.event_id == event.event_id.to_string())
+            .map(|alert| alert.id)
+            .collect()
+    } else if tier2_recommended {
+        let summary = format!("Tier 1 risk_score {risk_score:.3} >= {ALERT_THRESHOLD}");
+        let alert_id = store.insert_alert(NewAlert {
+            event_id: &event.event_id.to_string(),
+            timestamp: event.timestamp_utc,
+            rule_id: "tier1_risk_score",
+            severity: "high",
+            pid: Some(event.process.pid),
+            image_name: Some(event.process.image_name.as_str()),
+            summary: &summary,
+            action_taken: decision.action,
+            learning_mode: decision.learning_mode,
+            fast_path_override: decision.fast_path_override,
+        })?;
+        vec![alert_id]
+    } else {
+        Vec::new()
+    };
+
+    let mut containment = None;
+    let mut containment_blocked = None;
+    if should_execute_containment(&decision, event) {
+        match execute_decision(engine, event, &decision) {
+            Ok(receipt) => {
+                containment = Some(persist_engine_receipt(
+                    store,
+                    engine,
+                    &event.event_id.to_string(),
+                    alert_ids.first().copied(),
+                    &receipt,
+                    Some(event.process.pid),
+                    None,
+                    Some(event.process.image_path.as_str()),
+                    receipt.executed_at,
+                )?);
+            }
+            Err(err) => {
+                containment_blocked = Some(err);
+            }
+        }
+    } else if is_protected_target(event) && decision.triggered() {
+        containment_blocked = Some(format!(
+            "containment refused for protected OS target pid={} image={}",
+            event.process.pid, event.process.image_name
+        ));
+    }
+
+    Ok(PipelineOutcome {
+        decision,
+        risk_score,
+        tier2_recommended,
+        features,
+        alert_ids,
+        containment,
+        containment_blocked,
+    })
+}
+
+/// Suspend (if needed) and quarantine `file_path`, persisting vault + ledger rows.
+pub fn quarantine_file(
+    runtime: &mut ServiceRuntime,
+    event_id: &str,
+    pid: u32,
+    image_name: &str,
+    image_path: &str,
+    file_path: &str,
+    now: DateTime<Utc>,
+) -> Result<ContainmentLedgerRecord> {
+    enforce_runtime_target(pid, image_name, image_path)?;
+    if !runtime.engine.process().is_suspended(pid) {
+        let receipt = runtime
+            .engine
+            .execute(ContainmentRequest {
+                incident_id: event_id.to_string(),
+                action: ContainmentAction::SuspendProcessTree,
+                pid: Some(pid),
+                image_name: Some(image_name.to_string()),
+                image_path: Some(image_path.to_string()),
+                remote_ip: None,
+                file_path: None,
+            })
+            .map_err(|err| anyhow!(err.to_string()))?;
+        persist_engine_receipt(
+            &runtime.store,
+            &runtime.engine,
+            event_id,
+            None,
+            &receipt,
+            Some(pid),
+            None,
+            Some(image_path),
+            now,
+        )?;
+    }
+
+    let receipt = runtime
+        .engine
+        .execute(ContainmentRequest {
+            incident_id: event_id.to_string(),
+            action: ContainmentAction::QuarantineFile,
+            pid: Some(pid),
+            image_name: Some(image_name.to_string()),
+            image_path: Some(image_path.to_string()),
+            remote_ip: None,
+            file_path: Some(file_path.to_string()),
+        })
+        .map_err(|err| anyhow!(err.to_string()))?;
+
+    persist_engine_receipt(
+        &runtime.store,
+        &runtime.engine,
+        event_id,
+        None,
+        &receipt,
+        Some(pid),
+        None,
+        Some(file_path),
+        now,
+    )
+}
+
+/// Adds a `403-Block-<PID>` outbound rule and persists the ledger row.
+pub fn block_outbound_ip(
+    runtime: &mut ServiceRuntime,
+    event_id: &str,
+    pid: u32,
+    image_name: &str,
+    image_path: &str,
+    remote_ip: &str,
+    now: DateTime<Utc>,
+) -> Result<ContainmentLedgerRecord> {
+    enforce_runtime_target(pid, image_name, image_path)?;
+    let receipt = runtime
+        .engine
+        .execute(ContainmentRequest {
+            incident_id: event_id.to_string(),
+            action: ContainmentAction::BlockOutboundIp,
+            pid: Some(pid),
+            image_name: Some(image_name.to_string()),
+            image_path: Some(image_path.to_string()),
+            remote_ip: Some(remote_ip.to_string()),
+            file_path: None,
+        })
+        .map_err(|err| anyhow!(err.to_string()))?;
+    persist_engine_receipt(
+        &runtime.store,
+        &runtime.engine,
+        event_id,
+        None,
+        &receipt,
+        Some(pid),
+        Some(remote_ip),
+        Some(image_path),
+        now,
+    )
+}
+
+fn should_execute_containment(decision: &GuardrailDecision, event: &TelemetryEvent) -> bool {
+    if is_protected_target(event) {
+        return false;
+    }
+    decision.fast_path_override && decision.action == ContainmentAction::SuspendProcessTree
+}
+
+fn is_protected_target(event: &TelemetryEvent) -> bool {
+    is_protected_containment_target(event.process.pid, &event.process.image_name)
+        || is_protected_os_process(&event.process.image_path)
+}
+
+fn enforce_runtime_target(pid: u32, image_name: &str, image_path: &str) -> Result<()> {
+    if is_protected_containment_target(pid, image_name) || is_protected_os_process(image_path) {
+        return Err(anyhow!(
+            "containment refused for protected OS target pid={pid} image={image_name}"
+        ));
+    }
+    Ok(())
+}
+
+fn execute_decision<P: ProcessController, F: FirewallController>(
+    engine: &mut ContainmentEngine<P, F>,
+    event: &TelemetryEvent,
+    _decision: &GuardrailDecision,
+) -> std::result::Result<RollbackReceipt, String> {
+    engine
+        .ransomware_fast_path_suspend(
+            event.event_id.to_string(),
+            event.process.pid,
+            event.process.image_name.clone(),
+            event.process.image_path.clone(),
+        )
+        .map_err(|err| err.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_engine_receipt<P: ProcessController, F: FirewallController>(
+    store: &BaselineStore,
+    engine: &ContainmentEngine<P, F>,
+    event_id: &str,
+    alert_id: Option<i64>,
+    receipt: &RollbackReceipt,
+    target_pid: Option<u32>,
+    target_ip: Option<&str>,
+    target_path: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ContainmentLedgerRecord> {
+    let rollback_handle =
+        serde_json::to_string(&receipt.details).context("failed to encode rollback handle")?;
+    let (vault_id, firewall_rule, path) = match &receipt.details {
+        RollbackDetails::Firewall { rule_name } => (None, Some(rule_name.as_str()), target_path),
+        RollbackDetails::Quarantine {
+            vault_id,
+            original_path,
+        } => {
+            let manifest = engine
+                .vault()
+                .load_manifest(vault_id)
+                .map_err(|err| anyhow!(err.to_string()))?;
+            let vault_path = engine
+                .vault()
+                .root()
+                .join(format!("{vault_id}.bin"))
+                .to_string_lossy()
+                .into_owned();
+            store.insert_quarantine(&manifest.original_path, &vault_path, &manifest.sha256, now)?;
+            (Some(vault_id.as_str()), None, Some(original_path.as_str()))
+        }
+        RollbackDetails::Suspended { .. } | RollbackDetails::Terminated { .. } => {
+            (None, None, target_path)
+        }
+        RollbackDetails::Logged | RollbackDetails::Prompted => (None, None, target_path),
+    };
+
+    let persisted_pid = match &receipt.details {
+        RollbackDetails::Suspended { root_pid, .. } => Some(*root_pid),
+        RollbackDetails::Terminated { pid } => Some(*pid),
+        _ => target_pid,
+    };
+
+    store.insert_containment_action(NewContainmentAction {
+        action_id: &receipt.action_id,
+        alert_id,
+        event_id,
+        action_kind: receipt.action,
+        target_pid: persisted_pid,
+        target_ip,
+        target_path: path,
+        vault_id,
+        firewall_rule,
+        timestamp: now,
+        rollback_handle: &rollback_handle,
+    })
+}
+
+fn feature_window(
+    event: &TelemetryEvent,
+    parent_image_name: Option<&str>,
+    mutation_count_3s: u32,
+    avg_entropy_3s: f32,
+    seen_binary: bool,
+    seen_domain: bool,
+) -> FeatureWindow {
+    let metrics = event.metrics_window_60s.clone().unwrap_or_default();
+    let files_modified = if metrics.files_modified_count > 0 {
+        metrics.files_modified_count as f32
+    } else {
+        mutation_count_3s as f32
+    };
+    let avg_entropy = if metrics.avg_written_file_entropy > 0.0 {
+        metrics.avg_written_file_entropy
+    } else {
+        avg_entropy_3s
+    };
+    FeatureWindow {
+        process: ProcessWindow {
+            image_name: Some(event.process.image_name.clone()),
+            image_path: Some(event.process.image_path.clone()),
+            command_line: event.process.command_line.clone(),
+            is_signed: Some(event.process.is_signed),
+            signer_name: event.process.signer_name.clone(),
+            integrity_level: event.process.integrity_level.map(integrity_label),
+            lineage: event.process.lineage.clone(),
+        },
+        parent_image_name: parent_image_name.map(ToString::to_string),
+        metrics_window_60s: Some(MetricsWindow {
+            child_processes_spawned: metrics.child_processes_spawned as f32,
+            files_modified_count: files_modified,
+            files_renamed_count: metrics.files_renamed_count as f32,
+            avg_written_file_entropy: avg_entropy,
+            unique_external_ips: metrics.unique_external_ips as f32,
+        }),
+        network_detail: event.network_detail.as_ref().map(|detail| NetworkWindow {
+            dns_domain: detail.dns_domain.clone(),
+        }),
+        seen_in_7day_baseline: Some(seen_binary),
+        domain_seen_in_baseline: Some(seen_domain),
+        dns_domain: event
+            .network_detail
+            .as_ref()
+            .and_then(|detail| detail.dns_domain.clone()),
+        ..FeatureWindow::default()
+    }
+}
+
+fn integrity_label(level: IntegrityLevel) -> String {
+    match level {
+        IntegrityLevel::Untrusted => "untrusted".to_string(),
+        IntegrityLevel::Low => "low".to_string(),
+        IntegrityLevel::Medium => "medium".to_string(),
+        IntegrityLevel::High => "high".to_string(),
+        IntegrityLevel::System => "system".to_string(),
+        IntegrityLevel::Unknown => "unknown".to_string(),
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use crate::runtime::ServiceRuntime;
+    use chrono::TimeZone;
+    use common::{EventType, ProcessInfo};
+    use containment::{MockProcess, ProcessController};
+    use std::fs;
+    use uuid::Uuid;
+
+    struct FixedScorer(f32);
+
+    impl RiskScorer for FixedScorer {
+        fn score(
+            &mut self,
+            _features: &[f32; common::TIER1_FEATURE_COUNT],
+        ) -> std::result::Result<f32, inference::tier1_onnx::ScorerError> {
+            Ok(self.0)
+        }
+    }
+
+    fn temp_vault() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("403-pipeline-{}", Uuid::new_v4().simple()))
+    }
+
+    fn sample_event(pid: u32, name: &str, path: &str, signed: bool) -> TelemetryEvent {
+        TelemetryEvent {
+            event_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
+            timestamp_utc: Utc.with_ymd_and_hms(2026, 12, 19, 4, 0, 0).unwrap(),
+            event_type: EventType::FileWriteBurst,
+            process: ProcessInfo {
+                pid,
+                ppid: 1000,
+                image_name: name.to_string(),
+                image_path: path.to_string(),
+                command_line: Some(name.to_string()),
+                sha256: Some("c".repeat(64)),
+                is_signed: signed,
+                signer_name: None,
+                integrity_level: Some(IntegrityLevel::Medium),
+                lineage: vec!["explorer.exe".to_string(), name.to_string()],
+            },
+            metrics_window_60s: None,
+            network_detail: None,
+            script_detail: None,
+        }
+    }
+
+    fn observation(mutations: u32, entropy: f32, now: DateTime<Utc>) -> PipelineObservation {
+        PipelineObservation {
+            parent_image_name: None,
+            mutation_count_3s: mutations,
+            avg_entropy_3s: entropy,
+            opened_lsass_handle: false,
+            now,
+        }
+    }
+
+    fn seed_process(runtime: &mut ServiceRuntime, pid: u32, name: &str, path: &str) {
+        runtime.engine.process_mut().insert(MockProcess {
+            pid,
+            parent_pid: 1000,
+            image_name: name.to_string(),
+            image_path: path.to_string(),
+        });
+    }
+
+    #[test]
+    fn ransomware_fast_path_suspends_during_learning_and_persists_ledger() {
+        let vault = temp_vault();
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        runtime
+            .store
+            .ensure_learning_mode_started(Utc.with_ymd_and_hms(2026, 12, 19, 4, 0, 0).unwrap())
+            .unwrap();
+        seed_process(
+            &mut runtime,
+            4242,
+            "locker.exe",
+            r"C:\Users\Public\locker.exe",
+        );
+        let event = sample_event(4242, "locker.exe", r"C:\Users\Public\locker.exe", false);
+        let outcome = process_event(
+            &mut runtime,
+            &event,
+            observation(64, 7.5, event.timestamp_utc),
+        )
+        .unwrap();
+        assert!(outcome.decision.learning_mode);
+        assert!(outcome.decision.fast_path_override);
+        assert!(outcome.tier2_recommended);
+        assert!(runtime.engine.process().is_suspended(4242));
+        let record = outcome.containment.expect("ledger row");
+        assert_eq!(record.action_kind, ContainmentAction::SuspendProcessTree);
+        assert_eq!(record.target_pid, Some(4242));
+        assert_eq!(record.status, common::ContainmentLedgerStatus::Active);
+        let listed = runtime.store.list_containment_actions(10).unwrap();
+        assert_eq!(listed.len(), 1);
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn protected_lsass_and_csrss_are_not_contained() {
+        for (pid, name, path) in [
+            (512, "lsass.exe", r"C:\Windows\System32\lsass.exe"),
+            (513, "csrss.exe", r"C:\Windows\System32\csrss.exe"),
+        ] {
+            let vault = temp_vault();
+            let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+            seed_process(&mut runtime, pid, name, path);
+            let event = sample_event(pid, name, path, true);
+            let outcome = process_event(
+                &mut runtime,
+                &event,
+                observation(80, 7.8, event.timestamp_utc),
+            )
+            .unwrap();
+            assert!(outcome.decision.triggered());
+            assert_eq!(outcome.decision.action, ContainmentAction::LogOnly);
+            assert!(!outcome.decision.fast_path_override);
+            assert!(outcome.containment.is_none());
+            assert!(outcome.containment_blocked.is_some());
+            assert!(!runtime.engine.process().is_suspended(pid));
+            assert!(runtime
+                .store
+                .list_containment_actions(10)
+                .unwrap()
+                .is_empty());
+            let _ = fs::remove_dir_all(vault);
+        }
+    }
+
+    #[test]
+    fn high_tier1_score_sets_tier2_recommended() {
+        let vault = temp_vault();
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        runtime
+            .store
+            .ensure_learning_mode_started(Utc.with_ymd_and_hms(2026, 12, 19, 4, 0, 0).unwrap())
+            .unwrap();
+        let event = sample_event(4343, "dropper.exe", r"C:\Users\Public\dropper.exe", false);
+        let mut scorer = FixedScorer(0.65);
+        let outcome = process_event_with(
+            &runtime.store,
+            &mut scorer,
+            &mut runtime.engine,
+            &event,
+            observation(0, 0.0, event.timestamp_utc),
+        )
+        .unwrap();
+        assert!(outcome.risk_score >= ALERT_THRESHOLD);
+        assert!(outcome.tier2_recommended);
+        assert_eq!(outcome.decision.action, ContainmentAction::LogOnly);
+        assert!(!runtime.engine.process().is_suspended(4343));
+
+        let mut low = FixedScorer(0.64);
+        let benign = sample_event(100, "notepad.exe", r"C:\Windows\System32\notepad.exe", true);
+        let low_outcome = process_event_with(
+            &runtime.store,
+            &mut low,
+            &mut runtime.engine,
+            &benign,
+            observation(0, 0.0, benign.timestamp_utc),
+        )
+        .unwrap();
+        assert!(!low_outcome.tier2_recommended);
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn heuristic_unsigned_temp_also_recommends_tier2() {
+        let vault = temp_vault();
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        let event = sample_event(4444, "dropper.exe", r"C:\Users\Public\dropper.exe", false);
+        let outcome = process_event(
+            &mut runtime,
+            &event,
+            observation(0, 0.0, event.timestamp_utc),
+        )
+        .unwrap();
+        assert!(outcome.risk_score >= ALERT_THRESHOLD);
+        assert!(outcome.tier2_recommended);
+        let _ = fs::remove_dir_all(vault);
+    }
+}

@@ -140,7 +140,7 @@ mod tests {
         write_frame(&mut buf, &IpcRequest::ListAlerts { limit: 25 }).unwrap();
         let decoded: IpcRequest = read_frame(&mut Cursor::new(buf)).unwrap();
         assert_eq!(decoded, IpcRequest::ListAlerts { limit: 25 });
-        let desktop = DesktopRequest::from_common(decoded);
+        let desktop = DesktopRequest::from_common(decoded).unwrap();
         assert_eq!(desktop, DesktopRequest::ListAlerts { limit: 25 });
     }
 

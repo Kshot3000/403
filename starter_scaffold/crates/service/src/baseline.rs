@@ -1,12 +1,15 @@
 //! SQLite WAL 7-day behavioral baseline, Learning Mode, and retention pruning.
 //!
-//! Tables: `baseline_binaries`, `baseline_domains`, `alerts`, `quarantine_vault`.
-//! Learning Mode lasts [`LEARNING_MODE_DAYS`] and logs anomalies without
-//! aggressive auto-blocking, except the ransomware fast-path.
+//! Tables: `baseline_binaries`, `baseline_domains`, `alerts`, `quarantine_vault`,
+//! `containment_actions`. Learning Mode lasts [`LEARNING_MODE_DAYS`] and logs
+//! anomalies without aggressive auto-blocking, except the ransomware fast-path.
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration, Utc};
-use common::{AlertRecord, ContainmentAction, QuarantineRecord, LEARNING_MODE_DAYS};
+use common::{
+    AlertRecord, ContainmentAction, ContainmentLedgerRecord, ContainmentLedgerStatus,
+    QuarantineRecord, LEARNING_MODE_DAYS,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -21,6 +24,22 @@ pub struct BaselineBinary {
     pub image_name: String,
     pub is_signed: bool,
     pub signer_name: Option<String>,
+}
+
+/// Fields persisted for one reversible containment action.
+#[derive(Debug, Clone)]
+pub struct NewContainmentAction<'a> {
+    pub action_id: &'a str,
+    pub alert_id: Option<i64>,
+    pub event_id: &'a str,
+    pub action_kind: ContainmentAction,
+    pub target_pid: Option<u32>,
+    pub target_ip: Option<&'a str>,
+    pub target_path: Option<&'a str>,
+    pub vault_id: Option<&'a str>,
+    pub firewall_rule: Option<&'a str>,
+    pub timestamp: DateTime<Utc>,
+    pub rollback_handle: &'a str,
 }
 
 /// Fields persisted for one guardrail or baseline alert.
@@ -131,12 +150,32 @@ impl BaselineStore {
                 quarantined_at_utc TEXT NOT NULL,
                 restored INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS containment_actions (
+                action_id TEXT PRIMARY KEY,
+                alert_id INTEGER,
+                event_id TEXT NOT NULL,
+                action_kind TEXT NOT NULL,
+                target_pid INTEGER,
+                target_ip TEXT,
+                target_path TEXT,
+                vault_id TEXT,
+                firewall_rule TEXT,
+                timestamp_utc TEXT NOT NULL,
+                status TEXT NOT NULL,
+                rollback_at_utc TEXT,
+                rollback_error TEXT,
+                rollback_handle TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_baseline_binaries_last_seen
                 ON baseline_binaries(last_seen_utc);
             CREATE INDEX IF NOT EXISTS idx_baseline_domains_last_seen
                 ON baseline_domains(last_seen_utc);
             CREATE INDEX IF NOT EXISTS idx_alerts_timestamp
                 ON alerts(timestamp_utc);
+            CREATE INDEX IF NOT EXISTS idx_containment_actions_timestamp
+                ON containment_actions(timestamp_utc);
+            CREATE INDEX IF NOT EXISTS idx_containment_actions_status
+                ON containment_actions(status);
             "#,
         )
         .context("failed to create baseline schema")?;
@@ -442,6 +481,169 @@ impl BaselineStore {
         Ok(entries)
     }
 
+    pub fn insert_containment_action(
+        &self,
+        action: NewContainmentAction<'_>,
+    ) -> Result<ContainmentLedgerRecord> {
+        let conn = self.lock()?;
+        conn.execute(
+            r#"
+            INSERT INTO containment_actions(
+                action_id, alert_id, event_id, action_kind, target_pid, target_ip,
+                target_path, vault_id, firewall_rule, timestamp_utc, status,
+                rollback_at_utc, rollback_error, rollback_handle
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12)
+            "#,
+            params![
+                action.action_id,
+                action.alert_id,
+                action.event_id,
+                action_to_sql(action.action_kind),
+                action.target_pid.map(|value| value as i64),
+                action.target_ip,
+                action.target_path,
+                action.vault_id,
+                action.firewall_rule,
+                action.timestamp.to_rfc3339(),
+                status_to_sql(ContainmentLedgerStatus::Active),
+                action.rollback_handle,
+            ],
+        )
+        .context("failed to insert containment action")?;
+        drop(conn);
+        self.get_containment_action(action.action_id)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "containment action {} missing after insert",
+                    action.action_id
+                )
+            })
+    }
+
+    pub fn get_containment_action(
+        &self,
+        action_id: &str,
+    ) -> Result<Option<ContainmentLedgerRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT action_id, alert_id, event_id, action_kind, target_pid, target_ip,
+                       target_path, vault_id, firewall_rule, timestamp_utc, status,
+                       rollback_at_utc, rollback_error, rollback_handle
+                FROM containment_actions
+                WHERE action_id = ?1
+                "#,
+            )
+            .context("failed to prepare containment action lookup")?;
+        let mut rows = stmt
+            .query(params![action_id])
+            .context("failed to query containment action")?;
+        match rows.next().context("failed to read containment action")? {
+            Some(row) => Ok(Some(decode_containment_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_containment_actions(&self, limit: u32) -> Result<Vec<ContainmentLedgerRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT action_id, alert_id, event_id, action_kind, target_pid, target_ip,
+                       target_path, vault_id, firewall_rule, timestamp_utc, status,
+                       rollback_at_utc, rollback_error, rollback_handle
+                FROM containment_actions
+                ORDER BY timestamp_utc DESC, action_id DESC
+                LIMIT ?1
+                "#,
+            )
+            .context("failed to prepare containment action query")?;
+        let mut rows = stmt
+            .query(params![limit as i64])
+            .context("failed to query containment actions")?;
+        let mut actions = Vec::new();
+        while let Some(row) = rows.next().context("failed to read containment action")? {
+            actions.push(decode_containment_row(row)?);
+        }
+        Ok(actions)
+    }
+
+    pub fn list_active_containment_actions(&self) -> Result<Vec<ContainmentLedgerRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT action_id, alert_id, event_id, action_kind, target_pid, target_ip,
+                       target_path, vault_id, firewall_rule, timestamp_utc, status,
+                       rollback_at_utc, rollback_error, rollback_handle
+                FROM containment_actions
+                WHERE status = 'active'
+                ORDER BY timestamp_utc ASC, action_id ASC
+                "#,
+            )
+            .context("failed to prepare active containment query")?;
+        let mut rows = stmt
+            .query([])
+            .context("failed to query active containment actions")?;
+        let mut actions = Vec::new();
+        while let Some(row) = rows.next().context("failed to read containment action")? {
+            actions.push(decode_containment_row(row)?);
+        }
+        Ok(actions)
+    }
+
+    pub fn mark_containment_rolled_back(
+        &self,
+        action_id: &str,
+        rolled_back_at: DateTime<Utc>,
+    ) -> Result<ContainmentLedgerRecord> {
+        let conn = self.lock()?;
+        let updated = conn
+            .execute(
+                r#"
+                UPDATE containment_actions
+                SET status = ?1, rollback_at_utc = ?2, rollback_error = NULL
+                WHERE action_id = ?3 AND status = ?4
+                "#,
+                params![
+                    status_to_sql(ContainmentLedgerStatus::RolledBack),
+                    rolled_back_at.to_rfc3339(),
+                    action_id,
+                    status_to_sql(ContainmentLedgerStatus::Active),
+                ],
+            )
+            .context("failed to mark containment action rolled back")?;
+        drop(conn);
+        if updated == 0 {
+            return Err(anyhow!(
+                "containment action {action_id} was not active for rollback"
+            ));
+        }
+        self.get_containment_action(action_id)?
+            .ok_or_else(|| anyhow!("containment action {action_id} missing after rollback"))
+    }
+
+    pub fn mark_containment_rollback_error(&self, action_id: &str, error: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE containment_actions SET rollback_error = ?1 WHERE action_id = ?2",
+            params![error, action_id],
+        )
+        .context("failed to persist containment rollback error")?;
+        Ok(())
+    }
+
+    pub fn mark_quarantine_restored(&self, vault_path: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE quarantine_vault SET restored = 1 WHERE vault_path = ?1",
+            params![vault_path],
+        )
+        .context("failed to mark quarantine row restored")?;
+        Ok(())
+    }
+
     /// Deletes baseline binary/domain rows whose last sighting is older than 7 days.
     pub fn prune_expired_baseline(&self, now: DateTime<Utc>) -> Result<usize> {
         let cutoff = (now - Duration::days(LEARNING_MODE_DAYS)).to_rfc3339();
@@ -489,6 +691,45 @@ fn action_from_sql(raw: &str) -> Result<ContainmentAction> {
     }
 }
 
+fn status_to_sql(status: ContainmentLedgerStatus) -> &'static str {
+    match status {
+        ContainmentLedgerStatus::Active => "active",
+        ContainmentLedgerStatus::RolledBack => "rolled_back",
+    }
+}
+
+fn status_from_sql(raw: &str) -> Result<ContainmentLedgerStatus> {
+    match raw {
+        "active" => Ok(ContainmentLedgerStatus::Active),
+        "rolled_back" => Ok(ContainmentLedgerStatus::RolledBack),
+        other => Err(anyhow!("unknown containment ledger status {other}")),
+    }
+}
+
+fn decode_containment_row(row: &rusqlite::Row<'_>) -> Result<ContainmentLedgerRecord> {
+    let action_kind: String = row.get(3).context("failed to decode action_kind")?;
+    let status: String = row.get(10).context("failed to decode containment status")?;
+    Ok(ContainmentLedgerRecord {
+        action_id: row.get(0).context("failed to decode action_id")?,
+        alert_id: row.get(1).context("failed to decode alert_id")?,
+        event_id: row.get(2).context("failed to decode event_id")?,
+        action_kind: action_from_sql(&action_kind)?,
+        target_pid: row
+            .get::<_, Option<i64>>(4)
+            .context("failed to decode target_pid")?
+            .map(|value| value as u32),
+        target_ip: row.get(5).context("failed to decode target_ip")?,
+        target_path: row.get(6).context("failed to decode target_path")?,
+        vault_id: row.get(7).context("failed to decode vault_id")?,
+        firewall_rule: row.get(8).context("failed to decode firewall_rule")?,
+        timestamp_utc: row.get(9).context("failed to decode timestamp_utc")?,
+        status: status_from_sql(&status)?,
+        rollback_at_utc: row.get(11).context("failed to decode rollback_at_utc")?,
+        rollback_error: row.get(12).context("failed to decode rollback_error")?,
+        rollback_handle: row.get(13).context("failed to decode rollback_handle")?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +775,7 @@ mod tests {
             "baseline_domains",
             "alerts",
             "quarantine_vault",
+            "containment_actions",
         ] {
             let count: i64 = conn
                 .query_row(
@@ -632,5 +874,48 @@ mod tests {
         let vault = store.list_quarantine().unwrap();
         assert_eq!(vault.len(), 1);
         assert!(!vault[0].restored);
+    }
+
+    #[test]
+    fn containment_ledger_roundtrip_and_idempotent_reopen() {
+        let path = temp_db_path();
+        let store = BaselineStore::open(&path).unwrap();
+        let now = t0();
+        let inserted = store
+            .insert_containment_action(NewContainmentAction {
+                action_id: "act-ledger-1",
+                alert_id: Some(1),
+                event_id: "550e8400-e29b-41d4-a716-446655440000",
+                action_kind: ContainmentAction::SuspendProcessTree,
+                target_pid: Some(4242),
+                target_ip: None,
+                target_path: Some(r"C:\Users\Public\locker.exe"),
+                vault_id: None,
+                firewall_rule: None,
+                timestamp: now,
+                rollback_handle: r#"{"kind":"suspended","pids":[4242],"root_pid":4242}"#,
+            })
+            .unwrap();
+        assert_eq!(inserted.status, ContainmentLedgerStatus::Active);
+        assert_eq!(inserted.target_pid, Some(4242));
+        drop(store);
+
+        let reopened = BaselineStore::open(&path).unwrap();
+        let listed = reopened.list_containment_actions(10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].action_id, "act-ledger-1");
+        let rolled = reopened
+            .mark_containment_rolled_back("act-ledger-1", now + Duration::seconds(5))
+            .unwrap();
+        assert_eq!(rolled.status, ContainmentLedgerStatus::RolledBack);
+        assert!(rolled.rollback_at_utc.is_some());
+        assert!(reopened
+            .mark_containment_rolled_back("act-ledger-1", now)
+            .is_err());
+
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }
