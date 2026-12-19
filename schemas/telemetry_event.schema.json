@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TelemetryEvent",
+  "description": "Normalized Windows ETW event and process-tree snapshot passed from Collector to Tier 1/Tier 2.",
+  "type": "object",
+  "required": [
+    "event_id",
+    "timestamp_utc",
+    "event_type",
+    "process"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "process_start",
+        "process_stop",
+        "file_write_burst",
+        "network_connect",
+        "dns_query",
+        "powershell_script_block"
+      ]
+    },
+    "process": {
+      "type": "object",
+      "required": [
+        "pid",
+        "ppid",
+        "image_name",
+        "image_path",
+        "is_signed"
+      ],
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ppid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "image_name": {
+          "type": "string"
+        },
+        "image_path": {
+          "type": "string"
+        },
+        "command_line": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "is_signed": {
+          "type": "boolean"
+        },
+        "signer_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "integrity_level": {
+          "type": "string",
+          "enum": [
+            "untrusted",
+            "low",
+            "medium",
+            "high",
+            "system",
+            "unknown"
+          ]
+        },
+        "lineage": {
+          "type": "array",
+          "description": "Ordered ancestor chain from root parent down to current process",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "metrics_window_60s": {
+      "type": "object",
+      "properties": {
+        "child_processes_spawned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "files_modified_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "files_renamed_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "avg_written_file_entropy": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 8.0
+        },
+        "unique_external_ips": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outbound_bytes_total": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "network_detail": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "remote_ip": {
+          "type": "string"
+        },
+        "remote_port": {
+          "type": "integer"
+        },
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "TCP",
+            "UDP"
+          ]
+        },
+        "dns_domain": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "script_detail": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "script_snippet_truncated": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "obfuscation_score": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        }
+      }
+    }
+  }
+}

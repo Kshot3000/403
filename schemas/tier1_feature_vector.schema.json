@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tier1FeatureVector",
+  "description": "Exact ordered 20-float feature vector consumed by tier1_classifier.onnx. Python training and Rust inference MUST preserve this exact index order.",
+  "type": "object",
+  "properties": {
+    "features": {
+      "type": "array",
+      "minItems": 20,
+      "maxItems": 20,
+      "items": {
+        "type": "number"
+      }
+    }
+  },
+  "x-feature-index-map": [
+    {
+      "index": 0,
+      "name": "is_signed",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 1,
+      "name": "is_microsoft_signed",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 2,
+      "name": "is_running_from_temp_or_appdata",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 3,
+      "name": "is_running_from_system32",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 4,
+      "name": "parent_is_office_or_browser",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 5,
+      "name": "child_is_lolbin",
+      "type": "binary (0 or 1) - powershell/cmd/wscript/mshta/rundll32/certutil"
+    },
+    {
+      "index": 6,
+      "name": "cmdline_length",
+      "type": "float (clipped 0..4096)"
+    },
+    {
+      "index": 7,
+      "name": "cmdline_shannon_entropy",
+      "type": "float (0.0..8.0)"
+    },
+    {
+      "index": 8,
+      "name": "has_encoded_command_flag",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 9,
+      "name": "has_hidden_window_flag",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 10,
+      "name": "has_url_in_cmdline",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 11,
+      "name": "lineage_depth",
+      "type": "float (1..20)"
+    },
+    {
+      "index": 12,
+      "name": "seen_in_7day_baseline",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 13,
+      "name": "child_spawn_rate_60s",
+      "type": "float"
+    },
+    {
+      "index": 14,
+      "name": "files_modified_60s",
+      "type": "float"
+    },
+    {
+      "index": 15,
+      "name": "files_renamed_60s",
+      "type": "float"
+    },
+    {
+      "index": 16,
+      "name": "avg_written_file_entropy",
+      "type": "float (0.0..8.0)"
+    },
+    {
+      "index": 17,
+      "name": "unique_external_ips_60s",
+      "type": "float"
+    },
+    {
+      "index": 18,
+      "name": "domain_seen_in_baseline",
+      "type": "binary (0 or 1)"
+    },
+    {
+      "index": 19,
+      "name": "integrity_level_numeric",
+      "type": "float (0=untrusted..5=system)"
+    }
+  ]
+}

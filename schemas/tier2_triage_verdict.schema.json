@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tier2TriageVerdict",
+  "description": "Strict JSON output enforced via GBNF grammar on the Tier 2 local SLM.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "confidence",
+    "mitre_tactic",
+    "recommended_action",
+    "plain_english_summary",
+    "key_indicators"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "benign",
+        "suspicious",
+        "malicious"
+      ]
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "mitre_tactic": {
+      "type": "string",
+      "enum": [
+        "none",
+        "execution",
+        "persistence",
+        "privilege_escalation",
+        "defense_evasion",
+        "credential_access",
+        "discovery",
+        "command_and_control",
+        "exfiltration",
+        "impact_ransomware"
+      ]
+    },
+    "recommended_action": {
+      "type": "string",
+      "enum": [
+        "log_only",
+        "prompt_user",
+        "suspend_process_tree",
+        "block_outbound_ip",
+        "quarantine_file"
+      ]
+    },
+    "plain_english_summary": {
+      "type": "string",
+      "maxLength": 280
+    },
+    "key_indicators": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "type": "string",
+        "maxLength": 120
+      }
+    }
+  }
+}
