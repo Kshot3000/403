@@ -1,5 +1,6 @@
 //! Offline embedded and catalog checks for a pinned local image. No path lookup
 //! from telemetry, publisher inference or containment authority.
+#[cfg(feature = "offline-catalog")]
 mod catalog;
 use super::kernel_process::Signature;
 use std::time::{Duration, Instant};
@@ -234,6 +235,9 @@ fn verify(
         expected,
         Instant::now(),
         handle,
+        #[cfg(not(feature = "offline-catalog"))]
+        |_| false,
+        #[cfg(feature = "offline-catalog")]
         |path| catalog::lookup(file, path),
         snapshot,
         native_call,
