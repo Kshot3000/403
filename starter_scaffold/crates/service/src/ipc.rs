@@ -17,6 +17,13 @@ use std::sync::{Arc, Mutex};
 /// Shared store handle used by older call sites that only need baseline reads.
 pub type SharedBaselineStore = Arc<Mutex<BaselineStore>>;
 
+/// Protected DACL for `\\.\pipe\403Ipc`.
+///
+/// SYSTEM and Administrators get full control. Interactive users get read/write
+/// so `403.exe` can request 1-click rollback. The descriptor is protected so
+/// the default Everyone/anonymous ACLs are never applied.
+pub const IPC_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+
 /// Dispatches one request against the service runtime.
 pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcResponse {
     match request {
@@ -141,7 +148,12 @@ fn rollback_action_inner(
                     .join(format!("{vault_id}.bin"))
                     .to_string_lossy()
                     .into_owned();
-                let _ = runtime.store.mark_quarantine_restored(&vault_path);
+                runtime
+                    .store
+                    .mark_quarantine_restored(&vault_path)
+                    .map_err(|err| {
+                        rollback_error(Some(action_id), "store_error", err.to_string())
+                    })?;
             }
             runtime
                 .store
@@ -222,16 +234,25 @@ pub async fn start_ipc_server(runtime: SharedRuntime) -> Result<()> {
 #[cfg(windows)]
 mod windows_pipe {
     use super::*;
+    use anyhow::bail;
+    use std::ffi::c_void;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::windows::named_pipe::ServerOptions;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 
     pub async fn serve(runtime: SharedRuntime) -> Result<()> {
-        tracing::info!(pipe = IPC_PIPE_NAME, "Starting 403 Named Pipe server");
+        tracing::info!(
+            pipe = IPC_PIPE_NAME,
+            sddl = IPC_PIPE_SDDL,
+            "Starting 403 Named Pipe server"
+        );
+        let security = PipeSecurity::from_sddl(IPC_PIPE_SDDL)?;
         loop {
-            let server = ServerOptions::new()
-                .first_pipe_instance(false)
-                .create(IPC_PIPE_NAME)
-                .with_context(|| format!("failed to create named pipe {IPC_PIPE_NAME}"))?;
+            let server = create_pipe(&security)?;
             server
                 .connect()
                 .await
@@ -242,6 +263,67 @@ mod windows_pipe {
                     tracing::warn!("IPC client session ended: {err:?}");
                 }
             });
+        }
+    }
+
+    fn create_pipe(security: &PipeSecurity) -> Result<NamedPipeServer> {
+        let mut options = ServerOptions::new();
+        options
+            .first_pipe_instance(false)
+            .reject_remote_clients(true);
+        unsafe {
+            options
+                .create_with_security_attributes_raw(IPC_PIPE_NAME, security.attrs_ptr())
+                .with_context(|| format!("failed to create named pipe {IPC_PIPE_NAME}"))
+        }
+    }
+
+    struct PipeSecurity {
+        descriptor: PSECURITY_DESCRIPTOR,
+        attrs: SECURITY_ATTRIBUTES,
+    }
+
+    impl PipeSecurity {
+        fn from_sddl(sddl: &str) -> Result<Self> {
+            let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || descriptor.is_null() {
+                bail!("failed to convert 403Ipc SDDL");
+            }
+            Ok(Self {
+                descriptor,
+                attrs: SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: descriptor,
+                    bInheritHandle: 0,
+                },
+            })
+        }
+
+        fn attrs_ptr(&self) -> *mut c_void {
+            &self.attrs as *const SECURITY_ATTRIBUTES as *mut c_void
+        }
+    }
+
+    // The descriptor is uniquely owned and only freed on drop.
+    unsafe impl Send for PipeSecurity {}
+
+    impl Drop for PipeSecurity {
+        fn drop(&mut self) {
+            if !self.descriptor.is_null() {
+                unsafe {
+                    LocalFree(self.descriptor as HLOCAL);
+                }
+                self.descriptor = std::ptr::null_mut();
+            }
         }
     }
 
@@ -304,13 +386,15 @@ mod windows_pipe {
 mod tests {
     use super::*;
     use crate::baseline::NewAlert;
+    #[cfg(not(windows))]
     use crate::pipeline::{block_outbound_ip, process_event, quarantine_file, PipelineObservation};
     use crate::runtime::ServiceRuntime;
+    #[cfg(not(windows))]
     use chrono::TimeZone;
-    use common::{
-        ContainmentAction, EventType, IntegrityLevel, IpcRequest, IpcResponse, ProcessInfo,
-        TelemetryEvent,
-    };
+    use common::{ContainmentAction, IpcRequest, IpcResponse};
+    #[cfg(not(windows))]
+    use common::{EventType, IntegrityLevel, ProcessInfo, TelemetryEvent};
+    #[cfg(not(windows))]
     use containment::{MockProcess, ProcessController};
     use std::fs;
     use std::io::Cursor;
@@ -330,6 +414,7 @@ mod tests {
         (vault, runtime)
     }
 
+    #[cfg(not(windows))]
     fn sample_event(pid: u32, name: &str, path: &str) -> TelemetryEvent {
         TelemetryEvent {
             event_id: Uuid::new_v4(),
@@ -420,6 +505,7 @@ mod tests {
         let _ = fs::remove_dir_all(vault);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn ransomware_suspend_rolls_back_over_ipc() {
         let (vault, mut runtime) = runtime_with_learning();
@@ -473,6 +559,7 @@ mod tests {
         let _ = fs::remove_dir_all(vault);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn quarantine_restore_roundtrip_over_ipc() {
         let (vault, mut runtime) = runtime_with_learning();
@@ -519,6 +606,7 @@ mod tests {
         let _ = fs::remove_dir_all(vault);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn firewall_block_unblocks_over_ipc() {
         let (vault, mut runtime) = runtime_with_learning();
@@ -549,6 +637,16 @@ mod tests {
         }
         assert!(!runtime.engine.firewall().rules.contains_key(&rule));
         let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn pipe_sddl_locks_system_admin_and_interactive_user() {
+        assert_eq!(IPC_PIPE_SDDL, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+        assert!(IPC_PIPE_SDDL.contains(";;;SY"));
+        assert!(IPC_PIPE_SDDL.contains(";;;BA"));
+        assert!(IPC_PIPE_SDDL.contains(";;;IU"));
+        assert!(!IPC_PIPE_SDDL.contains(";;;WD"));
+        assert!(!IPC_PIPE_SDDL.contains(";;;AN"));
     }
 
     #[test]

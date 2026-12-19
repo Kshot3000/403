@@ -1,5 +1,10 @@
 //! End-to-end pipeline coverage: ransomware fast-path, allowlist, Tier 1
 //! recommendation, quarantine restore, and firewall unblock over IPC.
+//!
+//! These tests use the recording process/firewall backends and therefore run
+//! on Linux CI. Windows acceptance still needs a real 10/11 host.
+
+#![cfg(not(windows))]
 
 use chrono::{TimeZone, Utc};
 use common::{

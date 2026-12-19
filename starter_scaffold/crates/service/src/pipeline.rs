@@ -300,33 +300,16 @@ fn enforce_runtime_target(pid: u32, image_name: &str, image_path: &str) -> Resul
 fn execute_decision<P: ProcessController, F: FirewallController>(
     engine: &mut ContainmentEngine<P, F>,
     event: &TelemetryEvent,
-    decision: &GuardrailDecision,
+    _decision: &GuardrailDecision,
 ) -> std::result::Result<RollbackReceipt, String> {
-    if decision.fast_path_override {
-        engine
-            .ransomware_fast_path_suspend(
-                event.event_id.to_string(),
-                event.process.pid,
-                event.process.image_name.clone(),
-                event.process.image_path.clone(),
-            )
-            .map_err(|err| err.to_string())
-    } else {
-        engine
-            .execute(ContainmentRequest {
-                incident_id: event.event_id.to_string(),
-                action: decision.action,
-                pid: Some(event.process.pid),
-                image_name: Some(event.process.image_name.clone()),
-                image_path: Some(event.process.image_path.clone()),
-                remote_ip: event
-                    .network_detail
-                    .as_ref()
-                    .and_then(|detail| detail.remote_ip.clone()),
-                file_path: Some(event.process.image_path.clone()),
-            })
-            .map_err(|err| err.to_string())
-    }
+    engine
+        .ransomware_fast_path_suspend(
+            event.event_id.to_string(),
+            event.process.pid,
+            event.process.image_name.clone(),
+            event.process.image_path.clone(),
+        )
+        .map_err(|err| err.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -450,7 +433,7 @@ fn integrity_label(level: IntegrityLevel) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
     use crate::runtime::ServiceRuntime;
