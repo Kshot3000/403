@@ -3,9 +3,15 @@
 
 #[cfg(any(windows, test))]
 pub mod authenticode;
+pub mod dispatch;
+pub mod dns_client;
 pub mod ingress;
+pub mod kernel_file;
 pub mod kernel_process;
+pub mod packed;
+pub mod powershell;
 pub mod session;
+pub mod tcpip;
 
 use crate::{ingest_event, BaselineStore, SharedProcessTreeGraph};
 use anyhow::{bail, ensure, Result};
