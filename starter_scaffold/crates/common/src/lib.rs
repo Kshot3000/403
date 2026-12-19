@@ -13,8 +13,9 @@ pub mod identifiers;
 pub mod ipc;
 
 pub use identifiers::{
-    is_protected_os_process, BASELINE_DB_PATH, FIREWALL_RULE_PREFIX, IPC_PIPE_NAME,
-    LEARNING_MODE_DAYS, PROTECTED_OS_PROCESSES, QUARANTINE_VAULT_DIR, SERVICE_BINARY, SERVICE_NAME,
+    is_protected_containment_target, is_protected_os_pid, is_protected_os_process,
+    process_file_name, BASELINE_DB_PATH, FIREWALL_RULE_PREFIX, IPC_PIPE_NAME, LEARNING_MODE_DAYS,
+    PROTECTED_OS_PIDS, PROTECTED_OS_PROCESSES, QUARANTINE_VAULT_DIR, SERVICE_BINARY, SERVICE_NAME,
     UI_BINARY,
 };
 pub use ipc::{

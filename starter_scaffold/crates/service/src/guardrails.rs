@@ -3,7 +3,10 @@
 //! Learning Mode logs anomalies without aggressive auto-blocking, except rule 4
 //! which always marks an immediate `SuspendProcessTree` override before Tier 2.
 
-use common::{is_protected_os_process, shannon_entropy, ContainmentAction, ProcessInfo};
+use common::{
+    is_protected_containment_target, is_protected_os_process, shannon_entropy, ContainmentAction,
+    ProcessInfo,
+};
 
 /// Command-line Shannon entropy threshold for encoded PowerShell.
 pub const ENCODED_PS_ENTROPY_THRESHOLD: f32 = 4.5;
@@ -117,8 +120,9 @@ pub fn evaluate(observation: &GuardrailObservation, learning_mode: bool) -> Guar
     let ransomware = hits
         .iter()
         .any(|hit| hit.rule == GuardrailRule::RansomwareFastPath);
-    let protected = is_protected_os_process(&observation.process.image_name)
-        || is_protected_os_process(&observation.process.image_path);
+    let protected =
+        is_protected_containment_target(observation.process.pid, &observation.process.image_name)
+            || is_protected_os_process(&observation.process.image_path);
 
     let (action, fast_path_override) = if hits.is_empty() || protected {
         (ContainmentAction::LogOnly, false)
@@ -529,6 +533,26 @@ mod tests {
         assert!(decision.triggered());
         assert_eq!(decision.action, ContainmentAction::LogOnly);
         assert!(!decision.fast_path_override);
+    }
+
+    #[test]
+    fn protected_kernel_pids_are_never_suspended() {
+        for pid in [0_u32, 4] {
+            let mut proc = process(
+                "locker.exe",
+                r"C:\Users\Public\locker.exe",
+                Some("locker.exe"),
+                false,
+            );
+            proc.pid = pid;
+            let mut obs = observation(proc);
+            obs.mutation_count_3s = 80;
+            obs.avg_entropy_3s = 7.8;
+            let decision = evaluate(&obs, false);
+            assert!(decision.triggered());
+            assert_eq!(decision.action, ContainmentAction::LogOnly);
+            assert!(!decision.fast_path_override);
+        }
     }
 
     #[test]
