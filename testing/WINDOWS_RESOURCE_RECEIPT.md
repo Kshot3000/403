@@ -11,6 +11,17 @@ $sha = git rev-parse HEAD
 .\testing\Measure-403Resources.ps1 -ProcessId 2345,3456 -Mode Tray -Commit $sha -Seconds 60
 ```
 
+## First record which executables are being tested
+
+Use an extracted candidate directory containing the service and desktop binaries at its root. This does not run the installer or either executable:
+
+```powershell
+$sha = git rev-parse HEAD  # use the real source SHA recorded by the packaging job
+.\testing\Get-403BundleReceipt.ps1 -BundleRoot C:\403-test\candidate -Commit $sha -Architecture x64
+```
+
+Keep this JSON with the resource receipt. It records exact file sizes and SHA-256 digests and checks the architecture declared in both [Windows executable headers](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format). It does not prove who built the files, that they match the declared SHA, that signatures are trusted, that the installer works, or even that the executables can launch. Compare the digests with the packaging job's trusted records and do the native smoke run separately. Run `testing/Test-403BundleReceipt.ps1` to exercise the checker against inert local header fixtures.
+
 ## Acceptance evidence
 
 - Record Windows edition/build, logical CPUs, RAM, source SHA, packaged artifact identity, and feature state. Report a disconnected UI or collector stub as such.
