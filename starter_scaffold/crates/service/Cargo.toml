@@ -9,7 +9,7 @@ name = "service"
 path = "src/lib.rs"
 
 [[bin]]
-name = "service"
+name = "403d"
 path = "src/main.rs"
 
 [dependencies]
@@ -20,10 +20,13 @@ chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
 
-# Windows-only ETW / Win32 dependencies. Keep these gated so Linux CI can build.
-# Live Kernel-Process / Kernel-File / DNS / PowerShell subscription requires a
-# Windows 10/11 test VM with Administrator or SYSTEM privileges.
+# Windows-only ETW / Win32 / Named Pipe dependencies. Keep these gated so Linux CI can build.
+# Live Kernel-Process / Kernel-File / DNS / PowerShell subscription and `\\.\pipe\403Ipc`
+# require a Windows 10/11 test VM with Administrator or SYSTEM privileges.
 [target.'cfg(windows)'.dependencies]
 # ferrisetw = "1.1"
 # windows = { version = "0.58", features = ["Win32_System_Threading", "Win32_Security_WinTrust"] }
