@@ -1,29 +1,85 @@
-use service::{start_etw_pipeline, SharedProcessTreeGraph};
-use std::sync::Arc;
+use chrono::{Duration, Utc};
+use common::{BASELINE_DB_PATH, SERVICE_NAME};
+use service::{
+    ingest_event, start_etw_pipeline, start_ipc_server, BaselineStore, SharedBaselineStore,
+    SharedProcessTreeGraph,
+};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
-    tracing::info!("Local AI PC Security Service booting...");
+    tracing::info!(service = SERVICE_NAME, "{SERVICE_NAME} booting...");
+
+    let db_path = baseline_db_path();
+    let store = BaselineStore::open(&db_path)?;
+    store.verify_wal_mode()?;
+    store.ensure_learning_mode_started(Utc::now())?;
+    store.prune_expired_baseline(Utc::now())?;
+    tracing::info!(
+        path = %store.path().display(),
+        journal_mode = %store.journal_mode()?,
+        learning_mode = store.is_learning_mode(Utc::now())?,
+        "Opened 7-day behavioral baseline"
+    );
+    let store: SharedBaselineStore = Arc::new(Mutex::new(store));
+
+    let ipc_store = Arc::clone(&store);
+    tokio::spawn(async move {
+        if let Err(err) = start_ipc_server(ipc_store).await {
+            tracing::error!("IPC server error: {err:?}");
+        }
+    });
 
     let tree = Arc::new(SharedProcessTreeGraph::new());
     let (tx, mut rx) = mpsc::channel(4096);
 
-    let collector_handle = tokio::spawn(async move {
-        if let Err(e) = start_etw_pipeline(tree, tx).await {
-            tracing::error!("ETW pipeline error: {e:?}");
+    let collector_handle = tokio::spawn({
+        let tree = Arc::clone(&tree);
+        async move {
+            if let Err(e) = start_etw_pipeline(tree, tx).await {
+                tracing::error!("ETW pipeline error: {e:?}");
+            }
         }
     });
 
     while let Some(event) = rx.recv().await {
+        let now = Utc::now();
+        let parent_image_name = tree.with_graph(|graph| {
+            graph
+                .get(event.process.ppid)
+                .map(|node| node.image_name.clone())
+        });
+        let (mutation_count_3s, avg_entropy_3s) = tree.with_graph_mut(|graph| {
+            graph.file_mutations_in(event.process.pid, now, Duration::seconds(3))
+        });
+
+        let decision = {
+            let guard = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("baseline store lock poisoned"))?;
+            ingest_event(
+                &guard,
+                &event,
+                parent_image_name,
+                mutation_count_3s,
+                avg_entropy_3s,
+                false,
+                now,
+            )?
+        };
+
         tracing::info!(
             event_id = %event.event_id,
             proc = %event.process.image_name,
             pid = event.process.pid,
+            hits = decision.hits.len(),
+            action = ?decision.action,
+            fast_path = decision.fast_path_override,
             "Captured normalized telemetry event"
         );
-        // Next steps for Agents 2 & 3:
+        // Next steps for Workstream 2:
         // 1. Extract 20-dim Tier1FeatureVector
         // 2. Score via ONNX Runtime (< 1ms)
         // 3. If score >= 0.65 -> dispatch to Tier 2 SLM + Containment Engine
@@ -31,4 +87,16 @@ async fn main() -> anyhow::Result<()> {
 
     collector_handle.await?;
     Ok(())
+}
+
+fn baseline_db_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        std::path::PathBuf::from(BASELINE_DB_PATH)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = BASELINE_DB_PATH;
+        std::env::temp_dir().join("403-baseline.sqlite")
+    }
 }

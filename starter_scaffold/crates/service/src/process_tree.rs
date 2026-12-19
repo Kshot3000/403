@@ -70,7 +70,6 @@ impl ProcessNode {
             connections: VecDeque::new(),
         }
     }
-
 }
 
 /// In-memory process tree with a sliding metrics window (default 60 seconds).
@@ -288,13 +287,38 @@ impl ProcessTreeGraph {
         metrics.files_modified_count as f32 / secs
     }
 
-    /// File writes observed in the most recent `burst` interval (ransomware heuristic helper).
-    pub fn file_writes_in(
+    /// File writes plus renames and average write entropy in the most recent `burst` interval.
+    pub fn file_mutations_in(
         &mut self,
         pid: u32,
         now: DateTime<Utc>,
         burst: Duration,
     ) -> (u32, f32) {
+        self.prune(now);
+        let Some(node) = self.nodes.get(&pid) else {
+            return (0, 0.0);
+        };
+        let cutoff = now - burst;
+        let writes: Vec<&TimedEntropy> = node
+            .file_writes
+            .iter()
+            .filter(|sample| sample.at >= cutoff && sample.at <= now)
+            .collect();
+        let rename_count = node
+            .file_renames
+            .iter()
+            .filter(|sample| sample.at >= cutoff && sample.at <= now)
+            .count() as u32;
+        let avg = if writes.is_empty() {
+            0.0
+        } else {
+            writes.iter().map(|sample| sample.entropy).sum::<f32>() / writes.len() as f32
+        };
+        (writes.len() as u32 + rename_count, avg.clamp(0.0, 8.0))
+    }
+
+    /// File writes observed in the most recent `burst` interval (ransomware heuristic helper).
+    pub fn file_writes_in(&mut self, pid: u32, now: DateTime<Utc>, burst: Duration) -> (u32, f32) {
         self.prune(now);
         let Some(node) = self.nodes.get(&pid) else {
             return (0, 0.0);
@@ -484,13 +508,7 @@ mod tests {
         let mut graph = ProcessTreeGraph::new();
         let now = t0();
         start(&mut graph, 1, 0, "explorer.exe", now);
-        start(
-            &mut graph,
-            2,
-            1,
-            "notepad.exe",
-            now + Duration::seconds(90),
-        );
+        start(&mut graph, 2, 1, "notepad.exe", now + Duration::seconds(90));
         assert_eq!(
             graph.lineage(2),
             vec!["explorer.exe".to_string(), "notepad.exe".to_string()]
@@ -517,18 +535,17 @@ mod tests {
         graph.record_file_write(42, 1.0, now);
         graph.record_process_stop(42, now + Duration::seconds(1));
 
-        start(
-            &mut graph,
-            42,
-            2,
-            "new.exe",
-            now + Duration::seconds(2),
-        );
+        start(&mut graph, 42, 2, "new.exe", now + Duration::seconds(2));
         let node = graph.get(42).unwrap();
         assert_eq!(node.image_name, "new.exe");
         assert_eq!(node.parent_pid, 2);
         assert!(node.stopped_at.is_none());
-        assert_eq!(graph.metrics(42, now + Duration::seconds(2)).files_modified_count, 0);
+        assert_eq!(
+            graph
+                .metrics(42, now + Duration::seconds(2))
+                .files_modified_count,
+            0
+        );
         assert_eq!(graph.children_of(1), Vec::<u32>::new());
         assert_eq!(graph.children_of(2), vec![42]);
     }
@@ -584,7 +601,8 @@ mod tests {
         for i in 0..5 {
             graph.record_file_write(88, 7.6, now + Duration::seconds(i));
         }
-        let (count, avg) = graph.file_writes_in(88, now + Duration::seconds(4), Duration::seconds(3));
+        let (count, avg) =
+            graph.file_writes_in(88, now + Duration::seconds(4), Duration::seconds(3));
         // Writes at t+1, t+2, t+3, t+4 fall inside a 3-second lookback from t+4.
         assert_eq!(count, 4);
         assert!((avg - 7.6).abs() < 1e-5);
@@ -594,6 +612,20 @@ mod tests {
             graph.file_writes_in(88, now + Duration::seconds(20), Duration::seconds(3));
         assert_eq!(later_count, 1);
         assert!((later_avg - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ransomware_mutation_helper_counts_writes_and_renames() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 91, 1, "locker.exe", now);
+        graph.record_file_write(91, 7.5, now);
+        graph.record_file_write(91, 7.7, now + Duration::seconds(1));
+        graph.record_file_rename(91, now + Duration::seconds(1));
+        let (count, avg) =
+            graph.file_mutations_in(91, now + Duration::seconds(1), Duration::seconds(3));
+        assert_eq!(count, 3);
+        assert!((avg - 7.6).abs() < 1e-5);
     }
 
     #[test]

@@ -78,9 +78,8 @@ async fn emit_sample_event(
         );
     });
 
-    let (lineage, metrics) = tree.with_graph_mut(|graph| {
-        (graph.lineage(4242), graph.metrics(4242, now))
-    });
+    let (lineage, metrics) =
+        tree.with_graph_mut(|graph| (graph.lineage(4242), graph.metrics(4242, now)));
 
     let event = TelemetryEvent {
         event_id: Uuid::new_v4(),
