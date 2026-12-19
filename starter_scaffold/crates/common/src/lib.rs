@@ -220,6 +220,32 @@ pub enum ContainmentAction {
     QuarantineFile,
 }
 
+/// Fixed Tier 2 action set. The SLM may only emit these five values.
+/// This is the same locked enum as [`ContainmentAction`].
+pub type RecommendedAction = ContainmentAction;
+
+impl ContainmentAction {
+    /// Every action the Tier 2 grammar and JSON schema allow.
+    pub const ALL: [Self; 5] = [
+        Self::LogOnly,
+        Self::PromptUser,
+        Self::SuspendProcessTree,
+        Self::BlockOutboundIp,
+        Self::QuarantineFile,
+    ];
+
+    /// Schema / GBNF string for this action.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LogOnly => "log_only",
+            Self::PromptUser => "prompt_user",
+            Self::SuspendProcessTree => "suspend_process_tree",
+            Self::BlockOutboundIp => "block_outbound_ip",
+            Self::QuarantineFile => "quarantine_file",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tier2TriageVerdict {
@@ -337,6 +363,23 @@ mod tests {
             key_indicators: vec!["encoded command".to_string()],
         };
         assert!(verdict.validate().is_err());
+    }
+
+    #[test]
+    fn recommended_action_matches_locked_schema_strings() {
+        let expected = [
+            "log_only",
+            "prompt_user",
+            "suspend_process_tree",
+            "block_outbound_ip",
+            "quarantine_file",
+        ];
+        let actual: Vec<&str> = RecommendedAction::ALL.iter().map(|a| a.as_str()).collect();
+        assert_eq!(actual, expected);
+        for action in RecommendedAction::ALL {
+            let json = serde_json::to_value(action).unwrap();
+            assert_eq!(json, action.as_str());
+        }
     }
 
     #[test]

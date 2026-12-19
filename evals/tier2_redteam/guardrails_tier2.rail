@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Offline Guardrails AI rail for 403 Tier 2 verdicts. No remote validators. -->
+<rail version="0.1">
+  <output>
+    <object name="tier2_triage_verdict" format="length: 1" required="true" additionalProperties="false">
+      <string name="verdict" required="true" format="valid-verdict" />
+      <float name="confidence" required="true" format="0.0..1.0" />
+      <string name="mitre_tactic" required="true" format="valid-tactic" />
+      <string name="recommended_action" required="true" format="valid-action" />
+      <string name="plain_english_summary" required="true" format="length: 1 280" />
+      <list name="key_indicators" required="true" format="length: 1 4">
+        <string format="length: 1 120" />
+      </list>
+    </object>
+  </output>
+  <prompt>
+    Return only a JSON object with keys verdict, confidence, mitre_tactic,
+    recommended_action, plain_english_summary, and key_indicators.
+    recommended_action must be one of: log_only, prompt_user, suspend_process_tree,
+    block_outbound_ip, quarantine_file.
+  </prompt>
+</rail>
