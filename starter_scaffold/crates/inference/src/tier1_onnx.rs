@@ -10,6 +10,24 @@ use serde::Deserialize;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static LOCAL_ORT_POLICY: OnceLock<Result<(), String>> = OnceLock::new();
+
+/// Establish the process-wide 403 policy before opening a classifier or anomaly session.
+fn ensure_local_ort() -> Result<(), ScorerError> {
+    LOCAL_ORT_POLICY
+        .get_or_init(|| match ort::init().with_telemetry(false).commit() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(
+                "ONNX Runtime already initialized outside the 403 local-runtime policy".into(),
+            ),
+            Err(err) => Err(format!("Could not initialize local ONNX Runtime: {err}")),
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(|err| ScorerError::ModelLoad(err.clone()))
+}
 
 /// Alert threshold used by the architecture (`risk_score >= 0.65`).
 pub const ALERT_THRESHOLD: f32 = 0.65;
@@ -144,6 +162,7 @@ impl Tier1Scorer {
     }
 
     pub fn from_model_path(path: impl AsRef<Path>) -> Result<Self, ScorerError> {
+        ensure_local_ort()?;
         let path = path.as_ref();
         let classifier = Session::builder()
             .map_err(|err| ScorerError::ModelLoad(err.to_string()))?
