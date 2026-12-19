@@ -1,6 +1,4 @@
-mod etw_collector;
-
-use etw_collector::{start_etw_pipeline, ProcessTreeCache};
+use service::{start_etw_pipeline, SharedProcessTreeGraph};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -9,7 +7,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     tracing::info!("Local AI PC Security Service booting...");
 
-    let tree = Arc::new(ProcessTreeCache::default());
+    let tree = Arc::new(SharedProcessTreeGraph::new());
     let (tx, mut rx) = mpsc::channel(4096);
 
     let collector_handle = tokio::spawn(async move {

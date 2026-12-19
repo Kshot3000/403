@@ -1,0 +1,629 @@
+//! Cross-platform 60-second sliding-window process tree.
+//!
+//! Links `pid -> parent_pid -> children`, retains live processes for lineage,
+//! and aggregates file-write velocity plus Shannon entropy over the window.
+//! Windows ETW / Win32 collectors feed this graph; the graph itself has no
+//! platform-specific APIs so Linux CI can unit-test it.
+
+use chrono::{DateTime, Duration, Utc};
+use common::{shannon_entropy, WindowMetrics60s};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::RwLock;
+
+/// Default sliding window used by Tier 1 metrics.
+pub const DEFAULT_WINDOW_SECS: i64 = 60;
+
+#[derive(Debug, Clone)]
+struct TimedEntropy {
+    at: DateTime<Utc>,
+    entropy: f32,
+}
+
+#[derive(Debug, Clone)]
+struct TimedStamp {
+    at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct TimedNetwork {
+    at: DateTime<Utc>,
+    remote_ip: String,
+    outbound_bytes: u64,
+}
+
+/// One process currently tracked by the graph.
+#[derive(Debug, Clone)]
+pub struct ProcessNode {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub image_name: String,
+    pub image_path: String,
+    pub command_line: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub stopped_at: Option<DateTime<Utc>>,
+    file_writes: VecDeque<TimedEntropy>,
+    file_renames: VecDeque<TimedStamp>,
+    child_spawns: VecDeque<TimedStamp>,
+    connections: VecDeque<TimedNetwork>,
+}
+
+impl ProcessNode {
+    fn new(
+        pid: u32,
+        parent_pid: u32,
+        image_name: String,
+        image_path: String,
+        command_line: Option<String>,
+        started_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            pid,
+            parent_pid,
+            image_name,
+            image_path,
+            command_line,
+            started_at,
+            stopped_at: None,
+            file_writes: VecDeque::new(),
+            file_renames: VecDeque::new(),
+            child_spawns: VecDeque::new(),
+            connections: VecDeque::new(),
+        }
+    }
+
+}
+
+/// In-memory process tree with a sliding metrics window (default 60 seconds).
+#[derive(Debug)]
+pub struct ProcessTreeGraph {
+    window: Duration,
+    nodes: HashMap<u32, ProcessNode>,
+    children: HashMap<u32, HashSet<u32>>,
+}
+
+impl Default for ProcessTreeGraph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessTreeGraph {
+    pub fn new() -> Self {
+        Self::with_window(Duration::seconds(DEFAULT_WINDOW_SECS))
+    }
+
+    pub fn with_window(window: Duration) -> Self {
+        Self {
+            window,
+            nodes: HashMap::new(),
+            children: HashMap::new(),
+        }
+    }
+
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn get(&self, pid: u32) -> Option<&ProcessNode> {
+        self.nodes.get(&pid)
+    }
+
+    pub fn parent_pid(&self, pid: u32) -> Option<u32> {
+        self.nodes.get(&pid).map(|node| node.parent_pid)
+    }
+
+    pub fn children_of(&self, pid: u32) -> Vec<u32> {
+        let mut kids: Vec<u32> = self
+            .children
+            .get(&pid)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        kids.sort_unstable();
+        kids
+    }
+
+    /// Ordered ancestor chain from root parent down to `pid` (image names).
+    pub fn lineage(&self, pid: u32) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = pid;
+        for _ in 0..20 {
+            if !seen.insert(current) {
+                break;
+            }
+            let Some(node) = self.nodes.get(&current) else {
+                break;
+            };
+            chain.push(node.image_name.clone());
+            if node.parent_pid == 0 || node.parent_pid == current {
+                break;
+            }
+            current = node.parent_pid;
+        }
+        chain.reverse();
+        chain
+    }
+
+    pub fn record_process_start(
+        &mut self,
+        pid: u32,
+        parent_pid: u32,
+        image_name: impl Into<String>,
+        image_path: impl Into<String>,
+        command_line: Option<String>,
+        now: DateTime<Utc>,
+    ) {
+        self.prune(now);
+
+        if let Some(existing) = self.nodes.get(&pid) {
+            self.unlink_child(existing.parent_pid, pid);
+        }
+
+        let node = ProcessNode::new(
+            pid,
+            parent_pid,
+            image_name.into(),
+            image_path.into(),
+            command_line,
+            now,
+        );
+        self.nodes.insert(pid, node);
+        if parent_pid != 0 && parent_pid != pid {
+            self.children.entry(parent_pid).or_default().insert(pid);
+            if let Some(parent) = self.nodes.get_mut(&parent_pid) {
+                parent.child_spawns.push_back(TimedStamp { at: now });
+            }
+        }
+    }
+
+    pub fn record_process_stop(&mut self, pid: u32, now: DateTime<Utc>) {
+        self.prune(now);
+        if let Some(node) = self.nodes.get_mut(&pid) {
+            node.stopped_at = Some(now);
+        }
+    }
+
+    pub fn record_file_write(&mut self, pid: u32, entropy: f32, now: DateTime<Utc>) {
+        self.prune(now);
+        if let Some(node) = self.nodes.get_mut(&pid) {
+            node.file_writes.push_back(TimedEntropy {
+                at: now,
+                entropy: entropy.clamp(0.0, 8.0),
+            });
+        }
+    }
+
+    pub fn record_file_write_buffer(&mut self, pid: u32, data: &[u8], now: DateTime<Utc>) {
+        self.record_file_write(pid, shannon_entropy(data), now);
+    }
+
+    pub fn record_file_rename(&mut self, pid: u32, now: DateTime<Utc>) {
+        self.prune(now);
+        if let Some(node) = self.nodes.get_mut(&pid) {
+            node.file_renames.push_back(TimedStamp { at: now });
+        }
+    }
+
+    pub fn record_network_connect(
+        &mut self,
+        pid: u32,
+        remote_ip: impl Into<String>,
+        outbound_bytes: u64,
+        now: DateTime<Utc>,
+    ) {
+        self.prune(now);
+        if let Some(node) = self.nodes.get_mut(&pid) {
+            node.connections.push_back(TimedNetwork {
+                at: now,
+                remote_ip: remote_ip.into(),
+                outbound_bytes,
+            });
+        }
+    }
+
+    /// Snapshot of schema `metrics_window_60s` for `pid` at `now`.
+    pub fn metrics(&mut self, pid: u32, now: DateTime<Utc>) -> WindowMetrics60s {
+        self.prune(now);
+        let Some(node) = self.nodes.get(&pid) else {
+            return WindowMetrics60s::default();
+        };
+        let cutoff = now - self.window;
+        let writes: Vec<&TimedEntropy> = node
+            .file_writes
+            .iter()
+            .filter(|sample| sample.at >= cutoff && sample.at <= now)
+            .collect();
+        let avg_entropy = if writes.is_empty() {
+            0.0
+        } else {
+            writes.iter().map(|sample| sample.entropy).sum::<f32>() / writes.len() as f32
+        };
+        let unique_ips = node
+            .connections
+            .iter()
+            .filter(|sample| sample.at >= cutoff && sample.at <= now)
+            .map(|sample| sample.remote_ip.as_str())
+            .collect::<HashSet<_>>()
+            .len() as u32;
+        let outbound_bytes_total = node
+            .connections
+            .iter()
+            .filter(|sample| sample.at >= cutoff && sample.at <= now)
+            .map(|sample| sample.outbound_bytes)
+            .sum();
+
+        WindowMetrics60s {
+            child_processes_spawned: node
+                .child_spawns
+                .iter()
+                .filter(|sample| sample.at >= cutoff && sample.at <= now)
+                .count() as u32,
+            files_modified_count: writes.len() as u32,
+            files_renamed_count: node
+                .file_renames
+                .iter()
+                .filter(|sample| sample.at >= cutoff && sample.at <= now)
+                .count() as u32,
+            avg_written_file_entropy: avg_entropy.clamp(0.0, 8.0),
+            unique_external_ips: unique_ips,
+            outbound_bytes_total,
+        }
+    }
+
+    /// File writes per second across the sliding window.
+    pub fn file_write_velocity(&mut self, pid: u32, now: DateTime<Utc>) -> f32 {
+        let metrics = self.metrics(pid, now);
+        let secs = self.window.num_milliseconds() as f32 / 1000.0;
+        if secs <= 0.0 {
+            return 0.0;
+        }
+        metrics.files_modified_count as f32 / secs
+    }
+
+    /// File writes observed in the most recent `burst` interval (ransomware heuristic helper).
+    pub fn file_writes_in(
+        &mut self,
+        pid: u32,
+        now: DateTime<Utc>,
+        burst: Duration,
+    ) -> (u32, f32) {
+        self.prune(now);
+        let Some(node) = self.nodes.get(&pid) else {
+            return (0, 0.0);
+        };
+        let cutoff = now - burst;
+        let writes: Vec<&TimedEntropy> = node
+            .file_writes
+            .iter()
+            .filter(|sample| sample.at >= cutoff && sample.at <= now)
+            .collect();
+        if writes.is_empty() {
+            return (0, 0.0);
+        }
+        let avg = writes.iter().map(|sample| sample.entropy).sum::<f32>() / writes.len() as f32;
+        (writes.len() as u32, avg.clamp(0.0, 8.0))
+    }
+
+    /// Drop metric samples older than the window and evict stopped processes
+    /// whose stop time is outside the window. Live processes stay for lineage.
+    pub fn prune(&mut self, now: DateTime<Utc>) {
+        let cutoff = now - self.window;
+        let mut expired_pids = Vec::new();
+
+        for node in self.nodes.values_mut() {
+            prune_deque(&mut node.file_writes, cutoff, |sample| sample.at);
+            prune_deque(&mut node.file_renames, cutoff, |sample| sample.at);
+            prune_deque(&mut node.child_spawns, cutoff, |sample| sample.at);
+            prune_deque(&mut node.connections, cutoff, |sample| sample.at);
+
+            if let Some(stopped_at) = node.stopped_at {
+                if stopped_at < cutoff {
+                    expired_pids.push(node.pid);
+                }
+            }
+        }
+
+        for pid in expired_pids {
+            if let Some(node) = self.nodes.remove(&pid) {
+                self.unlink_child(node.parent_pid, pid);
+                self.children.remove(&pid);
+            }
+        }
+    }
+
+    fn unlink_child(&mut self, parent_pid: u32, pid: u32) {
+        if let Some(set) = self.children.get_mut(&parent_pid) {
+            set.remove(&pid);
+            if set.is_empty() {
+                self.children.remove(&parent_pid);
+            }
+        }
+    }
+}
+
+fn prune_deque<T, F>(queue: &mut VecDeque<T>, cutoff: DateTime<Utc>, ts: F)
+where
+    F: Fn(&T) -> DateTime<Utc>,
+{
+    while let Some(front) = queue.front() {
+        if ts(front) < cutoff {
+            queue.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Thread-safe wrapper used by the collector pipeline.
+#[derive(Debug, Default)]
+pub struct SharedProcessTreeGraph {
+    inner: RwLock<ProcessTreeGraph>,
+}
+
+impl SharedProcessTreeGraph {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(ProcessTreeGraph::new()),
+        }
+    }
+
+    pub fn with_graph<R>(&self, f: impl FnOnce(&ProcessTreeGraph) -> R) -> R {
+        let guard = self.inner.read().expect("process tree lock poisoned");
+        f(&guard)
+    }
+
+    pub fn with_graph_mut<R>(&self, f: impl FnOnce(&mut ProcessTreeGraph) -> R) -> R {
+        let mut guard = self.inner.write().expect("process tree lock poisoned");
+        f(&mut guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 19, 4, 0, 0).unwrap()
+    }
+
+    fn start(
+        graph: &mut ProcessTreeGraph,
+        pid: u32,
+        parent_pid: u32,
+        name: &str,
+        now: DateTime<Utc>,
+    ) {
+        graph.record_process_start(
+            pid,
+            parent_pid,
+            name,
+            format!(r"C:\test\{name}"),
+            Some(name.to_string()),
+            now,
+        );
+    }
+
+    #[test]
+    fn links_parent_pid_and_children() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 100, 4, "explorer.exe", now);
+        start(&mut graph, 200, 100, "cmd.exe", now);
+        start(&mut graph, 300, 200, "powershell.exe", now);
+
+        assert_eq!(graph.parent_pid(300), Some(200));
+        assert_eq!(graph.children_of(100), vec![200]);
+        assert_eq!(graph.children_of(200), vec![300]);
+        assert_eq!(
+            graph.lineage(300),
+            vec![
+                "explorer.exe".to_string(),
+                "cmd.exe".to_string(),
+                "powershell.exe".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn lineage_stops_when_parent_is_unknown() {
+        let mut graph = ProcessTreeGraph::new();
+        start(&mut graph, 50, 999, "orphan.exe", t0());
+        assert_eq!(graph.lineage(50), vec!["orphan.exe".to_string()]);
+    }
+
+    #[test]
+    fn file_write_velocity_and_entropy_aggregate_in_window() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 7, 1, "writer.exe", now);
+
+        graph.record_file_write(7, 2.0, now);
+        graph.record_file_write(7, 6.0, now + Duration::seconds(1));
+        graph.record_file_rename(7, now + Duration::seconds(2));
+
+        let later = now + Duration::seconds(2);
+        let metrics = graph.metrics(7, later);
+        assert_eq!(metrics.files_modified_count, 2);
+        assert_eq!(metrics.files_renamed_count, 1);
+        assert!((metrics.avg_written_file_entropy - 4.0).abs() < 1e-5);
+
+        let velocity = graph.file_write_velocity(7, later);
+        assert!((velocity - (2.0 / 60.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sliding_window_drops_samples_older_than_sixty_seconds() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 9, 1, "burst.exe", now);
+        graph.record_file_write(9, 7.5, now);
+        graph.record_file_write(9, 7.8, now + Duration::seconds(10));
+        graph.record_network_connect(9, "198.51.100.8", 500, now);
+        graph.record_network_connect(9, "198.51.100.9", 250, now + Duration::seconds(10));
+
+        let after_window = now + Duration::seconds(61);
+        let metrics = graph.metrics(9, after_window);
+        assert_eq!(metrics.files_modified_count, 1);
+        assert!((metrics.avg_written_file_entropy - 7.8).abs() < 1e-5);
+        assert_eq!(metrics.unique_external_ips, 1);
+        assert_eq!(metrics.outbound_bytes_total, 250);
+        assert!(graph.get(9).unwrap().stopped_at.is_none());
+    }
+
+    #[test]
+    fn live_parent_is_retained_beyond_window_for_lineage() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 1, 0, "explorer.exe", now);
+        start(
+            &mut graph,
+            2,
+            1,
+            "notepad.exe",
+            now + Duration::seconds(90),
+        );
+        assert_eq!(
+            graph.lineage(2),
+            vec!["explorer.exe".to_string(), "notepad.exe".to_string()]
+        );
+    }
+
+    #[test]
+    fn stopped_process_is_evicted_after_window() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 11, 1, "short.exe", now);
+        graph.record_process_stop(11, now + Duration::seconds(5));
+        assert!(graph.get(11).is_some());
+
+        graph.prune(now + Duration::seconds(66));
+        assert!(graph.get(11).is_none());
+    }
+
+    #[test]
+    fn pid_reuse_replaces_previous_node() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 42, 1, "old.exe", now);
+        graph.record_file_write(42, 1.0, now);
+        graph.record_process_stop(42, now + Duration::seconds(1));
+
+        start(
+            &mut graph,
+            42,
+            2,
+            "new.exe",
+            now + Duration::seconds(2),
+        );
+        let node = graph.get(42).unwrap();
+        assert_eq!(node.image_name, "new.exe");
+        assert_eq!(node.parent_pid, 2);
+        assert!(node.stopped_at.is_none());
+        assert_eq!(graph.metrics(42, now + Duration::seconds(2)).files_modified_count, 0);
+        assert_eq!(graph.children_of(1), Vec::<u32>::new());
+        assert_eq!(graph.children_of(2), vec![42]);
+    }
+
+    #[test]
+    fn child_spawn_count_tracks_window() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 5, 1, "parent.exe", now);
+        start(&mut graph, 6, 5, "child-a.exe", now + Duration::seconds(1));
+        start(&mut graph, 8, 5, "child-b.exe", now + Duration::seconds(2));
+        assert_eq!(
+            graph
+                .metrics(5, now + Duration::seconds(2))
+                .child_processes_spawned,
+            2
+        );
+
+        start(
+            &mut graph,
+            10,
+            5,
+            "child-c.exe",
+            now + Duration::seconds(70),
+        );
+        assert_eq!(
+            graph
+                .metrics(5, now + Duration::seconds(70))
+                .child_processes_spawned,
+            1
+        );
+    }
+
+    #[test]
+    fn network_metrics_count_unique_ips_and_bytes() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 77, 1, "net.exe", now);
+        graph.record_network_connect(77, "203.0.113.1", 100, now);
+        graph.record_network_connect(77, "203.0.113.1", 50, now);
+        graph.record_network_connect(77, "203.0.113.2", 25, now);
+
+        let metrics = graph.metrics(77, now);
+        assert_eq!(metrics.unique_external_ips, 2);
+        assert_eq!(metrics.outbound_bytes_total, 175);
+    }
+
+    #[test]
+    fn ransomware_burst_helper_uses_short_interval() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 88, 1, "locker.exe", now);
+        for i in 0..5 {
+            graph.record_file_write(88, 7.6, now + Duration::seconds(i));
+        }
+        let (count, avg) = graph.file_writes_in(88, now + Duration::seconds(4), Duration::seconds(3));
+        // Writes at t+1, t+2, t+3, t+4 fall inside a 3-second lookback from t+4.
+        assert_eq!(count, 4);
+        assert!((avg - 7.6).abs() < 1e-5);
+
+        graph.record_file_write(88, 3.0, now + Duration::seconds(20));
+        let (later_count, later_avg) =
+            graph.file_writes_in(88, now + Duration::seconds(20), Duration::seconds(3));
+        assert_eq!(later_count, 1);
+        assert!((later_avg - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn buffer_write_records_shannon_entropy() {
+        let mut graph = ProcessTreeGraph::new();
+        let now = t0();
+        start(&mut graph, 3, 1, "entropy.exe", now);
+        let high: Vec<u8> = (0..=255).collect();
+        graph.record_file_write_buffer(3, &high, now);
+        let metrics = graph.metrics(3, now);
+        assert_eq!(metrics.files_modified_count, 1);
+        assert!((metrics.avg_written_file_entropy - 8.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn unknown_pid_metrics_are_zero() {
+        let mut graph = ProcessTreeGraph::new();
+        assert_eq!(graph.metrics(404, t0()), WindowMetrics60s::default());
+        assert_eq!(graph.file_write_velocity(404, t0()), 0.0);
+    }
+
+    #[test]
+    fn shared_graph_records_through_lock() {
+        let shared = SharedProcessTreeGraph::new();
+        let now = t0();
+        shared.with_graph_mut(|graph| {
+            start(graph, 15, 1, "shared.exe", now);
+            graph.record_file_write(15, 4.0, now);
+        });
+        let count = shared.with_graph_mut(|graph| graph.metrics(15, now).files_modified_count);
+        assert_eq!(count, 1);
+    }
+}
