@@ -18,8 +18,60 @@ use uuid::Uuid;
 /// Core Windows ETW Provider GUIDs (subscription is Windows-only).
 pub const GUID_KERNEL_PROCESS: &str = "22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716";
 pub const GUID_KERNEL_FILE: &str = "EDD08927-9CC4-4E65-B970-C2560FB5C289";
-pub const GUID_POWERSHELL: &str = "A0C1853B-5C40-4B15-8766-3CF1C58F985A";
+pub const GUID_TCPIP: &str = "2F07E2EE-15DB-40F1-90EF-9D7BA282188A";
 pub const GUID_DNS_CLIENT: &str = "1C95126E-7EEA-49A9-A3FE-A378B03DDB4D";
+pub const GUID_POWERSHELL: &str = "A0C1853B-5C40-4B15-8766-3CF1C58F985A";
+
+/// One provider the master spec (§3) requires the telemetry daemon to
+/// consume. The registry is descriptive only: listing a provider here does
+/// not subscribe to it, and `require_live_collector` still gates startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provider {
+    pub name: &'static str,
+    pub guid: &'static str,
+}
+
+impl Provider {
+    pub fn uuid(&self) -> Uuid {
+        Uuid::parse_str(self.guid).expect("provider GUID constants must parse")
+    }
+}
+
+/// All five providers named in master spec §3, in spec order. A future
+/// Windows adapter enables exactly this set — no more, no fewer.
+pub const PROVIDERS: [Provider; 5] = [
+    Provider {
+        name: "Microsoft-Windows-Kernel-Process",
+        guid: GUID_KERNEL_PROCESS,
+    },
+    Provider {
+        name: "Microsoft-Windows-Kernel-File",
+        guid: GUID_KERNEL_FILE,
+    },
+    Provider {
+        name: "Microsoft-Windows-TCPIP",
+        guid: GUID_TCPIP,
+    },
+    Provider {
+        name: "Microsoft-Windows-DNS-Client",
+        guid: GUID_DNS_CLIENT,
+    },
+    Provider {
+        name: "Microsoft-Windows-PowerShell",
+        guid: GUID_POWERSHELL,
+    },
+];
+
+/// Look a provider up by its parsed GUID; unknown GUIDs return `None` so a
+/// future adapter can count them as unexpected instead of guessing.
+pub fn provider_by_guid(guid: Uuid) -> Option<&'static Provider> {
+    PROVIDERS.iter().find(|p| p.uuid() == guid)
+}
+
+/// Look a provider up by its exact registered name.
+pub fn provider_by_name(name: &str) -> Option<&'static Provider> {
+    PROVIDERS.iter().find(|p| p.name == name)
+}
 
 /// Check before opening the persistent baseline or starting IPC. A fixture
 /// must never look like a successful native subscription.
@@ -285,6 +337,24 @@ async fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_registry_covers_all_five_spec_providers() {
+        let mut guids = std::collections::HashSet::new();
+        for provider in PROVIDERS {
+            assert!(guids.insert(provider.uuid()), "duplicate GUID");
+            assert_eq!(provider_by_guid(provider.uuid()), Some(&provider));
+            assert_eq!(provider_by_name(provider.name), Some(&provider));
+        }
+        assert_eq!(PROVIDERS.len(), 5);
+        assert_eq!(
+            provider_by_name("Microsoft-Windows-TCPIP").map(|p| p.guid),
+            Some(GUID_TCPIP)
+        );
+        assert_eq!(GUID_TCPIP, "2F07E2EE-15DB-40F1-90EF-9D7BA282188A");
+        assert_eq!(provider_by_guid(Uuid::nil()), None);
+        assert_eq!(provider_by_name("Microsoft-Windows-Kernel-Process "), None);
+    }
 
     #[tokio::test]
     async fn unavailable_source_never_injects_an_event() {
