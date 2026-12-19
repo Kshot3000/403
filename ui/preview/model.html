@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<title>403 | Local model</title>
+<link rel="stylesheet" href="console.css">
+<link rel="stylesheet" href="model.css">
+<link rel="stylesheet" href="tier1-status.css">
+<script src="model.js" defer></script>
+<script src="tier1-status.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to model check</a>
+<header>
+  <a href="../../" class="brand" aria-label="403 project home"><span class="mark" aria-hidden="true">◇</span><strong>403</strong></a>
+  <span class="product">ENDPOINT SECURITY / DESKTOP PREVIEW</span>
+  <span class="pill demo">PREVIEW · NO INFERENCE</span>
+</header>
+<main id="main" tabindex="-1">
+  <nav class="preview-nav" aria-label="Desktop preview"><a href="./">Incident review</a><a aria-current="page" href="model.html">Local model</a></nav>
+  <section class="intro" aria-labelledby="title">
+    <p class="eyebrow"><span></span> TIER 2 / MODEL SETUP</p>
+    <h1>Local model<span class="accent">.</span></h1>
+    <p>Check the header of a GGUF file already on your device. Nothing is uploaded, installed, or run.</p>
+  </section>
+  <div class="workspace model-layout">
+    <section class="panel" aria-labelledby="check-title">
+      <div class="panel-head"><p class="eyebrow">01 / LOCAL FILE</p><h2 id="check-title">Check a model file</h2></div>
+      <label for="file">Choose a GGUF file</label>
+      <input type="file" id="file" accept=".gguf" aria-describedby="limits">
+      <p id="limits" class="limits">Header only. This check does not verify the publisher, model identity, integrity, compatibility, or memory requirements.</p>
+      <div class="model-result" id="result">
+        <p class="eyebrow">HEADER CHECK</p>
+        <p id="message" role="status">No file selected.</p>
+        <dl id="details" class="model-details" hidden>
+          <div><dt>FILE</dt><dd id="name"></dd></div>
+          <div><dt>FILE SIZE</dt><dd id="size"></dd></div>
+          <div><dt>GGUF VERSION</dt><dd id="version"></dd></div>
+          <div><dt>DECLARED TENSOR COUNT</dt><dd id="tensors"></dd></div>
+        </dl>
+      </div>
+      <button id="clear" class="clear" type="button" disabled>Clear file</button>
+    </section>
+    <aside class="panel" aria-labelledby="scope-title">
+      <div class="panel-head"><p class="eyebrow">02 / PLANNED RUNTIME</p><h2 id="scope-title">Private triage</h2></div>
+      <ul class="model-plan">
+        <li><strong>Planned first models</strong><span>Llama 3.2 3B Instruct and Phi-4-mini</span></li>
+        <li><strong>Connection</strong><span>Windows service is not connected in this preview.</span></li>
+        <li><strong>Before activation</strong><span>The native app must verify the approved model and measure memory on the device.</span></li>
+      </ul>
+    </aside>
+  </div>
+  <section class="panel tier1-probe" aria-labelledby="probe-title">
+    <div class="panel-head"><p class="eyebrow">03 / OFFLINE DIAGNOSTIC</p><h2 id="probe-title">Tier 1 model-load receipt</h2></div>
+    <p id="probe-scope">Import a receipt from a separate local test. This is not live service status and never indicates protection is active.</p>
+    <label for="probe-file" class="probe-label">Choose a Tier 1 receipt</label>
+    <input type="file" id="probe-file" accept=".json,application/json" aria-describedby="probe-scope">
+    <p id="probe-result" class="model-result" role="status">No receipt selected. Running model status is unknown.</p>
+    <button id="probe-clear" class="clear" type="button" disabled>Clear receipt</button>
+  </section>
+</main>
+<footer><span>403 / Local-first endpoint security</span><span>Development preview · Header inspection only</span></footer>
+</body>
+</html>
