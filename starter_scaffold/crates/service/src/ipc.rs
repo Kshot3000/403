@@ -99,35 +99,49 @@ pub async fn start_ipc_server(store: SharedBaselineStore) -> Result<()> {
 #[cfg(windows)]
 mod windows_pipe {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::windows::named_pipe::ServerOptions;
+    use super::timed_frames::{read_timed, write_timed};
+    use std::time::Duration;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use tokio::sync::Semaphore;
+
+    const MAX_SESSIONS: usize = 8;
+    const FRAME_DEADLINE: Duration = Duration::from_secs(5);
+
+    fn listener(first_instance: bool) -> Result<NamedPipeServer> {
+        ServerOptions::new()
+            .reject_remote_clients(true)
+            .first_pipe_instance(first_instance)
+            .max_instances(MAX_SESSIONS + 1)
+            .create(IPC_PIPE_NAME)
+            .with_context(|| format!("failed to create named pipe {IPC_PIPE_NAME}"))
+    }
 
     pub async fn serve(store: SharedBaselineStore) -> Result<()> {
-        tracing::info!(pipe = IPC_PIPE_NAME, "Starting 403 Named Pipe server");
+        let mut waiting = listener(true)?;
+        let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
+        tracing::info!(pipe = IPC_PIPE_NAME, "Starting local 403 Named Pipe server");
         loop {
-            let server = ServerOptions::new()
-                .first_pipe_instance(false)
-                .create(IPC_PIPE_NAME)
-                .with_context(|| format!("failed to create named pipe {IPC_PIPE_NAME}"))?;
-            server
+            let permit = Arc::clone(&slots).acquire_owned().await?;
+            waiting
                 .connect()
                 .await
                 .context("named pipe client connect failed")?;
+            // Create the replacement before giving away the connected handle,
+            // so the first-instance reservation is never deliberately dropped.
+            let connected = std::mem::replace(&mut waiting, listener(false)?);
             let store = Arc::clone(&store);
             tokio::spawn(async move {
-                if let Err(err) = serve_connected(server, store).await {
-                    tracing::warn!("IPC client session ended: {err:?}");
+                let _permit = permit;
+                if let Err(err) = serve_connected(connected, store).await {
+                    tracing::debug!("IPC client session ended: {err:?}");
                 }
             });
         }
     }
 
-    async fn serve_connected(
-        mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
-        store: SharedBaselineStore,
-    ) -> Result<()> {
+    async fn serve_connected(mut pipe: NamedPipeServer, store: SharedBaselineStore) -> Result<()> {
         loop {
-            let request: IpcRequest = match read_frame_async(&mut pipe).await {
+            let request: IpcRequest = match read_timed(&mut pipe, FRAME_DEADLINE).await {
                 Ok(request) => request,
                 Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(err) => return Err(err).context("failed to read named pipe request"),
@@ -138,42 +152,91 @@ mod windows_pipe {
                     .map_err(|_| anyhow::anyhow!("baseline store lock poisoned"))?;
                 handle_request(&guard, request)
             };
-            write_frame_async(&mut pipe, &response).await?;
+            write_timed(&mut pipe, &response, FRAME_DEADLINE).await?;
         }
     }
+}
 
-    async fn write_frame_async<W, T>(writer: &mut W, value: &T) -> std::io::Result<()>
-    where
-        W: AsyncWriteExt + Unpin,
-        T: serde::Serialize,
-    {
+#[cfg(any(windows, test))]
+mod timed_frames {
+    use super::{read_frame, write_frame};
+    use serde::{de::DeserializeOwned, Serialize};
+    use std::{io, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    pub(super) async fn write_timed<W: AsyncWriteExt + Unpin, T: Serialize>(
+        writer: &mut W,
+        value: &T,
+        deadline: Duration,
+    ) -> io::Result<()> {
         let mut buf = Vec::new();
         write_frame(&mut buf, value)?;
-        writer.write_all(&buf).await?;
-        writer.flush().await?;
-        Ok(())
+        timeout(deadline, async {
+            writer.write_all(&buf).await?;
+            writer.flush().await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC response deadline exceeded"))?
     }
 
-    async fn read_frame_async<R, T>(reader: &mut R) -> std::io::Result<T>
-    where
-        R: AsyncReadExt + Unpin,
-        T: serde::de::DeserializeOwned,
-    {
-        let mut len_buf = [0u8; 4];
-        reader.read_exact(&mut len_buf).await?;
-        let len = u32::from_le_bytes(len_buf);
-        if len == 0 || len > common::IPC_MAX_FRAME_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid IPC frame length {len}"),
-            ));
+    pub(super) async fn read_timed<R: AsyncReadExt + Unpin, T: DeserializeOwned>(
+        reader: &mut R,
+        deadline: Duration,
+    ) -> io::Result<T> {
+        timeout(deadline, async {
+            let mut header = [0u8; 4];
+            reader.read_exact(&mut header).await?;
+            let len = u32::from_le_bytes(header);
+            if len == 0 || len > common::IPC_MAX_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid IPC frame length",
+                ));
+            }
+            let mut frame = vec![0; 4 + len as usize];
+            frame[..4].copy_from_slice(&header);
+            reader.read_exact(&mut frame[4..]).await?;
+            read_frame(&mut frame.as_slice())
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request deadline exceeded"))?
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use common::IpcRequest;
+
+        #[tokio::test]
+        async fn idle_read_has_a_deadline() {
+            let (mut reader, _open_peer) = tokio::io::duplex(64);
+            let err = read_timed::<_, IpcRequest>(&mut reader, Duration::from_millis(25))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         }
-        let mut payload = vec![0u8; len as usize];
-        reader.read_exact(&mut payload).await?;
-        let mut framed = Vec::with_capacity(4 + payload.len());
-        framed.extend_from_slice(&len_buf);
-        framed.extend_from_slice(&payload);
-        read_frame(&mut framed.as_slice())
+
+        #[tokio::test]
+        async fn write_waiting_for_a_reader_has_a_deadline() {
+            let (mut writer, _open_peer) = tokio::io::duplex(1);
+            let err = write_timed(&mut writer, &IpcRequest::GetStatus, Duration::from_millis(25))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+
+        #[tokio::test]
+        async fn get_status_stream_roundtrip() {
+            let (mut writer, mut reader) = tokio::io::duplex(64);
+            let deadline = Duration::from_secs(1);
+            let (sent, received) = tokio::join!(
+                write_timed(&mut writer, &IpcRequest::GetStatus, deadline),
+                read_timed::<_, IpcRequest>(&mut reader, deadline),
+            );
+            sent.unwrap();
+            assert_eq!(received.unwrap(), IpcRequest::GetStatus);
+        }
     }
 }
 
