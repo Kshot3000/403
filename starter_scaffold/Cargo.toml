@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/common",
     "crates/service",
+    "crates/inference",
 ]
 
 [workspace.package]
