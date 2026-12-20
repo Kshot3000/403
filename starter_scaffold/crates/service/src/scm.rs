@@ -6,17 +6,20 @@
 //! Windows 10/11 VM; the state machine, CLI parser, and shutdown path are
 //! covered by Linux unit tests.
 
+use crate::baseline::{BaselinePruneReport, WalCheckpointReport};
 use crate::ipc::start_ipc_server_with_shutdown;
 use crate::runtime::{runtime_vault_root, ServiceRuntime, SharedRuntime};
 use crate::{
     etw_collector, process_event, start_etw_pipeline, PipelineObservation, SharedProcessTreeGraph,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use common::{TelemetryEvent, BASELINE_DB_PATH, SERVICE_BINARY, SERVICE_NAME};
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
+use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
 /// Wait hint reported to SCM while `403Service` is starting.
 pub const SERVICE_START_WAIT_HINT_MS: u32 = 15_000;
@@ -267,6 +270,77 @@ impl ShutdownWaiter {
     }
 }
 
+/// Production cadence for 7-day baseline prune + passive WAL checkpoint.
+pub const DEFAULT_BASELINE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Production cadence for 60-second process-tree eviction during quiet periods.
+pub const DEFAULT_PROCESS_TREE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Periodic hygiene intervals for a long-running `403Service`.
+///
+/// Production defaults keep SQLite WAL / baseline tables and the in-memory
+/// process tree bounded across multi-day uptime. Tests may shorten either
+/// interval without changing the maintenance logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaintenanceConfig {
+    /// How often to prune expired baseline rows and checkpoint the WAL.
+    pub baseline_interval: Duration,
+    /// How often to evict expired 60-second process-tree nodes and samples.
+    pub process_tree_interval: Duration,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            baseline_interval: DEFAULT_BASELINE_MAINTENANCE_INTERVAL,
+            process_tree_interval: DEFAULT_PROCESS_TREE_PRUNE_INTERVAL,
+        }
+    }
+}
+
+impl MaintenanceConfig {
+    fn sanitized(self) -> Self {
+        Self {
+            baseline_interval: nonzero_interval(
+                self.baseline_interval,
+                DEFAULT_BASELINE_MAINTENANCE_INTERVAL,
+            ),
+            process_tree_interval: nonzero_interval(
+                self.process_tree_interval,
+                DEFAULT_PROCESS_TREE_PRUNE_INTERVAL,
+            ),
+        }
+    }
+}
+
+fn nonzero_interval(value: Duration, fallback: Duration) -> Duration {
+    if value.is_zero() {
+        fallback
+    } else {
+        value
+    }
+}
+
+/// Result of one [`run_maintenance_pass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    pub at: DateTime<Utc>,
+    pub baseline: BaselinePruneReport,
+    pub wal: WalCheckpointReport,
+    pub process_tree_nodes_before: usize,
+    pub process_tree_nodes_after: usize,
+}
+
+/// Live counters for the telemetry loop and periodic hygiene.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuntimeHealthSnapshot {
+    pub events_processed: u64,
+    pub event_errors: u64,
+    pub maintenance_passes: u64,
+    pub last_maintenance_utc: Option<DateTime<Utc>>,
+    pub last_baseline_pruned: usize,
+    pub last_wal_checkpointed_pages: i32,
+}
+
 /// Default on-disk SQLite baseline path for this process.
 pub fn baseline_db_path() -> std::path::PathBuf {
     #[cfg(windows)]
@@ -281,12 +355,35 @@ pub fn baseline_db_path() -> std::path::PathBuf {
 }
 
 /// Drive the telemetry loop until the collector ends or shutdown fires.
+///
+/// Uses the production [`MaintenanceConfig`] and continues after individual
+/// event failures so a single malformed observation cannot tear down
+/// `403Service`.
 pub async fn run_event_loop(
+    runtime: SharedRuntime,
+    tree: Arc<SharedProcessTreeGraph>,
+    rx: mpsc::Receiver<TelemetryEvent>,
+    shutdown: ShutdownWaiter,
+) -> Result<()> {
+    run_event_loop_with_maintenance(runtime, tree, rx, shutdown, MaintenanceConfig::default())
+        .await
+        .map(|_| ())
+}
+
+/// Same as [`run_event_loop`], with configurable maintenance intervals and a
+/// [`RuntimeHealthSnapshot`] returned on clean exit.
+pub async fn run_event_loop_with_maintenance(
     runtime: SharedRuntime,
     tree: Arc<SharedProcessTreeGraph>,
     mut rx: mpsc::Receiver<TelemetryEvent>,
     mut shutdown: ShutdownWaiter,
-) -> Result<()> {
+    config: MaintenanceConfig,
+) -> Result<RuntimeHealthSnapshot> {
+    let config = config.sanitized();
+    let mut health = RuntimeHealthSnapshot::default();
+    let mut baseline_tick = maintenance_ticker(config.baseline_interval);
+    let mut tree_tick = maintenance_ticker(config.process_tree_interval);
+
     loop {
         tokio::select! {
             biased;
@@ -298,11 +395,105 @@ pub async fn run_event_loop(
                 let Some(event) = event else {
                     break;
                 };
-                process_one_event(&runtime, &tree, &event)?;
+                match process_one_event(&runtime, &tree, &event) {
+                    Ok(()) => {
+                        health.events_processed = health.events_processed.saturating_add(1);
+                    }
+                    Err(err) => {
+                        health.event_errors = health.event_errors.saturating_add(1);
+                        tracing::warn!(
+                            event_id = %event.event_id,
+                            error = %err,
+                            event_errors = health.event_errors,
+                            "Telemetry event failed; continuing 403Service protection loop"
+                        );
+                    }
+                }
+            }
+            _ = baseline_tick.tick() => {
+                run_maintenance_tick(&runtime, &tree, Utc::now(), true, &mut health);
+            }
+            _ = tree_tick.tick() => {
+                run_maintenance_tick(&runtime, &tree, Utc::now(), false, &mut health);
             }
         }
     }
-    Ok(())
+    Ok(health)
+}
+
+fn maintenance_ticker(period: Duration) -> tokio::time::Interval {
+    let mut ticker = interval_at(Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker
+}
+
+fn run_maintenance_tick(
+    runtime: &SharedRuntime,
+    tree: &SharedProcessTreeGraph,
+    now: DateTime<Utc>,
+    full_baseline_pass: bool,
+    health: &mut RuntimeHealthSnapshot,
+) {
+    if full_baseline_pass {
+        match run_maintenance_pass(runtime, tree, now) {
+            Ok(report) => {
+                health.maintenance_passes = health.maintenance_passes.saturating_add(1);
+                health.last_maintenance_utc = Some(report.at);
+                health.last_baseline_pruned = report.baseline.total_removed();
+                health.last_wal_checkpointed_pages = report.wal.checkpointed_frames;
+                tracing::info!(
+                    binaries_removed = report.baseline.binaries_removed,
+                    domains_removed = report.baseline.domains_removed,
+                    wal_busy = report.wal.busy,
+                    wal_log_frames = report.wal.log_frames,
+                    wal_checkpointed_frames = report.wal.checkpointed_frames,
+                    process_tree_nodes_before = report.process_tree_nodes_before,
+                    process_tree_nodes_after = report.process_tree_nodes_after,
+                    "Completed 403Service baseline and WAL maintenance pass"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "403Service baseline maintenance pass failed; continuing protection loop"
+                );
+            }
+        }
+        return;
+    }
+
+    prune_process_tree(tree, now);
+    health.maintenance_passes = health.maintenance_passes.saturating_add(1);
+    health.last_maintenance_utc = Some(now);
+}
+
+/// Prune expired >7-day baseline rows, passively checkpoint the WAL, and
+/// evict expired 60-second process-tree entries.
+pub fn run_maintenance_pass(
+    runtime: &SharedRuntime,
+    tree: &SharedProcessTreeGraph,
+    now: DateTime<Utc>,
+) -> Result<MaintenanceReport> {
+    let process_tree_nodes_before = tree.with_graph(|graph| graph.len());
+    prune_process_tree(tree, now);
+    let process_tree_nodes_after = tree.with_graph(|graph| graph.len());
+
+    let guard = runtime
+        .lock()
+        .map_err(|_| anyhow!("service runtime lock poisoned"))?;
+    let baseline = guard.store.prune_expired_baseline_report(now)?;
+    let wal = guard.store.checkpoint_wal_passive()?;
+    Ok(MaintenanceReport {
+        at: now,
+        baseline,
+        wal,
+        process_tree_nodes_before,
+        process_tree_nodes_after,
+    })
+}
+
+fn prune_process_tree(tree: &SharedProcessTreeGraph, now: DateTime<Utc>) {
+    tree.with_graph_mut(|graph| graph.prune(now));
 }
 
 fn process_one_event(
@@ -888,6 +1079,59 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn maintenance_config_defaults_match_production_cadence() {
+        let config = MaintenanceConfig::default();
+        assert_eq!(
+            config.baseline_interval,
+            DEFAULT_BASELINE_MAINTENANCE_INTERVAL
+        );
+        assert_eq!(
+            config.process_tree_interval,
+            DEFAULT_PROCESS_TREE_PRUNE_INTERVAL
+        );
+        assert_eq!(
+            DEFAULT_BASELINE_MAINTENANCE_INTERVAL,
+            Duration::from_secs(15 * 60)
+        );
+        assert_eq!(DEFAULT_PROCESS_TREE_PRUNE_INTERVAL, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn maintenance_pass_prunes_expired_baseline_and_process_tree() {
+        let vault = std::env::temp_dir().join(format!("403-maint-{}", Uuid::new_v4().simple()));
+        let runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        let now = Utc::now();
+        runtime
+            .store
+            .observe_domain("stale.test", now - chrono::Duration::days(8))
+            .unwrap();
+        runtime
+            .store
+            .observe_domain("fresh.test", now - chrono::Duration::days(1))
+            .unwrap();
+        let runtime: SharedRuntime = Arc::new(Mutex::new(runtime));
+        let tree = SharedProcessTreeGraph::new();
+        let started = now - chrono::Duration::seconds(120);
+        tree.with_graph_mut(|graph| {
+            graph.record_process_start(77, 1, "short.exe", r"C:\Temp\short.exe", None, started);
+            graph.record_process_stop(77, started + chrono::Duration::seconds(1));
+        });
+        assert!(tree.with_graph(|graph| graph.get(77).is_some()));
+
+        let report = run_maintenance_pass(&runtime, &tree, now).unwrap();
+        assert_eq!(report.baseline.domains_removed, 1);
+        assert_eq!(report.baseline.binaries_removed, 0);
+        assert_eq!(report.process_tree_nodes_before, 1);
+        assert_eq!(report.process_tree_nodes_after, 0);
+        {
+            let guard = runtime.lock().unwrap();
+            assert!(!guard.store.domain_seen("stale.test").unwrap());
+            assert!(guard.store.domain_seen("fresh.test").unwrap());
+        }
+        let _ = std::fs::remove_dir_all(vault);
     }
 
     fn sample_event() -> TelemetryEvent {

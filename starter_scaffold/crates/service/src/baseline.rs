@@ -65,6 +65,38 @@ pub struct WalCheckpointReport {
     pub checkpointed_frames: i32,
 }
 
+/// Structured counts from a 7-day baseline retention pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BaselinePruneReport {
+    pub binaries_removed: usize,
+    pub domains_removed: usize,
+}
+
+impl BaselinePruneReport {
+    /// Total expired rows deleted across baseline tables.
+    pub fn total_removed(self) -> usize {
+        self.binaries_removed + self.domains_removed
+    }
+}
+
+/// SQLite WAL checkpoint modes used by `403Service`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalCheckpointMode {
+    /// Non-blocking checkpoint that never waits on concurrent readers.
+    Passive,
+    /// Shutdown checkpoint that also truncates the `-wal` file.
+    Truncate,
+}
+
+impl WalCheckpointMode {
+    fn pragma(self) -> &'static str {
+        match self {
+            Self::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
+            Self::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
+        }
+    }
+}
+
 /// Thread-safe SQLite store for the 7-day baseline and alert log.
 pub struct BaselineStore {
     path: PathBuf,
@@ -658,6 +690,19 @@ impl BaselineStore {
     /// shutdown persist the 7-day baseline before `403d.exe` exits. In-memory
     /// stores return a zero report.
     pub fn checkpoint_wal(&self) -> Result<WalCheckpointReport> {
+        self.checkpoint_wal_mode(WalCheckpointMode::Truncate)
+    }
+
+    /// Non-blocking WAL checkpoint for periodic maintenance.
+    ///
+    /// Uses `PRAGMA wal_checkpoint(PASSIVE)` so the `-wal` file stays bounded
+    /// without waiting on concurrent IPC readers from `403.exe`. In-memory
+    /// stores return a zero report.
+    pub fn checkpoint_wal_passive(&self) -> Result<WalCheckpointReport> {
+        self.checkpoint_wal_mode(WalCheckpointMode::Passive)
+    }
+
+    fn checkpoint_wal_mode(&self, mode: WalCheckpointMode) -> Result<WalCheckpointReport> {
         if self.path.as_os_str() == ":memory:" {
             return Ok(WalCheckpointReport {
                 busy: 0,
@@ -667,10 +712,10 @@ impl BaselineStore {
         }
         let conn = self.lock()?;
         let (busy, log_frames, checkpointed_frames) = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            .query_row(mode.pragma(), [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
-            .context("failed to checkpoint SQLite WAL")?;
+            .with_context(|| format!("failed to checkpoint SQLite WAL ({})", mode.pragma()))?;
         Ok(WalCheckpointReport {
             busy,
             log_frames,
@@ -684,22 +729,34 @@ impl BaselineStore {
     }
 
     /// Deletes baseline binary/domain rows whose last sighting is older than 7 days.
+    ///
+    /// Returns the total number of removed rows so existing callers stay
+    /// source-compatible. Use [`Self::prune_expired_baseline_report`] for
+    /// per-table counts.
     pub fn prune_expired_baseline(&self, now: DateTime<Utc>) -> Result<usize> {
+        Ok(self.prune_expired_baseline_report(now)?.total_removed())
+    }
+
+    /// Same retention pass as [`Self::prune_expired_baseline`], with per-table counts.
+    pub fn prune_expired_baseline_report(&self, now: DateTime<Utc>) -> Result<BaselinePruneReport> {
         let cutoff = (now - Duration::days(LEARNING_MODE_DAYS)).to_rfc3339();
         let conn = self.lock()?;
-        let binaries = conn
+        let binaries_removed = conn
             .execute(
                 "DELETE FROM baseline_binaries WHERE last_seen_utc < ?1",
                 params![cutoff],
             )
             .context("failed to prune baseline binaries")?;
-        let domains = conn
+        let domains_removed = conn
             .execute(
                 "DELETE FROM baseline_domains WHERE last_seen_utc < ?1",
                 params![cutoff],
             )
             .context("failed to prune baseline domains")?;
-        Ok(binaries + domains)
+        Ok(BaselinePruneReport {
+            binaries_removed,
+            domains_removed,
+        })
     }
 }
 
@@ -876,6 +933,32 @@ mod tests {
     }
 
     #[test]
+    fn prune_report_counts_binaries_and_domains_separately() {
+        let store = BaselineStore::open_in_memory().unwrap();
+        let now = t0();
+        store
+            .observe_binary(&sample_binary(), now - Duration::days(8))
+            .unwrap();
+        store
+            .observe_domain("stale.test", now - Duration::days(8))
+            .unwrap();
+        store
+            .observe_domain("fresh.test", now - Duration::days(1))
+            .unwrap();
+
+        let report = store.prune_expired_baseline_report(now).unwrap();
+        assert_eq!(
+            report,
+            BaselinePruneReport {
+                binaries_removed: 1,
+                domains_removed: 1,
+            }
+        );
+        assert_eq!(report.total_removed(), 2);
+        assert!(store.domain_seen("fresh.test").unwrap());
+    }
+
+    #[test]
     fn alerts_and_quarantine_roundtrip() {
         let store = BaselineStore::open_in_memory().unwrap();
         let now = t0();
@@ -981,13 +1064,31 @@ mod tests {
     #[test]
     fn in_memory_checkpoint_is_a_zero_report() {
         let store = BaselineStore::open_in_memory().unwrap();
-        assert_eq!(
-            store.checkpoint_wal().unwrap(),
-            WalCheckpointReport {
-                busy: 0,
-                log_frames: 0,
-                checkpointed_frames: 0,
-            }
-        );
+        let zero = WalCheckpointReport {
+            busy: 0,
+            log_frames: 0,
+            checkpointed_frames: 0,
+        };
+        assert_eq!(store.checkpoint_wal().unwrap(), zero);
+        assert_eq!(store.checkpoint_wal_passive().unwrap(), zero);
+    }
+
+    #[test]
+    fn passive_wal_checkpoint_returns_a_valid_report() {
+        let path = temp_db_path();
+        let store = BaselineStore::open(&path).unwrap();
+        store.verify_wal_mode().unwrap();
+        store.observe_binary(&sample_binary(), t0()).unwrap();
+        store.observe_domain("passive.test", t0()).unwrap();
+        let report = store.checkpoint_wal_passive().unwrap();
+        assert!(report.busy == 0 || report.busy == 1);
+        assert!(report.log_frames >= 0);
+        assert!(report.checkpointed_frames >= 0);
+        assert!(store.binary_seen(&"a".repeat(64)).unwrap());
+        assert!(store.domain_seen("passive.test").unwrap());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }
