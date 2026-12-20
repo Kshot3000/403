@@ -20,6 +20,8 @@ pub trait LocalModel: Send {
 
 /// Display as untrusted plain text. No model-selected action or target is forwarded.
 pub struct Advisory {
+    pub(super) alert_ids: Vec<i64>,
+    pub(super) completed: Instant,
     pub event_id: Uuid,
     pub verdict: VerdictLevel,
     pub confidence: f32,
@@ -75,6 +77,7 @@ pub fn worker<M: LocalModel, F: FnMut() -> M + Send>(
                 continue;
             };
             let event_id = item.event.event_id;
+            let alert_ids = item.alert_ids.clone();
             let backend = model.get_or_insert_with(&mut create);
             let result = tokio::select! {
                 biased;
@@ -100,6 +103,8 @@ pub fn worker<M: LocalModel, F: FnMut() -> M + Send>(
                 continue;
             }
             slot.send(Advisory {
+                alert_ids,
+                completed: now,
                 event_id,
                 verdict: value.verdict,
                 confidence: value.confidence,
@@ -124,6 +129,7 @@ mod tests {
 
     fn candidate(id: u128) -> TriageCandidate {
         TriageCandidate {
+            alert_ids: vec![42],
             queued_at: Instant::now(),
             event: serde_json::from_value(serde_json::json!({
                 "event_id": Uuid::from_u128(id),

@@ -40,6 +40,7 @@ impl MockService {
             action_taken: ContainmentAction::SuspendProcessTree,
             learning_mode: false,
             fast_path_override: true,
+            advisory: None,
         };
         let powershell = AlertRecord {
             id: 2,
@@ -53,6 +54,7 @@ impl MockService {
             action_taken: ContainmentAction::BlockOutboundIp,
             learning_mode: false,
             fast_path_override: false,
+            advisory: None,
         };
         let dropper = AlertRecord {
             id: 3,
@@ -66,6 +68,7 @@ impl MockService {
             action_taken: ContainmentAction::QuarantineFile,
             learning_mode: false,
             fast_path_override: false,
+            advisory: None,
         };
 
         Self {

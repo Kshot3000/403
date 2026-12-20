@@ -279,10 +279,17 @@ function Alerts({
                 </strong>
                 <span>Tier 1 {formatRisk(incident.risk_score)}</span>
               </header>
-              <p>{incident.tier2_summary ?? incident.alert.summary}</p>
-              <p className="meta">
-                Tier 2 verdict: {incident.tier2_verdict ?? "pending"} · {incident.alert.rule_id}
-              </p>
+              <p>{incident.alert.summary}</p>
+              <p className="meta">{incident.alert.rule_id}</p>
+              {incident.tier2_verdict && incident.tier2_summary ? (
+                <aside className="advisory" aria-label="Local AI assessment">
+                  <strong>Local AI · {incident.tier2_verdict}</strong>
+                  <p><bdi>{incident.tier2_summary}</bdi></p>
+                  <small>Advisory only. Review the original alert before acting.</small>
+                </aside>
+              ) : (
+                <p className="meta">No local AI assessment available.</p>
+              )}
               {related.map((action) => (
                 <p className="meta" key={action.action_id}>
                   Ledger {action.action_id} · {action.action_kind.replaceAll("_", " ")} ·{" "}
