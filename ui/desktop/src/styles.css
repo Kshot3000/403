@@ -80,13 +80,13 @@ nav.tabs button[aria-current="page"] {
 }
 .panel h2 { margin: 0 0 12px; letter-spacing: -0.04em; }
 
-.incident, .vault-row {
+.incident, .vault-row, .ledger-row {
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 12px 14px;
   margin-top: 10px;
 }
-.incident header, .vault-row header {
+.incident header, .vault-row header, .ledger-row header {
   display: flex;
   justify-content: space-between;
   gap: 12px;

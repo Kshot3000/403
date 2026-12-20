@@ -26,9 +26,13 @@ impl Backend {
 
     fn dispatch(&mut self, command: &str, payload: Value) -> Result<Value, String> {
         match self {
-            Self::Mock(client) => dispatch(client, command, payload).map_err(|err| err.to_string()),
+            Self::Mock(client) => {
+                dispatch(client, command, payload).map_err(|err| err.frontend_message())
+            }
             #[cfg(windows)]
-            Self::Pipe(client) => dispatch(client, command, payload).map_err(|err| err.to_string()),
+            Self::Pipe(client) => {
+                dispatch(client, command, payload).map_err(|err| err.frontend_message())
+            }
         }
     }
 

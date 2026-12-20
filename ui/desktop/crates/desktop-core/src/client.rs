@@ -5,7 +5,10 @@ use crate::protocol::{DesktopRequest, DesktopResponse, IncidentRecord, ModelStat
 use crate::snapshot::DesktopSnapshot;
 use crate::transport::IpcTransport;
 use crate::tray::WindowMode;
-use common::{AlertRecord, ContainmentAction, QuarantineRecord};
+use common::{
+    AlertRecord, ContainmentAction, ContainmentLedgerRecord, ContainmentLedgerStatus,
+    QuarantineRecord,
+};
 
 /// Desktop session: transport + last window mode.
 pub struct DesktopClient<T: IpcTransport> {
@@ -39,10 +42,13 @@ impl<T: IpcTransport> DesktopClient<T> {
 
     pub fn request(&mut self, request: DesktopRequest) -> Result<DesktopResponse> {
         let response = self.transport.roundtrip(&request)?;
-        if let DesktopResponse::Error { message } = &response {
-            return Err(DesktopError::Service(message.clone()));
+        match &response {
+            DesktopResponse::Error { message } => Err(DesktopError::Service(message.clone())),
+            DesktopResponse::RollbackRejected { error } => {
+                Err(DesktopError::Rollback(error.clone()))
+            }
+            _ => Ok(response),
         }
-        Ok(response)
     }
 
     pub fn ping(&mut self) -> Result<String> {
@@ -85,7 +91,7 @@ impl<T: IpcTransport> DesktopClient<T> {
                 }
             };
 
-        let incidents = match self.request(DesktopRequest::ListIncidents { limit: 50 }) {
+        let mut incidents = match self.request(DesktopRequest::ListIncidents { limit: 50 }) {
             Ok(DesktopResponse::Incidents { incidents }) => incidents,
             Ok(_) | Err(_) => self.incidents_from_alerts()?,
         };
@@ -97,17 +103,19 @@ impl<T: IpcTransport> DesktopClient<T> {
                 )))
             }
         };
+        let containment_actions =
+            match self.request(DesktopRequest::ListContainmentActions { limit: 50 })? {
+                DesktopResponse::ContainmentActions { actions } => actions,
+                other => {
+                    return Err(DesktopError::Protocol(format!(
+                        "unexpected containment ledger {other:?}"
+                    )))
+                }
+            };
+        overlay_ledger(&mut incidents, &containment_actions);
         let model = match self.request(DesktopRequest::GetModelStatus) {
             Ok(DesktopResponse::ModelStatus { status }) => status,
-            _ => ModelStatus {
-                offline: true,
-                cloud_calls: false,
-                tier1_model: "tier1_classifier.onnx".into(),
-                tier1_loaded: false,
-                tier2_model: "Llama-3.2-3B-Instruct-Q4_K_M.gguf".into(),
-                tier2_loaded: false,
-                models_dir: r"C:\ProgramData\403\models".into(),
-            },
+            _ => ModelStatus::offline_fallback(),
         };
 
         let mut snapshot = DesktopSnapshot {
@@ -126,6 +134,7 @@ impl<T: IpcTransport> DesktopClient<T> {
             ram_budget_mb: self.window_mode.ram_budget_mb(),
             incidents,
             quarantine,
+            containment_actions,
             model,
         };
         snapshot.refresh_tray();
@@ -144,25 +153,72 @@ impl<T: IpcTransport> DesktopClient<T> {
         Ok(alerts.into_iter().map(incident_from_alert).collect())
     }
 
-    pub fn resume_process(&mut self, pid: u32) -> Result<String> {
-        rollback_detail(self.request(DesktopRequest::ResumeProcess { pid })?)
+    pub fn list_containment_actions(&mut self, limit: u32) -> Result<Vec<ContainmentLedgerRecord>> {
+        match self.request(DesktopRequest::ListContainmentActions { limit })? {
+            DesktopResponse::ContainmentActions { actions } => Ok(actions),
+            other => Err(DesktopError::Protocol(format!(
+                "unexpected containment ledger {other:?}"
+            ))),
+        }
     }
 
-    pub fn remove_firewall_rule(&mut self, pid: u32) -> Result<String> {
-        rollback_detail(self.request(DesktopRequest::RemoveFirewallRule { pid })?)
+    pub fn rollback_containment(&mut self, action_id: &str) -> Result<ContainmentLedgerRecord> {
+        rolled_back(self.request(DesktopRequest::RollbackContainment {
+            action_id: action_id.to_string(),
+        })?)
     }
 
-    pub fn restore_quarantine(&mut self, id: i64) -> Result<String> {
-        rollback_detail(self.request(DesktopRequest::RestoreQuarantine { id })?)
+    pub fn resume_process(&mut self, action_id: &str) -> Result<ContainmentLedgerRecord> {
+        rolled_back(self.request(DesktopRequest::ResumeProcess {
+            action_id: action_id.to_string(),
+        })?)
+    }
+
+    pub fn remove_firewall_rule(&mut self, action_id: &str) -> Result<ContainmentLedgerRecord> {
+        rolled_back(self.request(DesktopRequest::RemoveFirewallRule {
+            action_id: action_id.to_string(),
+        })?)
+    }
+
+    pub fn restore_quarantine(&mut self, action_id: &str) -> Result<ContainmentLedgerRecord> {
+        rolled_back(self.request(DesktopRequest::RestoreQuarantine {
+            action_id: action_id.to_string(),
+        })?)
     }
 }
 
-fn rollback_detail(response: DesktopResponse) -> Result<String> {
+fn rolled_back(response: DesktopResponse) -> Result<ContainmentLedgerRecord> {
     match response {
-        DesktopResponse::Rollback { detail, .. } => Ok(detail),
+        DesktopResponse::ContainmentRolledBack { action } => Ok(action),
         other => Err(DesktopError::Protocol(format!(
             "unexpected rollback {other:?}"
         ))),
+    }
+}
+
+fn overlay_ledger(incidents: &mut [IncidentRecord], actions: &[ContainmentLedgerRecord]) {
+    for incident in incidents {
+        incident.suspended = false;
+        incident.firewall_rule = None;
+        incident.quarantine_id = None;
+        for action in actions.iter().filter(|action| {
+            action.status == ContainmentLedgerStatus::Active
+                && action.alert_id == Some(incident.alert.id)
+        }) {
+            match action.action_kind {
+                ContainmentAction::SuspendProcessTree => incident.suspended = true,
+                ContainmentAction::BlockOutboundIp => {
+                    incident.firewall_rule = action.firewall_rule.clone();
+                }
+                ContainmentAction::QuarantineFile => {
+                    incident.quarantine_id = action
+                        .vault_id
+                        .as_deref()
+                        .and_then(|id| id.parse::<i64>().ok());
+                }
+                ContainmentAction::LogOnly | ContainmentAction::PromptUser => {}
+            }
+        }
     }
 }
 

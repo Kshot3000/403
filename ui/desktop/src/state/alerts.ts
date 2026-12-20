@@ -1,4 +1,5 @@
-import type { IncidentRecord } from "../ipc/types";
+import type { ContainmentLedgerRecord, IncidentRecord } from "../ipc/types";
+import { actionsForAlert, rollbackCommandFor } from "./containment";
 
 export function pendingRollback(incident: IncidentRecord): string | null {
   if (incident.suspended && incident.alert.pid !== null) {
@@ -11,6 +12,16 @@ export function pendingRollback(incident: IncidentRecord): string | null {
     return "restore_quarantine";
   }
   return null;
+}
+
+export function pendingLedgerRollback(
+  incident: IncidentRecord,
+  actions: ContainmentLedgerRecord[],
+): ContainmentLedgerRecord | null {
+  const pending = actionsForAlert(actions, incident.alert.id).find(
+    (action) => rollbackCommandFor(action) !== null,
+  );
+  return pending ?? null;
 }
 
 export function formatRisk(score: number): string {

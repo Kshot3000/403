@@ -1,15 +1,17 @@
 //! Desktop IPC messages.
 //!
-//! Read-only ops reuse [`common::IpcRequest`] / [`common::IpcResponse`] so the
-//! wire contract stays aligned with `crates/common`. Rollback and model-status
-//! ops are desktop-side extensions. The mock transport handles them on Linux.
-//! Live `403Service` on `main` currently implements the four common ops; the
-//! named-pipe client still speaks the common codec for those requests.
+//! The nine `403Service` ops reuse [`common::IpcRequest`] / [`common::IpcResponse`]
+//! so the length-prefixed JSON codec on `\\.\pipe\403Ipc` stays byte-compatible.
+//! `ListIncidents` and `GetModelStatus` are desktop-only extensions handled by
+//! the mock transport and a named-pipe fallback.
 
-use common::{AlertRecord, ContainmentAction, IpcRequest, IpcResponse, QuarantineRecord};
+use common::{
+    AlertRecord, ContainmentAction, ContainmentLedgerRecord, IpcRequest, IpcResponse,
+    IpcRollbackError, QuarantineRecord,
+};
 use serde::{Deserialize, Serialize};
 
-/// UI -> service request, including 1-click rollback controls.
+/// UI -> service request, including ledger-keyed 1-click rollback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DesktopRequest {
@@ -17,43 +19,62 @@ pub enum DesktopRequest {
     GetStatus,
     ListAlerts { limit: u32 },
     ListQuarantine,
+    ListContainmentActions { limit: u32 },
+    RollbackContainment { action_id: String },
+    ResumeProcess { action_id: String },
+    RemoveFirewallRule { action_id: String },
+    RestoreQuarantine { action_id: String },
     ListIncidents { limit: u32 },
-    ResumeProcess { pid: u32 },
-    RemoveFirewallRule { pid: u32 },
-    RestoreQuarantine { id: i64 },
     GetModelStatus,
 }
 
 impl DesktopRequest {
     /// Convert a locked common request into the desktop envelope.
-    ///
-    /// Service rollback ops are keyed by ledger `action_id`, while the desktop
-    /// envelope still uses pid / quarantine row id. Those common variants stay
-    /// unmapped here so this crate keeps compiling when the service contract
-    /// grows.
-    pub fn from_common(request: IpcRequest) -> Option<Self> {
+    pub fn from_common(request: IpcRequest) -> Self {
         match request {
-            IpcRequest::Ping => Some(Self::Ping),
-            IpcRequest::GetStatus => Some(Self::GetStatus),
-            IpcRequest::ListAlerts { limit } => Some(Self::ListAlerts { limit }),
-            IpcRequest::ListQuarantine => Some(Self::ListQuarantine),
-            IpcRequest::ListContainmentActions { .. }
-            | IpcRequest::RollbackContainment { .. }
-            | IpcRequest::ResumeProcess { .. }
-            | IpcRequest::RemoveFirewallRule { .. }
-            | IpcRequest::RestoreQuarantine { .. } => None,
+            IpcRequest::Ping => Self::Ping,
+            IpcRequest::GetStatus => Self::GetStatus,
+            IpcRequest::ListAlerts { limit } => Self::ListAlerts { limit },
+            IpcRequest::ListQuarantine => Self::ListQuarantine,
+            IpcRequest::ListContainmentActions { limit } => Self::ListContainmentActions { limit },
+            IpcRequest::RollbackContainment { action_id } => {
+                Self::RollbackContainment { action_id }
+            }
+            IpcRequest::ResumeProcess { action_id } => Self::ResumeProcess { action_id },
+            IpcRequest::RemoveFirewallRule { action_id } => Self::RemoveFirewallRule { action_id },
+            IpcRequest::RestoreQuarantine { action_id } => Self::RestoreQuarantine { action_id },
         }
     }
 
-    /// Common subset understood by `403Service` on `main`.
+    /// Common subset understood by live `403Service`.
     pub fn as_common(&self) -> Option<IpcRequest> {
         match self {
             Self::Ping => Some(IpcRequest::Ping),
             Self::GetStatus => Some(IpcRequest::GetStatus),
             Self::ListAlerts { limit } => Some(IpcRequest::ListAlerts { limit: *limit }),
             Self::ListQuarantine => Some(IpcRequest::ListQuarantine),
-            _ => None,
+            Self::ListContainmentActions { limit } => {
+                Some(IpcRequest::ListContainmentActions { limit: *limit })
+            }
+            Self::RollbackContainment { action_id } => Some(IpcRequest::RollbackContainment {
+                action_id: action_id.clone(),
+            }),
+            Self::ResumeProcess { action_id } => Some(IpcRequest::ResumeProcess {
+                action_id: action_id.clone(),
+            }),
+            Self::RemoveFirewallRule { action_id } => Some(IpcRequest::RemoveFirewallRule {
+                action_id: action_id.clone(),
+            }),
+            Self::RestoreQuarantine { action_id } => Some(IpcRequest::RestoreQuarantine {
+                action_id: action_id.clone(),
+            }),
+            Self::ListIncidents { .. } | Self::GetModelStatus => None,
         }
+    }
+
+    /// Desktop-only opcodes that live `403Service` does not implement.
+    pub fn is_desktop_only(&self) -> bool {
+        self.as_common().is_none()
     }
 }
 
@@ -81,6 +102,21 @@ pub struct ModelStatus {
     pub models_dir: String,
 }
 
+impl ModelStatus {
+    /// Conservative offline defaults used when `403Service` has no model opcode.
+    pub fn offline_fallback() -> Self {
+        Self {
+            offline: true,
+            cloud_calls: false,
+            tier1_model: "tier1_classifier.onnx".into(),
+            tier1_loaded: false,
+            tier2_model: "Llama-3.2-3B-Instruct-Q4_K_M.gguf".into(),
+            tier2_loaded: false,
+            models_dir: r"C:\ProgramData\403\models".into(),
+        }
+    }
+}
+
 /// Service -> UI response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -100,12 +136,17 @@ pub enum DesktopResponse {
     Quarantine {
         entries: Vec<QuarantineRecord>,
     },
+    ContainmentActions {
+        actions: Vec<ContainmentLedgerRecord>,
+    },
+    ContainmentRolledBack {
+        action: ContainmentLedgerRecord,
+    },
+    RollbackRejected {
+        error: IpcRollbackError,
+    },
     Incidents {
         incidents: Vec<IncidentRecord>,
-    },
-    Rollback {
-        action: String,
-        detail: String,
     },
     ModelStatus {
         status: ModelStatus,
@@ -132,17 +173,9 @@ impl DesktopResponse {
             },
             IpcResponse::Alerts { alerts } => Self::Alerts { alerts },
             IpcResponse::Quarantine { entries } => Self::Quarantine { entries },
-            IpcResponse::ContainmentRolledBack { action } => Self::Rollback {
-                action: format!("{:?}", action.action_kind),
-                detail: action.action_id,
-            },
-            IpcResponse::RollbackRejected { error } => Self::Error {
-                message: error.message,
-            },
-            IpcResponse::ContainmentActions { .. } => Self::Error {
-                message: "containment ledger listing is not mapped in the desktop envelope yet"
-                    .to_string(),
-            },
+            IpcResponse::ContainmentActions { actions } => Self::ContainmentActions { actions },
+            IpcResponse::ContainmentRolledBack { action } => Self::ContainmentRolledBack { action },
+            IpcResponse::RollbackRejected { error } => Self::RollbackRejected { error },
             IpcResponse::Error { message } => Self::Error { message },
         }
     }
@@ -161,33 +194,150 @@ pub fn rollback_kind(action: ContainmentAction) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::{read_frame, write_frame, IpcRequest, SERVICE_NAME};
+    use common::{
+        read_frame, write_frame, ContainmentLedgerStatus, IpcRequest, IpcResponse,
+        IpcRollbackError, SERVICE_NAME,
+    };
     use std::io::Cursor;
 
-    #[test]
-    fn common_ping_is_wire_compatible() {
-        let desktop = DesktopRequest::from_common(IpcRequest::Ping).unwrap();
+    fn sample_ledger_record() -> ContainmentLedgerRecord {
+        ContainmentLedgerRecord {
+            action_id: "act-1".to_string(),
+            alert_id: Some(7),
+            event_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            action_kind: ContainmentAction::SuspendProcessTree,
+            target_pid: Some(4242),
+            target_ip: None,
+            target_path: Some(r"C:\Users\Public\locker.exe".to_string()),
+            vault_id: None,
+            firewall_rule: None,
+            timestamp_utc: "2026-12-19T04:00:00Z".to_string(),
+            status: ContainmentLedgerStatus::Active,
+            rollback_at_utc: None,
+            rollback_error: None,
+            rollback_handle: r#"{"kind":"suspended","pids":[4242],"root_pid":4242}"#.to_string(),
+        }
+    }
+
+    fn encode_decode_as_common_request(request: &DesktopRequest) -> IpcRequest {
         let mut buf = Vec::new();
-        write_frame(&mut buf, &desktop).unwrap();
-        let decoded: IpcRequest = read_frame(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(decoded, IpcRequest::Ping);
-        assert!(DesktopRequest::from_common(IpcRequest::ResumeProcess {
-            action_id: "act-1".into(),
-        })
-        .is_none());
+        write_frame(&mut buf, request).unwrap();
+        read_frame(&mut Cursor::new(buf)).unwrap()
+    }
+
+    fn encode_common_decode_as_desktop(response: &IpcResponse) -> DesktopResponse {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, response).unwrap();
+        read_frame(&mut Cursor::new(buf)).unwrap()
     }
 
     #[test]
-    fn desktop_resume_roundtrip_uses_common_framing() {
+    fn nine_service_ops_are_wire_compatible_with_common_requests() {
+        let cases = [
+            (DesktopRequest::Ping, IpcRequest::Ping),
+            (DesktopRequest::GetStatus, IpcRequest::GetStatus),
+            (
+                DesktopRequest::ListAlerts { limit: 25 },
+                IpcRequest::ListAlerts { limit: 25 },
+            ),
+            (DesktopRequest::ListQuarantine, IpcRequest::ListQuarantine),
+            (
+                DesktopRequest::ListContainmentActions { limit: 10 },
+                IpcRequest::ListContainmentActions { limit: 10 },
+            ),
+            (
+                DesktopRequest::RollbackContainment {
+                    action_id: "act-1".into(),
+                },
+                IpcRequest::RollbackContainment {
+                    action_id: "act-1".into(),
+                },
+            ),
+            (
+                DesktopRequest::ResumeProcess {
+                    action_id: "act-1".into(),
+                },
+                IpcRequest::ResumeProcess {
+                    action_id: "act-1".into(),
+                },
+            ),
+            (
+                DesktopRequest::RemoveFirewallRule {
+                    action_id: "act-2".into(),
+                },
+                IpcRequest::RemoveFirewallRule {
+                    action_id: "act-2".into(),
+                },
+            ),
+            (
+                DesktopRequest::RestoreQuarantine {
+                    action_id: "act-3".into(),
+                },
+                IpcRequest::RestoreQuarantine {
+                    action_id: "act-3".into(),
+                },
+            ),
+        ];
+        for (desktop, common) in cases {
+            assert_eq!(desktop.as_common(), Some(common.clone()));
+            assert_eq!(encode_decode_as_common_request(&desktop), common);
+            assert_eq!(DesktopRequest::from_common(common), desktop);
+        }
+    }
+
+    #[test]
+    fn desktop_only_ops_are_not_common_requests() {
+        assert!(DesktopRequest::GetModelStatus.as_common().is_none());
+        assert!(DesktopRequest::ListIncidents { limit: 5 }
+            .as_common()
+            .is_none());
         let mut buf = Vec::new();
-        write_frame(&mut buf, &DesktopRequest::ResumeProcess { pid: 4242 }).unwrap();
-        let decoded: DesktopRequest = read_frame(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(decoded, DesktopRequest::ResumeProcess { pid: 4242 });
+        write_frame(&mut buf, &DesktopRequest::GetModelStatus).unwrap();
+        let decoded: Result<IpcRequest, _> = read_frame(&mut Cursor::new(buf));
+        assert!(decoded.is_err());
+    }
+
+    #[test]
+    fn containment_responses_decode_from_common_wire_bytes() {
+        let record = sample_ledger_record();
+        let rolled_back = ContainmentLedgerRecord {
+            status: ContainmentLedgerStatus::RolledBack,
+            rollback_at_utc: Some("2026-12-19T04:01:00Z".to_string()),
+            ..record.clone()
+        };
+        let rejected = IpcRollbackError {
+            action_id: Some("act-1".to_string()),
+            code: "already_rolled_back".to_string(),
+            message: "action act-1 was already rolled back".to_string(),
+        };
+
+        assert_eq!(
+            encode_common_decode_as_desktop(&IpcResponse::ContainmentActions {
+                actions: vec![record.clone()],
+            }),
+            DesktopResponse::ContainmentActions {
+                actions: vec![record],
+            }
+        );
+        assert_eq!(
+            encode_common_decode_as_desktop(&IpcResponse::ContainmentRolledBack {
+                action: rolled_back.clone(),
+            }),
+            DesktopResponse::ContainmentRolledBack {
+                action: rolled_back,
+            }
+        );
+        assert_eq!(
+            encode_common_decode_as_desktop(&IpcResponse::RollbackRejected {
+                error: rejected.clone(),
+            }),
+            DesktopResponse::RollbackRejected { error: rejected }
+        );
     }
 
     #[test]
     fn pong_maps_from_common_response() {
-        let mapped = DesktopResponse::from_common(common::IpcResponse::Pong {
+        let mapped = DesktopResponse::from_common(IpcResponse::Pong {
             service_name: SERVICE_NAME.to_string(),
         });
         assert_eq!(
@@ -196,5 +346,23 @@ mod tests {
                 service_name: SERVICE_NAME.to_string(),
             }
         );
+    }
+
+    #[test]
+    fn rollback_rejected_is_not_collapsed_into_generic_error() {
+        let mapped = DesktopResponse::from_common(IpcResponse::RollbackRejected {
+            error: IpcRollbackError {
+                action_id: Some("missing".into()),
+                code: "unknown_action".into(),
+                message: "unknown containment action id missing".into(),
+            },
+        });
+        match mapped {
+            DesktopResponse::RollbackRejected { error } => {
+                assert_eq!(error.code, "unknown_action");
+                assert_eq!(error.action_id.as_deref(), Some("missing"));
+            }
+            other => panic!("expected structured rollback rejection, got {other:?}"),
+        }
     }
 }

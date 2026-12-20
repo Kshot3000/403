@@ -2,7 +2,7 @@
 
 use crate::error::{DesktopError, Result};
 use crate::mock::MockService;
-use crate::protocol::{DesktopRequest, DesktopResponse};
+use crate::protocol::{DesktopRequest, DesktopResponse, ModelStatus};
 use common::{read_frame, write_frame, IPC_PIPE_NAME};
 use std::io::{Read, Write};
 
@@ -63,6 +63,22 @@ pub fn roundtrip_over_memory<T: IpcTransport>(
     read_frame(&mut inbound.as_slice()).map_err(DesktopError::from)
 }
 
+/// Local reply for desktop-only opcodes that live `403Service` does not speak.
+pub fn desktop_only_response(request: &DesktopRequest) -> Result<DesktopResponse> {
+    match request {
+        DesktopRequest::GetModelStatus => Ok(DesktopResponse::ModelStatus {
+            status: ModelStatus::offline_fallback(),
+        }),
+        DesktopRequest::ListIncidents { .. } => Err(DesktopError::Unsupported(
+            "403Service does not implement list_incidents; desktop falls back to list_alerts"
+                .into(),
+        )),
+        other => Err(DesktopError::Unsupported(format!(
+            "403Service rejected a desktop-only opcode {other:?}"
+        ))),
+    }
+}
+
 /// Windows named-pipe client for `\\.\pipe\403Ipc`.
 #[cfg(windows)]
 #[derive(Debug)]
@@ -91,23 +107,14 @@ impl NamedPipeTransport {
 #[cfg(windows)]
 impl IpcTransport for NamedPipeTransport {
     fn roundtrip(&mut self, request: &DesktopRequest) -> Result<DesktopResponse> {
-        write_frame(&mut self.pipe, request)?;
+        let Some(common_request) = request.as_common() else {
+            return desktop_only_response(request);
+        };
+        write_frame(&mut self.pipe, &common_request)?;
         self.pipe.flush()?;
-        match read_frame::<_, DesktopResponse>(&mut self.pipe) {
-            Ok(response) => Ok(response),
-            Err(err) => {
-                // `main` service replies with common::IpcResponse for the four
-                // locked ops. Fall back so the UI can still show health/alerts.
-                if request.as_common().is_some() {
-                    return Err(DesktopError::Protocol(format!(
-                        "named pipe decode failed: {err}"
-                    )));
-                }
-                Err(DesktopError::Unsupported(
-                    "403Service rejected a desktop rollback/model opcode".into(),
-                ))
-            }
-        }
+        let response: common::IpcResponse = read_frame(&mut self.pipe)
+            .map_err(|err| DesktopError::Protocol(format!("named pipe decode failed: {err}")))?;
+        Ok(DesktopResponse::from_common(response))
     }
 }
 
@@ -142,4 +149,97 @@ pub fn exchange_frames<S: Read + Write>(
 ) -> Result<DesktopResponse> {
     write_frame(stream, request)?;
     Ok(read_frame(stream)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::{read_frame, write_frame, IpcRequest, IpcResponse, SERVICE_NAME};
+    use std::io::Cursor;
+
+    struct ScriptedService {
+        replies: Vec<IpcResponse>,
+    }
+
+    impl IpcTransport for ScriptedService {
+        fn roundtrip(&mut self, request: &DesktopRequest) -> Result<DesktopResponse> {
+            let Some(common_request) = request.as_common() else {
+                return desktop_only_response(request);
+            };
+            let mut outbound = Vec::new();
+            write_frame(&mut outbound, &common_request).unwrap();
+            let decoded: IpcRequest = read_frame(&mut outbound.as_slice()).unwrap();
+            assert_eq!(decoded, common_request);
+            let reply = self.replies.remove(0);
+            Ok(DesktopResponse::from_common(reply))
+        }
+    }
+
+    #[test]
+    fn named_pipe_codec_roundtrip_uses_common_contract() {
+        let mut service = ScriptedService {
+            replies: vec![IpcResponse::Pong {
+                service_name: SERVICE_NAME.to_string(),
+            }],
+        };
+        let response = service.roundtrip(&DesktopRequest::Ping).unwrap();
+        assert_eq!(
+            response,
+            DesktopResponse::Pong {
+                service_name: SERVICE_NAME.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn desktop_only_model_status_does_not_require_service_opcode() {
+        let response = desktop_only_response(&DesktopRequest::GetModelStatus).unwrap();
+        match response {
+            DesktopResponse::ModelStatus { status } => {
+                assert!(status.offline);
+                assert!(!status.cloud_calls);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mock_memory_roundtrip_lists_containment_ledger() {
+        let mut transport = MockTransport::new();
+        let response = roundtrip_over_memory(
+            &mut transport,
+            &DesktopRequest::ListContainmentActions { limit: 10 },
+        )
+        .unwrap();
+        match response {
+            DesktopResponse::ContainmentActions { actions } => {
+                assert!(actions
+                    .iter()
+                    .any(|action| action.action_id == "act-suspend-4242"));
+                assert!(actions
+                    .iter()
+                    .any(|action| action.firewall_rule.as_deref() == Some("403-Block-5100")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exchange_frames_preserves_resume_action_id() {
+        let mut outbound = Vec::new();
+        write_frame(
+            &mut outbound,
+            &DesktopRequest::ResumeProcess {
+                action_id: "act-suspend-4242".into(),
+            },
+        )
+        .unwrap();
+        let decoded: IpcRequest = read_frame(&mut Cursor::new(outbound)).unwrap();
+        assert_eq!(
+            decoded,
+            IpcRequest::ResumeProcess {
+                action_id: "act-suspend-4242".into(),
+            }
+        );
+    }
 }
