@@ -337,6 +337,8 @@ pub struct RuntimeHealthSnapshot {
     /// Dequeued observations without a matching process lifetime.
     pub ownership_rejected: u64,
     pub event_errors: u64,
+    /// Subset of processed events that required a log-only scoring fallback.
+    pub scoring_failures: u64,
     pub maintenance_passes: u64,
     pub last_maintenance_utc: Option<DateTime<Utc>>,
     pub last_baseline_pruned: usize,
@@ -401,7 +403,13 @@ pub async fn run_event_loop_with_maintenance(
                     Ok(EventResult::OwnershipRejected) => {
                         health.ownership_rejected = health.ownership_rejected.saturating_add(1);
                     }
-                    Ok(EventResult::Processed) => {
+                    Ok(EventResult::Processed { scoring_failed }) => {
+                        if scoring_failed {
+                            health.scoring_failures = health.scoring_failures.saturating_add(1);
+                            if health.scoring_failures.is_power_of_two() {
+                                tracing::warn!(scoring_failures = health.scoring_failures, "Tier 1 score unavailable, using log-only heuristic for affected events");
+                            }
+                        }
                         health.events_processed = health.events_processed.saturating_add(1);
                     }
                     Err(err) => {
@@ -426,6 +434,7 @@ pub async fn run_event_loop_with_maintenance(
     tracing::info!(
         events_processed = health.events_processed,
         ownership_rejected = health.ownership_rejected,
+        scoring_failures = health.scoring_failures,
         event_errors = health.event_errors,
         "Telemetry loop stopped"
     );
@@ -508,7 +517,7 @@ fn prune_process_tree(tree: &SharedProcessTreeGraph, now: DateTime<Utc>) {
 }
 
 enum EventResult {
-    Processed,
+    Processed { scoring_failed: bool },
     OwnershipRejected,
 }
 
@@ -567,11 +576,14 @@ fn process_one_event(
         action = ?outcome.decision.action,
         fast_path = outcome.decision.fast_path_override,
         risk_score = outcome.risk_score,
+        scoring_failed = outcome.scoring_failed,
         tier2_recommended = outcome.tier2_recommended,
         contained = outcome.containment.is_some(),
         "Captured normalized telemetry event"
     );
-    Ok(EventResult::Processed)
+    Ok(EventResult::Processed {
+        scoring_failed: outcome.scoring_failed,
+    })
 }
 
 /// Open the baseline, start IPC and the collector, then drain on shutdown.
