@@ -16,6 +16,8 @@ pub enum ContainmentError {
     DestinationExists(String),
     IntegrityMismatch { expected: String, actual: String },
     TamperedPayload,
+    InvalidVaultKey(String),
+    UnsafeRestoreTarget(String),
     UnknownActionId(String),
     AlreadyRolledBack(String),
     AlreadyRestored(String),
@@ -62,6 +64,13 @@ impl fmt::Display for ContainmentError {
             }
             Self::TamperedPayload => {
                 write!(f, "quarantine payload failed AES-256-GCM authentication")
+            }
+            Self::InvalidVaultKey(msg) => write!(f, "invalid quarantine vault key: {msg}"),
+            Self::UnsafeRestoreTarget(path) => {
+                write!(
+                    f,
+                    "refusing restore onto symlink or reparse-point target: {path}"
+                )
             }
             Self::UnknownActionId(id) => write!(f, "unknown containment action id {id}"),
             Self::AlreadyRolledBack(id) => write!(f, "action {id} was already rolled back"),

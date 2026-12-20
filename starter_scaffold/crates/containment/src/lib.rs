@@ -11,6 +11,7 @@ pub mod error;
 pub mod firewall;
 pub mod process;
 pub mod vault;
+mod vault_key;
 
 pub use allowlist::{enforce_file_allowlist, enforce_process_allowlist};
 pub use engine::{
