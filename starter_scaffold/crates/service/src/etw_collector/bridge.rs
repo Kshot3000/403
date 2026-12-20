@@ -20,6 +20,10 @@ use uuid::Uuid;
 /// once this many raw records are waiting for the worker.
 pub const QUEUE_CAPACITY: usize = 1024;
 
+// Additional FIFO space for compact lifecycle evidence only, never raw payloads.
+const STOP_RESERVE: usize = 16;
+const START_RESERVE: usize = 8;
+
 /// Raw ETW metadata copied out of a native callback. `version` is required
 /// by the packed decoders even though it is not part of the schema event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +55,11 @@ pub struct IntakeCounts {
     pub dropped_full: u64,
     /// Subset of dropped_full with supported process start/stop metadata.
     pub lifecycle_dropped_full: u64,
+    /// Subset of lifecycle_dropped_full processed as state-only stops.
+    /// Includes stale and orphan evidence, never forwarded events.
+    pub stop_hints_processed: u64,
+    /// Processed start hints, including stale and duplicate observations.
+    pub start_hints_processed: u64,
     pub dropped_closed: u64,
     pub dropped_oversize: u64,
     pub forwarded: u64,
@@ -71,6 +80,8 @@ struct Totals {
     queued: AtomicU64,
     dropped_full: AtomicU64,
     lifecycle_dropped_full: AtomicU64,
+    stop_hints_processed: AtomicU64,
+    start_hints_processed: AtomicU64,
     dropped_closed: AtomicU64,
     dropped_oversize: AtomicU64,
     forwarded: AtomicU64,
@@ -83,6 +94,8 @@ impl Totals {
         IntakeCounts {
             submitted: self.submitted.load(Relaxed),
             queued: self.queued.load(Relaxed),
+            start_hints_processed: self.start_hints_processed.load(Relaxed),
+            stop_hints_processed: self.stop_hints_processed.load(Relaxed),
             dropped_full: self.dropped_full.load(Relaxed),
             lifecycle_dropped_full: self.lifecycle_dropped_full.load(Relaxed),
             dropped_closed: self.dropped_closed.load(Relaxed),
@@ -108,15 +121,32 @@ impl Stats {
 
 // A single FIFO preserves ordering across providers. Ordinary records
 // hold a permit only while waiting in the queue, including across clones.
-struct Queued {
-    record: RawRecord,
-    ordinary: Option<OwnedSemaphorePermit>,
+enum Queued {
+    Raw {
+        record: RawRecord,
+        ordinary: Option<OwnedSemaphorePermit>,
+        slot: OwnedSemaphorePermit,
+    },
+    StartHint {
+        _permit: OwnedSemaphorePermit,
+        pid: u32,
+        created: DateTime<Utc>,
+    },
+    StopHint {
+        _permit: OwnedSemaphorePermit,
+        pid: u32,
+        created: DateTime<Utc>,
+        exit: DateTime<Utc>,
+    },
 }
 
 /// Non-blocking producer handle for native ETW callbacks.
 #[derive(Clone)]
 pub struct Producer {
     tx: mpsc::Sender<Queued>,
+    raw_slots: Arc<Semaphore>,
+    hints: Arc<Semaphore>,
+    start_hints: Arc<Semaphore>,
     ordinary: Arc<Semaphore>,
     stats: Stats,
 }
@@ -133,11 +163,14 @@ pub struct Worker {
 /// Drop every [`Producer`] clone to drain the worker.
 pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
     let capacity = capacity.max(1);
-    let (tx, rx) = mpsc::channel(capacity);
+    let (tx, rx) = mpsc::channel(capacity + STOP_RESERVE + START_RESERVE);
     let stats = Stats::default();
     (
         Producer {
             tx,
+            start_hints: Arc::new(Semaphore::new(START_RESERVE)),
+            hints: Arc::new(Semaphore::new(STOP_RESERVE)),
+            raw_slots: Arc::new(Semaphore::new(capacity)),
             ordinary: Arc::new(Semaphore::new(capacity - capacity / 16)),
             stats: stats.clone(),
         },
@@ -150,6 +183,54 @@ pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
 }
 
 impl Producer {
+    // Keep start pressure independent of the stop reserve. A missing
+    // path is never replaced with a guessed owner or an empty image.
+    fn try_start_hint(&self, record: &RawRecord) {
+        if record.user_data.len() > 512 {
+            return;
+        }
+        let Ok(permit) = self.start_hints.clone().try_acquire_owned() else {
+            return;
+        };
+        if let Ok(instance) = super::kernel_process::start_identity(
+            record.provider,
+            record.version,
+            &record.user_data,
+        ) {
+            let _ = self.tx.try_send(Queued::StartHint {
+                _permit: permit,
+                pid: instance.pid,
+                created: instance.created,
+            });
+        }
+    }
+
+    // On overflow only, validate short stops without allocating,
+    // looking up the graph, or retaining the raw image name.
+    fn try_stop_hint(&self, record: &RawRecord) {
+        if record.event_id != 2 || record.user_data.len() > 512 {
+            return;
+        }
+        let Ok(permit) = self.hints.clone().try_acquire_owned() else {
+            return;
+        };
+        if let Ok(super::kernel_process::Record::Stop { instance, exit }) =
+            super::kernel_process::decode(
+                record.provider,
+                record.event_id,
+                record.version,
+                &record.user_data,
+            )
+        {
+            let _ = self.tx.try_send(Queued::StopHint {
+                _permit: permit,
+                pid: instance.pid,
+                created: instance.created,
+                exit,
+            });
+        }
+    }
+
     /// Copy one raw record into the bounded queue. Never waits, never locks
     /// [`SharedProcessTreeGraph`], and never touches the telemetry output.
     pub fn try_submit(&self, record: RawRecord) -> Submit {
@@ -174,7 +255,30 @@ impl Producer {
             self.stats.totals.dropped_full.fetch_add(1, Relaxed);
             return Submit::Full;
         };
-        match self.tx.try_send(Queued { record, ordinary }) {
+        let Ok(slot) = self.raw_slots.clone().try_acquire_owned() else {
+            if self.tx.is_closed() {
+                self.stats.totals.dropped_closed.fetch_add(1, Relaxed);
+                return Submit::Closed;
+            }
+            if lifecycle {
+                self.stats
+                    .totals
+                    .lifecycle_dropped_full
+                    .fetch_add(1, Relaxed);
+                if record.event_id == 1 {
+                    self.try_start_hint(&record);
+                } else {
+                    self.try_stop_hint(&record);
+                }
+            }
+            self.stats.totals.dropped_full.fetch_add(1, Relaxed);
+            return Submit::Full;
+        };
+        match self.tx.try_send(Queued::Raw {
+            record,
+            ordinary,
+            slot,
+        }) {
             Ok(()) => {
                 self.stats.totals.queued.fetch_add(1, Relaxed);
                 Submit::Queued
@@ -208,8 +312,36 @@ impl Worker {
         tx: &mpsc::Sender<TelemetryEvent>,
     ) -> Result<Report> {
         let mut dispatcher = Router::new();
-        while let Some(Queued { record, ordinary }) = self.rx.recv().await {
-            drop(ordinary);
+        while let Some(item) = self.rx.recv().await {
+            let record = match item {
+                Queued::Raw {
+                    record,
+                    ordinary,
+                    slot,
+                } => {
+                    drop((ordinary, slot));
+                    record
+                }
+                Queued::StartHint { pid, created, .. } => {
+                    tree.with_graph_mut(|graph| dispatcher.apply_start_hint(graph, pid, created));
+                    self.stats
+                        .totals
+                        .start_hints_processed
+                        .fetch_add(1, Relaxed);
+                    continue;
+                }
+                Queued::StopHint {
+                    pid, created, exit, ..
+                } => {
+                    // Preserve FIFO order and all normal lifetime checks. No
+                    // event, score, or containment decision is synthesized.
+                    tree.with_graph_mut(|graph| {
+                        let _ = dispatcher.apply_stop(graph, pid, created, exit);
+                    });
+                    self.stats.totals.stop_hints_processed.fetch_add(1, Relaxed);
+                    continue;
+                }
+            };
             if let Ok(decoded) = dispatcher.decode(
                 record.provider,
                 record.event_id,
@@ -235,8 +367,10 @@ impl Worker {
                         if tx.send(event).await.is_err() {
                             self.stats.totals.unfinished.fetch_add(1, Relaxed);
                             self.rx.close();
-                            while self.rx.recv().await.is_some() {
-                                self.stats.totals.unfinished.fetch_add(1, Relaxed);
+                            while let Some(item) = self.rx.recv().await {
+                                if matches!(item, Queued::Raw { .. }) {
+                                    self.stats.totals.unfinished.fetch_add(1, Relaxed);
+                                }
                             }
                             break;
                         }

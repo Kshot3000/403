@@ -114,10 +114,75 @@ impl<'a> Fields<'a> {
     }
 }
 
+// Borrow the image bytes so overflow handling can validate a start
+// without allocating or retaining a path in the callback.
+enum Parsed<'a> {
+    Start {
+        instance: Instance,
+        parent_pid: u32,
+        image: &'a [u8],
+    },
+    Stop {
+        instance: Instance,
+        exit: DateTime<Utc>,
+    },
+}
+
+fn read_image(image: &[u8], mut emit: impl FnMut(char)) -> Result<(), Error> {
+    let mut last = None;
+    for unit in char::decode_utf16(
+        image
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes),
+    ) {
+        let ch = unit.map_err(|_| Error::Image)?;
+        emit(ch);
+        last = Some(ch);
+    }
+    if matches!(last, None | Some('\\' | '/')) {
+        return Err(Error::Image);
+    }
+    Ok(())
+}
+
+pub(super) fn start_identity(provider: Uuid, version: u8, data: &[u8]) -> Result<Instance, Error> {
+    let Parsed::Start {
+        instance, image, ..
+    } = parse(provider, 1, version, data)?
+    else {
+        return Err(Error::Unsupported);
+    };
+    read_image(image, |_| {})?;
+    Ok(instance)
+}
+
 /// Use a canonical UUID (convert Windows GUID fields before calling).
 /// Only the listed manifest versions are accepted. Unknown layouts must
 /// be counted separately by the provider adapter, never guessed by length.
 pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Record, Error> {
+    match parse(provider, id, version, data)? {
+        Parsed::Stop { instance, exit } => Ok(Record::Stop { instance, exit }),
+        Parsed::Start {
+            instance,
+            parent_pid,
+            image,
+        } => {
+            let mut image_path = String::with_capacity(image.len() / 2 * 3);
+            read_image(image, |ch| image_path.push(ch))?;
+            image_path.shrink_to_fit();
+            Ok(Record::Start {
+                instance,
+                parent_pid,
+                image_path,
+            })
+        }
+    }
+}
+
+fn parse(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Parsed<'_>, Error> {
     if !supported_lifecycle(provider, id, version) {
         return Err(Error::Unsupported);
     }
@@ -150,7 +215,7 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
         let end = f.0.iter().position(|b| *b == 0).ok_or(Error::Truncated)?;
         f.take(end + 1)?;
         f.finish()?;
-        return Ok(Record::Stop { instance, exit });
+        return Ok(Parsed::Stop { instance, exit });
     }
 
     let parent_pid = f.u32()?;
@@ -181,25 +246,10 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
     if image.is_empty() || image.len() > 8192 {
         return Err(Error::Image);
     }
-    let mut image_path = String::with_capacity(image.len() / 2 * 3);
-    for unit in char::decode_utf16(
-        image
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes),
-    ) {
-        image_path.push(unit.map_err(|_| Error::Image)?);
-    }
-    image_path.shrink_to_fit();
-    if image_path.ends_with(['\\', '/']) {
-        return Err(Error::Image);
-    }
-    Ok(Record::Start {
+    Ok(Parsed::Start {
         instance,
         parent_pid,
-        image_path,
+        image,
     })
 }
 
@@ -411,6 +461,7 @@ mod tests {
             else {
                 panic!()
             };
+            assert_eq!(start_identity(PROVIDER, v, &start(v)).unwrap(), instance);
             assert_eq!(instance.pid, 42);
             assert_eq!(instance.created.timestamp(), 1_704_067_200);
             assert_eq!(instance.created.timestamp_subsec_nanos(), 100);
