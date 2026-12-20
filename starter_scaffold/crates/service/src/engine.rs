@@ -16,6 +16,29 @@ pub fn ingest_event(
     opened_lsass_handle: bool,
     now: DateTime<Utc>,
 ) -> Result<GuardrailDecision> {
+    let observation = GuardrailObservation {
+        process: event.process.clone(),
+        parent_image_name,
+        mutation_count_3s,
+        avg_entropy_3s,
+        opened_lsass_handle,
+    };
+    ingest_observation(store, event, observation, now, OwnerState::Active)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerState {
+    Active,
+    Exited,
+}
+
+pub(crate) fn ingest_observation(
+    store: &BaselineStore,
+    event: &TelemetryEvent,
+    observation: GuardrailObservation,
+    now: DateTime<Utc>,
+    owner: OwnerState,
+) -> Result<GuardrailDecision> {
     store.ensure_learning_mode_started(now)?;
     store.prune_expired_baseline(now)?;
 
@@ -40,14 +63,13 @@ pub fn ingest_event(
     }
 
     let learning_mode = store.is_learning_mode(now)?;
-    let observation = GuardrailObservation {
-        process: event.process.clone(),
-        parent_image_name,
-        mutation_count_3s,
-        avg_entropy_3s,
-        opened_lsass_handle,
-    };
-    let decision = evaluate(&observation, learning_mode);
+    let mut decision = evaluate(&observation, learning_mode);
+    // Keep historical hits visible, but never persist an action for an
+    // exited owner or leave an override armed for a reused PID.
+    if owner == OwnerState::Exited {
+        decision.action = common::ContainmentAction::LogOnly;
+        decision.fast_path_override = false;
+    }
     if decision.triggered() {
         for hit in &decision.hits {
             store.insert_alert(NewAlert {

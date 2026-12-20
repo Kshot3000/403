@@ -211,6 +211,8 @@ async fn event_loop_survives_failing_event_and_drains_on_shutdown() {
         .unwrap();
     let runtime: SharedRuntime = Arc::new(Mutex::new(runtime));
     let tree = Arc::new(SharedProcessTreeGraph::new());
+    let sample = sample_event();
+    seed_owner(&tree, &sample);
     let (tx, rx) = mpsc::channel(8);
     let signal = ShutdownSignal::new();
     let waiter = signal.subscribe();
@@ -221,7 +223,7 @@ async fn event_loop_survives_failing_event_and_drains_on_shutdown() {
             .await
     });
 
-    tx.send(sample_event()).await.unwrap();
+    tx.send(sample.clone()).await.unwrap();
     tokio::time::sleep(StdDuration::from_millis(40)).await;
 
     {
@@ -232,7 +234,7 @@ async fn event_loop_survives_failing_event_and_drains_on_shutdown() {
         )
         .unwrap();
     }
-    tx.send(sample_event()).await.unwrap();
+    tx.send(sample.clone()).await.unwrap();
     tokio::time::sleep(StdDuration::from_millis(40)).await;
 
     {
@@ -243,7 +245,7 @@ async fn event_loop_survives_failing_event_and_drains_on_shutdown() {
         )
         .unwrap();
     }
-    tx.send(sample_event()).await.unwrap();
+    tx.send(sample.clone()).await.unwrap();
     tokio::time::sleep(StdDuration::from_millis(40)).await;
 
     signal.trigger();
@@ -262,4 +264,125 @@ async fn event_loop_survives_failing_event_and_drains_on_shutdown() {
     drop(runtime);
     cleanup_sqlite(&db);
     let _ = std::fs::remove_dir_all(vault);
+}
+
+fn seed_owner(tree: &SharedProcessTreeGraph, event: &TelemetryEvent) {
+    let p = &event.process;
+    tree.with_graph_mut(|g| {
+        g.record_process_start(
+            p.pid,
+            p.ppid,
+            p.image_name.clone(),
+            p.image_path.clone(),
+            None,
+            event.timestamp_utc,
+        )
+    });
+}
+
+async fn replay(
+    tree: Arc<SharedProcessTreeGraph>,
+    events: Vec<TelemetryEvent>,
+) -> (SharedRuntime, service::RuntimeHealthSnapshot) {
+    let runtime = Arc::new(Mutex::new(
+        ServiceRuntime::open_in_memory(temp_path("403-queue", "dir")).unwrap(),
+    ));
+    let (tx, rx) = mpsc::channel(events.len());
+    for event in events {
+        tx.try_send(event).unwrap();
+    }
+    drop(tx);
+    let signal = ShutdownSignal::new();
+    let health = run_event_loop_with_maintenance(
+        runtime.clone(),
+        tree,
+        rx,
+        signal.subscribe(),
+        MaintenanceConfig::default(),
+    )
+    .await
+    .unwrap();
+    let vault = runtime.lock().unwrap().vault_root().to_path_buf();
+    // Only the in-memory store is inspected after the worker has drained.
+    let _ = std::fs::remove_dir_all(vault);
+    (runtime, health)
+}
+
+#[tokio::test]
+async fn stale_or_unresolved_queued_events_cannot_train_the_baseline() {
+    let tree = Arc::new(SharedProcessTreeGraph::new());
+    let event = sample_event();
+    seed_owner(&tree, &event);
+    let mut unknown = event.clone();
+    unknown.process.pid += 1;
+    let mut replacement = event.clone();
+    replacement.timestamp_utc += Duration::seconds(1);
+    seed_owner(&tree, &replacement);
+    let mut wrong_parent = replacement.clone();
+    wrong_parent.process.ppid += 1;
+    let mut wrong_image = replacement.clone();
+    wrong_image.process.image_path = "other.exe".into();
+    let mut wrong_time = replacement.clone();
+    wrong_time.timestamp_utc += Duration::seconds(1);
+    let mut wrong_stop = replacement.clone();
+    wrong_stop.event_type = EventType::ProcessStop;
+    let mut valid = replacement.clone();
+    valid.process.sha256 = Some("b".repeat(64));
+    let (runtime, health) = replay(
+        tree,
+        vec![
+            unknown,
+            event,
+            wrong_parent,
+            wrong_image,
+            wrong_time,
+            wrong_stop,
+            valid,
+        ],
+    )
+    .await;
+    assert_eq!(health.ownership_rejected, 6);
+    assert_eq!(health.events_processed, 1);
+    assert_eq!(health.event_errors, 0);
+    let rt = runtime.lock().unwrap();
+    assert!(!rt.store.binary_seen(&"a".repeat(64)).unwrap());
+    assert!(rt.store.binary_seen(&"b".repeat(64)).unwrap());
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn exited_burst_preserves_alert_without_containment_or_stop_replay() {
+    let tree = Arc::new(SharedProcessTreeGraph::new());
+    let mut event = sample_event();
+    event.process.image_name = "demo.exe".into();
+    event.process.image_path = r"C:\Synthetic\demo.exe".into();
+    event.process.is_signed = false;
+    event.process.signer_name = None;
+    seed_owner(&tree, &event);
+    event.event_type = EventType::FileWriteBurst;
+    event.timestamp_utc += Duration::seconds(1);
+    let mut stop = event.clone();
+    stop.event_type = EventType::ProcessStop;
+    stop.event_id = Uuid::new_v4();
+    stop.timestamp_utc += Duration::milliseconds(50);
+    tree.with_graph_mut(|g| {
+        for _ in 0..60 {
+            g.record_file_write(event.process.pid, 7.8, event.timestamp_utc);
+        }
+        g.record_process_stop(event.process.pid, stop.timestamp_utc);
+    });
+    let mut late = event.clone();
+    late.timestamp_utc += Duration::seconds(1);
+    let id = event.event_id.to_string();
+    let (runtime, health) = replay(tree, vec![event, stop, late]).await;
+    assert_eq!(health.events_processed, 2);
+    assert_eq!(health.ownership_rejected, 1);
+    assert_eq!(health.event_errors, 0);
+    let rt = runtime.lock().unwrap();
+    let alerts = rt.store.list_alerts(10).unwrap();
+    assert!(alerts.iter().any(|a| a.rule_id == "ransomware_fast_path"));
+    assert!(alerts.iter().all(|a| a.event_id == id
+        && a.action_taken == common::ContainmentAction::LogOnly
+        && !a.fast_path_override));
+    assert!(rt.store.list_containment_actions(10).unwrap().is_empty());
 }

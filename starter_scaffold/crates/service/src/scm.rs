@@ -334,6 +334,8 @@ pub struct MaintenanceReport {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeHealthSnapshot {
     pub events_processed: u64,
+    /// Dequeued observations without a matching process lifetime.
+    pub ownership_rejected: u64,
     pub event_errors: u64,
     pub maintenance_passes: u64,
     pub last_maintenance_utc: Option<DateTime<Utc>>,
@@ -396,7 +398,10 @@ pub async fn run_event_loop_with_maintenance(
                     break;
                 };
                 match process_one_event(&runtime, &tree, &event) {
-                    Ok(()) => {
+                    Ok(EventResult::OwnershipRejected) => {
+                        health.ownership_rejected = health.ownership_rejected.saturating_add(1);
+                    }
+                    Ok(EventResult::Processed) => {
                         health.events_processed = health.events_processed.saturating_add(1);
                     }
                     Err(err) => {
@@ -418,6 +423,12 @@ pub async fn run_event_loop_with_maintenance(
             }
         }
     }
+    tracing::info!(
+        events_processed = health.events_processed,
+        ownership_rejected = health.ownership_rejected,
+        event_errors = health.event_errors,
+        "Telemetry loop stopped"
+    );
     Ok(health)
 }
 
@@ -496,31 +507,56 @@ fn prune_process_tree(tree: &SharedProcessTreeGraph, now: DateTime<Utc>) {
     tree.with_graph_mut(|graph| graph.prune(now));
 }
 
+enum EventResult {
+    Processed,
+    OwnershipRejected,
+}
+
 fn process_one_event(
     runtime: &SharedRuntime,
     tree: &SharedProcessTreeGraph,
     event: &TelemetryEvent,
-) -> Result<()> {
-    let now = Utc::now();
-    let (parent_image_name, mutation_count_3s, avg_entropy_3s) = tree.with_graph_mut(|graph| {
-        graph.guardrail_context(event.process.pid, event.process.ppid, event.timestamp_utc)
+) -> Result<EventResult> {
+    // The worker can advance the tree while telemetry waits in the queue.
+    // Missing context must not be interpreted as zero mutations.
+    let context = tree.with_graph_mut(|graph| {
+        let process = &event.process;
+        let node = graph.get(process.pid)?;
+        let at = event.timestamp_utc;
+        if !node.active_at(at)
+            || node.parent_pid != process.ppid
+            || node.image_name != process.image_name
+            || node.image_path != process.image_path
+            || (event.event_type == common::EventType::ProcessStart && node.started_at != at)
+            || (event.event_type == common::EventType::ProcessStop && node.stopped_at != Some(at))
+        {
+            return None;
+        }
+        let exited = node.stopped_at.is_some();
+        Some((
+            exited,
+            graph.guardrail_context(process.pid, process.ppid, at),
+        ))
     });
-
+    let Some((exited, (parent_image_name, mutation_count_3s, avg_entropy_3s))) = context else {
+        return Ok(EventResult::OwnershipRejected);
+    };
+    let observation = PipelineObservation {
+        parent_image_name,
+        mutation_count_3s,
+        avg_entropy_3s,
+        opened_lsass_handle: false,
+        now: Utc::now(),
+    };
     let outcome = {
         let mut guard = runtime
             .lock()
             .map_err(|_| anyhow!("service runtime lock poisoned"))?;
-        process_event(
-            &mut guard,
-            event,
-            PipelineObservation {
-                parent_image_name,
-                mutation_count_3s,
-                avg_entropy_3s,
-                opened_lsass_handle: false,
-                now,
-            },
-        )?
+        if exited {
+            crate::pipeline::process_historical_event(&mut guard, event, observation)?
+        } else {
+            process_event(&mut guard, event, observation)?
+        }
     };
 
     tracing::info!(
@@ -535,7 +571,7 @@ fn process_one_event(
         contained = outcome.containment.is_some(),
         "Captured normalized telemetry event"
     );
-    Ok(())
+    Ok(EventResult::Processed)
 }
 
 /// Open the baseline, start IPC and the collector, then drain on shutdown.
@@ -1050,13 +1086,24 @@ mod tests {
             .unwrap();
         let runtime: SharedRuntime = Arc::new(Mutex::new(runtime));
         let tree = Arc::new(SharedProcessTreeGraph::new());
+        let event = sample_event();
+        tree.with_graph_mut(|g| {
+            g.record_process_start(
+                event.process.pid,
+                event.process.ppid,
+                event.process.image_name.clone(),
+                event.process.image_path.clone(),
+                None,
+                event.timestamp_utc,
+            )
+        });
         let (tx, rx) = mpsc::channel(4);
         let signal = ShutdownSignal::new();
         let waiter = signal.subscribe();
         let loop_runtime = Arc::clone(&runtime);
         let handle =
             tokio::spawn(async move { run_event_loop(loop_runtime, tree, rx, waiter).await });
-        tx.send(sample_event()).await.unwrap();
+        tx.send(event).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         signal.trigger();
         handle.await.unwrap().unwrap();

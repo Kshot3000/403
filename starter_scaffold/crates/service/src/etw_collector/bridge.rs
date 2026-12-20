@@ -424,6 +424,7 @@ fn process_from_node(node: &crate::process_tree::ProcessNode) -> ProcessInfo {
         image_name: node.image_name.clone(),
         image_path: node.image_path.clone(),
         command_line: node.command_line.clone(),
+        is_signed: node.pinned_signature,
         ..stub_process(node.pid)
     }
 }
