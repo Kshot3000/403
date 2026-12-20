@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use common::{
     EventType, NetworkDetail, NetworkProtocol, ProcessInfo, ScriptDetail, TelemetryEvent,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
 const MAX_TRACKED: usize = 4096;
@@ -76,8 +76,36 @@ pub struct Context<'a> {
 #[derive(Default)]
 pub struct Dispatcher {
     counts: Counts,
-    connections: HashMap<u64, tcpip::Endpoint>,
+    connections: HashMap<u64, Connection>,
+    by_time: BTreeSet<(DateTime<Utc>, u64)>,
+    evictions: u64,
     names: HashMap<u64, String>,
+}
+
+struct Connection {
+    pid: u32,
+    started: DateTime<Utc>,
+    connected: DateTime<Utc>,
+    endpoint: tcpip::Endpoint,
+}
+
+// Require the context to match the tracked process at event time, even
+// for provider versions without a PID in the payload.
+fn owner(
+    graph: &ProcessTreeGraph,
+    process: &ProcessInfo,
+    at: DateTime<Utc>,
+) -> Result<DateTime<Utc>, Error> {
+    let node = graph.get(process.pid).ok_or(Error::Unresolved)?;
+    if node.started_at > at
+        || node.stopped_at.is_some_and(|stop| at > stop)
+        || node.parent_pid != process.ppid
+        || node.image_path != process.image_path
+        || node.image_name != process.image_name
+    {
+        return Err(Error::Mismatch);
+    }
+    Ok(node.started_at)
 }
 
 impl Dispatcher {
@@ -152,15 +180,38 @@ impl Dispatcher {
         Ok(())
     }
 
-    fn remember_connect(&mut self, tcb: u64, endpoint: tcpip::Endpoint) -> Result<(), Error> {
+    /// Count capacity evictions separately from raw decoder outcomes.
+    pub fn connection_evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    fn begin_connect(&mut self, tcb: u64, at: DateTime<Utc>) -> Result<(), Error> {
         if tcb == 0 {
             return Err(Error::Malformed);
         }
-        if !self.connections.contains_key(&tcb) && self.connections.len() >= MAX_TRACKED {
-            return Err(Error::Capacity);
+        // Delayed records must not replace newer endpoints. A new connect
+        // invalidates the previous owner even if the new context fails.
+        if let Some(old) = self.connections.get(&tcb) {
+            if at < old.connected {
+                return Err(Error::Mismatch);
+            }
+            self.by_time.remove(&(old.connected, tcb));
+            self.connections.remove(&tcb);
         }
-        self.connections.insert(tcb, endpoint);
         Ok(())
+    }
+
+    fn remember_connect(&mut self, tcb: u64, connection: Connection) {
+        // One timestamp per retained TCB, including after repeated reuse.
+        // Without a disconnect provider, a full table must still admit new flows.
+        if self.connections.len() == MAX_TRACKED {
+            if let Some((_, oldest)) = self.by_time.pop_first() {
+                self.connections.remove(&oldest);
+                self.evictions += 1;
+            }
+        }
+        self.by_time.insert((connection.connected, tcb));
+        self.connections.insert(tcb, connection);
     }
 
     fn account(&mut self, result: Result<Decoded, Error>) -> Result<Decoded, Error> {
@@ -243,8 +294,8 @@ impl Dispatcher {
             }
             GUID_TCPIP => {
                 let record = tcpip::decode(provider, id, version, data).map_err(Self::map_tcp)?;
-                if let tcpip::Record::Connect { tcb, endpoint, .. } = &record {
-                    self.remember_connect(*tcb, endpoint.clone())?;
+                if matches!(record, tcpip::Record::Connect { tcb: 0, .. }) {
+                    return Err(Error::Malformed);
                 }
                 Ok(Decoded::Tcp(record))
             }
@@ -256,10 +307,6 @@ impl Dispatcher {
                 .map_err(Self::map_ps),
             _ => Err(Error::UnknownProvider),
         }
-    }
-
-    fn resolve_send(&self, tcb: u64) -> Result<tcpip::Endpoint, Error> {
-        self.connections.get(&tcb).cloned().ok_or(Error::Unresolved)
     }
 
     /// Convert a decoded record into a schema-shaped telemetry event and
@@ -328,10 +375,21 @@ impl Dispatcher {
                 graph.record_file_rename(process.pid, ctx.timestamp);
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
             }
-            Decoded::Tcp(tcpip::Record::Connect { pid, endpoint, .. }) => {
+            Decoded::Tcp(tcpip::Record::Connect { pid, endpoint, tcb }) => {
+                self.begin_connect(tcb, ctx.timestamp)?;
                 if pid.is_some_and(|value| value != process.pid) {
                     return Err(Error::Mismatch);
                 }
+                let started = owner(graph, &process, ctx.timestamp)?;
+                self.remember_connect(
+                    tcb,
+                    Connection {
+                        pid: process.pid,
+                        started,
+                        connected: ctx.timestamp,
+                        endpoint: endpoint.clone(),
+                    },
+                );
                 graph.record_network_connect(
                     process.pid,
                     endpoint.remote_ip.clone(),
@@ -351,7 +409,14 @@ impl Dispatcher {
                 )
             }
             Decoded::Tcp(tcpip::Record::Send { tcb, bytes }) => {
-                let endpoint = self.resolve_send(tcb)?;
+                let connection = self.connections.get(&tcb).ok_or(Error::Unresolved)?;
+                if connection.pid != process.pid
+                    || ctx.timestamp < connection.connected
+                    || owner(graph, &process, ctx.timestamp)? != connection.started
+                {
+                    return Err(Error::Mismatch);
+                }
+                let endpoint = connection.endpoint.clone();
                 graph.record_network_connect(
                     process.pid,
                     endpoint.remote_ip.clone(),
@@ -525,5 +590,174 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, Error::Unresolved);
+    }
+
+    fn context(pid: u32, seconds: i64) -> Context<'static> {
+        Context {
+            timestamp: DateTime::UNIX_EPOCH + chrono::Duration::seconds(seconds),
+            process: crate::etw_collector::fixture(pid, 1, "demo.exe"),
+            sample: None,
+        }
+    }
+
+    fn start(graph: &mut ProcessTreeGraph, pid: u32, seconds: i64) {
+        let c = context(pid, seconds);
+        graph.record_process_start(
+            pid,
+            1,
+            c.process.image_name,
+            c.process.image_path,
+            None,
+            c.timestamp,
+        );
+    }
+
+    fn connect(tcb: u64, pid: u32) -> Decoded {
+        Decoded::Tcp(tcpip::Record::Connect {
+            tcb,
+            pid: Some(pid),
+            endpoint: tcpip::Endpoint {
+                remote_ip: "203.0.113.5".into(),
+                remote_port: 443,
+                protocol: NetworkProtocol::TCP,
+            },
+        })
+    }
+
+    fn send(tcb: u64) -> Decoded {
+        Decoded::Tcp(tcpip::Record::Send { tcb, bytes: 42 })
+    }
+
+    #[test]
+    fn decoding_a_connect_alone_cannot_authorize_sends() {
+        let mut d = Dispatcher::new();
+        let mut g = ProcessTreeGraph::new();
+        start(&mut g, 7, 0);
+        let mut payload = 9u64.to_le_bytes().to_vec();
+        for ip in [[10, 0, 0, 2], [203, 0, 113, 5]] {
+            payload.extend(16u32.to_le_bytes());
+            payload.extend(2u16.to_le_bytes());
+            payload.extend(443u16.to_be_bytes());
+            payload.extend(ip);
+            payload.extend([0; 8]);
+        }
+        payload.extend([0; 8]);
+        let decoded = d.decode(provider(GUID_TCPIP), 1002, 0, &payload).unwrap();
+        assert_eq!(
+            d.normalize(&mut g, send(9), context(7, 1)).unwrap_err(),
+            Error::Unresolved
+        );
+        let mut bad = context(7, 1);
+        bad.process.image_path = "different.exe".into();
+        assert_eq!(
+            d.normalize(&mut g, decoded, bad).unwrap_err(),
+            Error::Mismatch
+        );
+        assert_eq!(
+            d.normalize(&mut g, send(9), context(7, 2)).unwrap_err(),
+            Error::Unresolved
+        );
+        assert_eq!(g.metrics(7, context(7, 2).timestamp).unique_external_ips, 0);
+    }
+
+    #[test]
+    fn sends_require_the_original_process_lifetime() {
+        let mut d = Dispatcher::new();
+        let mut g = ProcessTreeGraph::new();
+        start(&mut g, 7, 0);
+        start(&mut g, 8, 0);
+        d.normalize(&mut g, connect(9, 7), context(7, 1)).unwrap();
+        for c in [context(8, 2), context(7, 0)] {
+            assert_eq!(
+                d.normalize(&mut g, send(9), c).unwrap_err(),
+                Error::Mismatch
+            );
+        }
+        assert_eq!(
+            g.metrics(8, context(8, 2).timestamp).outbound_bytes_total,
+            0
+        );
+        g.record_process_stop(7, context(7, 3).timestamp);
+        assert_eq!(
+            d.normalize(&mut g, send(9), context(7, 4)).unwrap_err(),
+            Error::Mismatch
+        );
+        start(&mut g, 7, 5);
+        assert_eq!(
+            d.normalize(&mut g, send(9), context(7, 6)).unwrap_err(),
+            Error::Mismatch
+        );
+        assert_eq!(
+            g.metrics(7, context(7, 6).timestamp).outbound_bytes_total,
+            0
+        );
+        d.normalize(&mut g, connect(9, 7), context(7, 7)).unwrap();
+        let event = d.normalize(&mut g, send(9), context(7, 8)).unwrap();
+        assert_eq!(event.metrics_window_60s.unwrap().outbound_bytes_total, 42);
+    }
+
+    #[test]
+    fn rejected_reconnect_invalidates_old_mapping_without_seeding_new_one() {
+        let mut d = Dispatcher::new();
+        let mut g = ProcessTreeGraph::new();
+        start(&mut g, 7, 0);
+        d.normalize(&mut g, connect(9, 7), context(7, 2)).unwrap();
+        assert_eq!(
+            d.normalize(&mut g, connect(9, 7), context(7, 1))
+                .unwrap_err(),
+            Error::Mismatch
+        );
+        d.normalize(&mut g, send(9), context(7, 3)).unwrap();
+        assert_eq!(
+            d.normalize(&mut g, connect(9, 8), context(7, 4))
+                .unwrap_err(),
+            Error::Mismatch
+        );
+        assert_eq!(
+            d.normalize(&mut g, send(9), context(7, 5)).unwrap_err(),
+            Error::Unresolved
+        );
+        assert!(d.by_time.is_empty());
+        assert_eq!(
+            g.metrics(7, context(7, 5).timestamp).outbound_bytes_total,
+            42
+        );
+    }
+
+    #[test]
+    fn connection_history_is_bounded_and_reuse_does_not_leak_index_entries() {
+        let mut d = Dispatcher::new();
+        let mut g = ProcessTreeGraph::new();
+        start(&mut g, 7, 0);
+        for tcb in 1..=MAX_TRACKED as u64 {
+            let Decoded::Tcp(tcpip::Record::Connect { endpoint, .. }) = connect(tcb, 7) else {
+                unreachable!()
+            };
+            d.remember_connect(
+                tcb,
+                Connection {
+                    pid: 7,
+                    started: DateTime::UNIX_EPOCH,
+                    connected: context(7, 1).timestamp,
+                    endpoint,
+                },
+            );
+        }
+        for i in 2..10 {
+            d.normalize(&mut g, connect(1, 7), context(7, i)).unwrap();
+        }
+        let next = MAX_TRACKED as u64 + 1;
+        d.normalize(&mut g, connect(next, 7), context(7, 10))
+            .unwrap();
+        assert_eq!(d.connections.len(), MAX_TRACKED);
+        assert_eq!(d.by_time.len(), MAX_TRACKED);
+        assert_eq!(d.connection_evictions(), 1);
+        assert_eq!(
+            d.normalize(&mut g, send(2), context(7, 11)).unwrap_err(),
+            Error::Unresolved
+        );
+        for key in [1, next] {
+            d.normalize(&mut g, send(key), context(7, 11)).unwrap();
+        }
     }
 }
