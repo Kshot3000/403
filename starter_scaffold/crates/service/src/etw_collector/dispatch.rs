@@ -208,6 +208,44 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// Apply lifetime evidence independently of event publication. Unresolved
+    /// stops still update exit history but cannot supply a telemetry owner.
+    pub(super) fn apply_stop(
+        &mut self,
+        graph: &mut ProcessTreeGraph,
+        pid: u32,
+        created: DateTime<Utc>,
+        exit: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        if exit < created {
+            return Err(Error::Mismatch);
+        }
+        let Some(node) = graph.get(pid) else {
+            self.remember_exit(pid, exit);
+            return Err(Error::Unresolved);
+        };
+        if created < node.started_at {
+            return Err(Error::Mismatch);
+        }
+        if created > node.started_at {
+            // A newer instance exited without a matching start.
+            // Forget the stale owner, never publish the newer stop
+            // under the old image or let it own future activity.
+            if node.stopped_at.is_some_and(|stop| created < stop) {
+                return Err(Error::Mismatch);
+            }
+            graph.forget_process(pid);
+            self.remember_exit(pid, exit);
+            return Err(Error::Unresolved);
+        }
+        if node.stopped_at.is_some() {
+            return Err(Error::Mismatch);
+        }
+        self.remember_exit(pid, exit);
+        graph.record_process_stop(pid, exit);
+        Ok(())
+    }
+
     fn remember_exit(&mut self, pid: u32, exit: DateTime<Utc>) {
         if let Some(&previous) = self.last_exit.get(&pid) {
             if previous >= exit {
@@ -384,32 +422,10 @@ impl Dispatcher {
                 (EventType::ProcessStart, created, None, None)
             }
             Decoded::Process(ProcessRecord::Stop { pid, created, exit }) => {
-                if pid != process.pid || exit < created {
+                if pid != process.pid {
                     return Err(Error::Mismatch);
                 }
-                let Some(node) = graph.get(pid) else {
-                    self.remember_exit(pid, exit);
-                    return Err(Error::Unresolved);
-                };
-                if created < node.started_at {
-                    return Err(Error::Mismatch);
-                }
-                if created > node.started_at {
-                    // A newer instance exited without a matching start.
-                    // Forget the stale owner, never publish the newer stop
-                    // under the old image or let it own future activity.
-                    if node.stopped_at.is_some_and(|stop| created < stop) {
-                        return Err(Error::Mismatch);
-                    }
-                    graph.forget_process(pid);
-                    self.remember_exit(pid, exit);
-                    return Err(Error::Unresolved);
-                }
-                if node.stopped_at.is_some() {
-                    return Err(Error::Mismatch);
-                }
-                self.remember_exit(pid, exit);
-                graph.record_process_stop(pid, exit);
+                self.apply_stop(graph, pid, created, exit)?;
                 (EventType::ProcessStop, exit, None, None)
             }
             Decoded::File(kernel_file::Record::Create { .. }) => {
