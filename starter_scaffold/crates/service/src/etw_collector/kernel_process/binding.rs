@@ -52,7 +52,13 @@ impl ProcessPairs {
             return Err(Error::Mismatch);
         }
         // Only the decoded record and its verified status enter the queue.
-        self.admit_start(instance, parent_pid, image_path, Signature::Verified)
+        self.admit_start(
+            instance,
+            parent_pid,
+            image_path,
+            Signature::Verified,
+            Some(super::PinnedStart(instance)),
+        )
     }
 
     /// Serialized blocking worker only. The caller must retain the original
@@ -279,5 +285,103 @@ mod tests {
         assert_eq!(event.process.image_path, PATH);
         assert_eq!(event.timestamp_utc, instance().created);
         assert_eq!(stats.starts().forwarded, 1);
+    }
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn pinned_start_reaches_followup_scoring_but_not_a_reused_pid() {
+        use crate::etw_collector::{bridge, GUID_DNS_CLIENT};
+        use crate::{process_event, PipelineObservation, ServiceRuntime};
+        let tree = SharedProcessTreeGraph::new();
+        let (input, worker, _) = ingress::channel();
+        let mut pairs = ProcessPairs::new(input);
+        let path = r"\Device\HarddiskVolume3\Temp\demo.exe";
+        let record = Record::Start {
+            instance: instance(),
+            parent_pid: 4,
+            image_path: path.into(),
+        };
+        assert_eq!(
+            pairs.bind_start(
+                record,
+                instance(),
+                ID,
+                |_, _| Ok(true),
+                |_| Signature::Verified
+            ),
+            Ok(Submit::Queued)
+        );
+        drop(pairs);
+        let (tx, mut rx) = mpsc::channel(2);
+        worker.run(&tree, &tx).await.unwrap();
+        assert!(rx.try_recv().unwrap().process.is_signed);
+
+        let vault = std::env::temp_dir().join(format!("403-pin-{}", uuid::Uuid::new_v4()));
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        for (offset, signed) in [(1, true), (3, false)] {
+            let at = instance().created + chrono::Duration::seconds(offset);
+            if !signed {
+                tree.with_graph_mut(|g| g.record_process_start(42, 4, "demo.exe", path, None, at));
+            }
+            let (producer, worker, _) = bridge::channel(1);
+            let mut data: Vec<_> = "demo.test"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            data.extend(1u32.to_le_bytes());
+            data.extend([0; 26]);
+            assert_eq!(
+                producer.try_submit(bridge::RawRecord {
+                    provider: uuid::Uuid::parse_str(GUID_DNS_CLIENT).unwrap(),
+                    event_id: 3006,
+                    version: 0,
+                    process_id: 42,
+                    timestamp: at,
+                    user_data: data,
+                }),
+                bridge::Submit::Queued
+            );
+            drop(producer);
+            worker.run(&tree, &tx).await.unwrap();
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event.process.is_signed, signed);
+            assert!(event.process.signer_name.is_none());
+            let result = process_event(
+                &mut runtime,
+                &event,
+                PipelineObservation {
+                    parent_image_name: None,
+                    mutation_count_3s: 0,
+                    avg_entropy_3s: 0.0,
+                    opened_lsass_handle: false,
+                    now: at,
+                },
+            )
+            .unwrap();
+            assert_eq!(result.features[0], if signed { 1.0 } else { 0.0 });
+            assert_eq!(result.features[1], 0.0);
+            assert_eq!(result.decision.triggered(), !signed);
+            assert!(result.containment.is_none());
+        }
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
+    #[tokio::test]
+    async fn supplied_signature_flag_is_not_a_pin() {
+        let tree = SharedProcessTreeGraph::new();
+        let (input, worker, _) = ingress::channel();
+        let mut pairs = ProcessPairs::new(input);
+        let evidence = super::super::Evidence {
+            instance: instance(),
+            image_path: PATH,
+            signature: Signature::Verified,
+        };
+        assert_eq!(pairs.start(start(), evidence), Ok(Submit::Queued));
+        drop(pairs);
+        let (tx, mut rx) = mpsc::channel(1);
+        worker.run(&tree, &tx).await.unwrap();
+        assert!(rx.try_recv().unwrap().process.is_signed);
+        assert!(!tree.with_graph(|g| g.get(42).unwrap().pinned_signature));
     }
 }
