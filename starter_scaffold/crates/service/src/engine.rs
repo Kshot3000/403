@@ -23,13 +23,14 @@ pub fn ingest_event(
         avg_entropy_3s,
         opened_lsass_handle,
     };
-    ingest_observation(store, event, observation, now, OwnerState::Active)
+    ingest_observation(store, event, observation, now, ObservationMode::Active)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OwnerState {
+pub(crate) enum ObservationMode {
     Active,
     Exited,
+    ScoringFailed,
 }
 
 pub(crate) fn ingest_observation(
@@ -37,38 +38,46 @@ pub(crate) fn ingest_observation(
     event: &TelemetryEvent,
     observation: GuardrailObservation,
     now: DateTime<Utc>,
-    owner: OwnerState,
+    mode: ObservationMode,
 ) -> Result<GuardrailDecision> {
-    store.ensure_learning_mode_started(now)?;
-    store.prune_expired_baseline(now)?;
+    // A failed evaluation must not teach the baseline that a new binary
+    // or domain is familiar before the next successful score.
+    if mode != ObservationMode::ScoringFailed {
+        store.ensure_learning_mode_started(now)?;
+        store.prune_expired_baseline(now)?;
 
-    if let Some(sha256) = event.process.sha256.as_deref() {
-        store.observe_binary(
-            &BaselineBinary {
-                sha256: sha256.to_string(),
-                image_path: event.process.image_path.clone(),
-                image_name: event.process.image_name.clone(),
-                is_signed: event.process.is_signed,
-                signer_name: event.process.signer_name.clone(),
-            },
-            now,
-        )?;
+        if let Some(sha256) = event.process.sha256.as_deref() {
+            store.observe_binary(
+                &BaselineBinary {
+                    sha256: sha256.to_string(),
+                    image_path: event.process.image_path.clone(),
+                    image_name: event.process.image_name.clone(),
+                    is_signed: event.process.is_signed,
+                    signer_name: event.process.signer_name.clone(),
+                },
+                now,
+            )?;
+        }
+        if let Some(domain) = event
+            .network_detail
+            .as_ref()
+            .and_then(|detail| detail.dns_domain.as_deref())
+        {
+            store.observe_domain(domain, now)?;
+        }
     }
-    if let Some(domain) = event
-        .network_detail
-        .as_ref()
-        .and_then(|detail| detail.dns_domain.as_deref())
-    {
-        store.observe_domain(domain, now)?;
-    }
-
     let learning_mode = store.is_learning_mode(now)?;
     let mut decision = evaluate(&observation, learning_mode);
-    // Keep historical hits visible, but never persist an action for an
-    // exited owner or leave an override armed for a reused PID.
-    if owner == OwnerState::Exited {
+    // Apply the policy before persisting any alert or exposing an override.
+    if mode != ObservationMode::Active {
         decision.action = common::ContainmentAction::LogOnly;
         decision.fast_path_override = false;
+        for hit in &mut decision.hits {
+            hit.fast_path_override = false;
+            if mode == ObservationMode::ScoringFailed {
+                hit.summary.push_str(" (Tier 1 scoring failed, log only)");
+            }
+        }
     }
     if decision.triggered() {
         for hit in &decision.hits {

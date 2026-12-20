@@ -1,6 +1,6 @@
 //! Desktop IPC messages.
 //!
-//! The nine `403Service` ops reuse [`common::IpcRequest`] / [`common::IpcResponse`]
+//! The ten `403Service` ops reuse [`common::IpcRequest`] / [`common::IpcResponse`]
 //! so the length-prefixed JSON codec on `\\.\pipe\403Ipc` stays byte-compatible.
 //! `ListIncidents` and `GetModelStatus` are desktop-only extensions handled by
 //! the mock transport and a named-pipe fallback.
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 pub enum DesktopRequest {
     Ping,
     GetStatus,
+    GetScoringHealth,
     ListAlerts { limit: u32 },
     ListQuarantine,
     ListContainmentActions { limit: u32 },
@@ -33,6 +34,7 @@ impl DesktopRequest {
     pub fn from_common(request: IpcRequest) -> Self {
         match request {
             IpcRequest::Ping => Self::Ping,
+            IpcRequest::GetScoringHealth => Self::GetScoringHealth,
             IpcRequest::GetStatus => Self::GetStatus,
             IpcRequest::ListAlerts { limit } => Self::ListAlerts { limit },
             IpcRequest::ListQuarantine => Self::ListQuarantine,
@@ -50,6 +52,7 @@ impl DesktopRequest {
     pub fn as_common(&self) -> Option<IpcRequest> {
         match self {
             Self::Ping => Some(IpcRequest::Ping),
+            Self::GetScoringHealth => Some(IpcRequest::GetScoringHealth),
             Self::GetStatus => Some(IpcRequest::GetStatus),
             Self::ListAlerts { limit } => Some(IpcRequest::ListAlerts { limit: *limit }),
             Self::ListQuarantine => Some(IpcRequest::ListQuarantine),
@@ -117,10 +120,31 @@ impl ModelStatus {
     }
 }
 
+/// Runtime totals supplied by the service. Never infer protection from them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScoringHealth {
+    pub backend: common::ipc::ScoringBackend,
+    pub evaluations: u64,
+    pub scoring_failures: u64,
+    pub last_score_failed: Option<bool>,
+}
+
+impl ScoringHealth {
+    pub(crate) fn consistent(&self) -> bool {
+        self.scoring_failures <= self.evaluations
+            && match self.last_score_failed {
+                None => self.evaluations == 0,
+                Some(true) => self.scoring_failures > 0,
+                Some(false) => self.scoring_failures < self.evaluations,
+            }
+    }
+}
+
 /// Service -> UI response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DesktopResponse {
+    ScoringHealth(ScoringHealth),
     Pong {
         service_name: String,
     },
@@ -160,6 +184,17 @@ impl DesktopResponse {
     pub fn from_common(response: IpcResponse) -> Self {
         match response {
             IpcResponse::Pong { service_name } => Self::Pong { service_name },
+            IpcResponse::ScoringHealth {
+                backend,
+                evaluations,
+                scoring_failures,
+                last_score_failed,
+            } => Self::ScoringHealth(ScoringHealth {
+                backend,
+                evaluations,
+                scoring_failures,
+                last_score_failed,
+            }),
             IpcResponse::Status {
                 service_name,
                 learning_mode,
@@ -232,8 +267,12 @@ mod tests {
     }
 
     #[test]
-    fn nine_service_ops_are_wire_compatible_with_common_requests() {
+    fn ten_service_ops_are_wire_compatible_with_common_requests() {
         let cases = [
+            (
+                DesktopRequest::GetScoringHealth,
+                IpcRequest::GetScoringHealth,
+            ),
             (DesktopRequest::Ping, IpcRequest::Ping),
             (DesktopRequest::GetStatus, IpcRequest::GetStatus),
             (
@@ -364,5 +403,26 @@ mod tests {
             }
             other => panic!("expected structured rollback rejection, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn scoring_response_preserves_common_wire_shape() {
+    for (evaluations, scoring_failures, last_score_failed) in
+        [(0, 0, None), (1, 1, Some(true)), (2, 1, Some(false))]
+    {
+        let response = IpcResponse::ScoringHealth {
+            backend: common::ipc::ScoringBackend::Onnx,
+            evaluations,
+            scoring_failures,
+            last_score_failed,
+        };
+        let wire = serde_json::to_value(&response).unwrap();
+        let mapped = DesktopResponse::from_common(response);
+        assert_eq!(serde_json::to_value(&mapped).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<DesktopResponse>(wire).unwrap(),
+            mapped
+        );
     }
 }

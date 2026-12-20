@@ -6,7 +6,7 @@
 //! (protected OS allowlist + 7-day learning mode) -> persist alert + ledger.
 
 use crate::baseline::{BaselineStore, NewAlert, NewContainmentAction};
-use crate::engine::{ingest_observation, OwnerState};
+use crate::engine::{ingest_observation, ObservationMode};
 use crate::guardrails::GuardrailDecision;
 use crate::guardrails::GuardrailObservation;
 use crate::runtime::ServiceRuntime;
@@ -29,6 +29,9 @@ use inference::{extract_features, RiskScorer};
 pub struct PipelineOutcome {
     pub decision: GuardrailDecision,
     pub risk_score: f32,
+    /// This event used a local heuristic after an error or invalid score.
+    /// Deliberate heuristic-only operation does not set this flag.
+    pub scoring_failed: bool,
     pub tier2_recommended: bool,
     pub features: [f32; common::TIER1_FEATURE_COUNT],
     pub alert_ids: Vec<i64>,
@@ -52,12 +55,7 @@ pub fn process_event(
     event: &TelemetryEvent,
     observation: PipelineObservation,
 ) -> Result<PipelineOutcome> {
-    let ServiceRuntime {
-        store,
-        scorer,
-        engine,
-    } = runtime;
-    process_event_with(store, scorer, engine, event, observation)
+    process_runtime_event(runtime, event, observation, ObservationMode::Active)
 }
 
 /// Same pipeline with explicit scorer / engine backends (tests inject mocks).
@@ -79,7 +77,7 @@ where
         engine,
         event,
         observation,
-        OwnerState::Active,
+        ObservationMode::Active,
     )
 }
 
@@ -89,13 +87,33 @@ pub(crate) fn process_historical_event(
     event: &TelemetryEvent,
     observation: PipelineObservation,
 ) -> Result<PipelineOutcome> {
-    process_with_owner(
+    process_runtime_event(runtime, event, observation, ObservationMode::Exited)
+}
+
+fn process_runtime_event(
+    runtime: &mut ServiceRuntime,
+    event: &TelemetryEvent,
+    observation: PipelineObservation,
+    owner: ObservationMode,
+) -> Result<PipelineOutcome> {
+    let outcome = process_with_owner(
         &runtime.store,
         &mut runtime.scorer,
         &mut runtime.engine,
         event,
         observation,
-        OwnerState::Exited,
+        owner,
+    )?;
+    if !is_bookkeeping(event) {
+        runtime.scoring_health.record(outcome.scoring_failed);
+    }
+    Ok(outcome)
+}
+
+fn is_bookkeeping(event: &TelemetryEvent) -> bool {
+    matches!(
+        event.event_type,
+        common::EventType::NetworkDisconnect | common::EventType::ProcessStop
     )
 }
 
@@ -105,14 +123,11 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
     engine: &mut ContainmentEngine<P, F>,
     event: &TelemetryEvent,
     observation: PipelineObservation,
-    owner: OwnerState,
+    owner: ObservationMode,
 ) -> Result<PipelineOutcome> {
     // Stops and disconnects are lifecycle bookkeeping. Do not replay stale burst
     // evidence or trigger a new action while retiring a connection.
-    if matches!(
-        event.event_type,
-        common::EventType::NetworkDisconnect | common::EventType::ProcessStop
-    ) {
+    if is_bookkeeping(event) {
         return Ok(PipelineOutcome {
             decision: GuardrailDecision {
                 hits: Vec::new(),
@@ -121,6 +136,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
                 learning_mode: store.is_learning_mode(observation.now)?,
             },
             risk_score: 0.0,
+            scoring_failed: false,
             tier2_recommended: false,
             features: [0.0; common::TIER1_FEATURE_COUNT],
             alert_ids: Vec::new(),
@@ -143,6 +159,26 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
         .transpose()?
         .unwrap_or(true);
 
+    let window = feature_window(
+        event,
+        observation.parent_image_name.as_deref(),
+        observation.mutation_count_3s,
+        observation.avg_entropy_3s,
+        seen_binary,
+        seen_domain,
+    );
+    let features = extract_features(&window);
+    // Never expose backend diagnostics (which may contain local paths).
+    // Retry the configured scorer on the next event, without reloading it.
+    let (risk_score, scoring_failed) = match scorer.score(&features) {
+        Ok(score) if (0.0..=1.0).contains(&score) => (score, false),
+        _ => (inference::HeuristicScorer.score(&features)?, true),
+    };
+    let mode = if scoring_failed {
+        ObservationMode::ScoringFailed
+    } else {
+        owner
+    };
     let decision = ingest_observation(
         store,
         event,
@@ -154,21 +190,9 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
             opened_lsass_handle: observation.opened_lsass_handle,
         },
         observation.now,
-        owner,
+        mode,
     )?;
 
-    let window = feature_window(
-        event,
-        observation.parent_image_name.as_deref(),
-        observation.mutation_count_3s,
-        observation.avg_entropy_3s,
-        seen_binary,
-        seen_domain,
-    );
-    let features = extract_features(&window);
-    let risk_score = scorer
-        .score(&features)
-        .map_err(|err| anyhow!("tier 1 scoring failed: {err}"))?;
     let high_signal = decision.triggered();
     let tier2_recommended = risk_score >= ALERT_THRESHOLD || high_signal;
 
@@ -180,7 +204,12 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
             .map(|alert| alert.id)
             .collect()
     } else if tier2_recommended {
-        let summary = format!("Tier 1 risk_score {risk_score:.3} >= {ALERT_THRESHOLD}");
+        let source = if scoring_failed {
+            "Tier 1 fallback heuristic"
+        } else {
+            "Tier 1"
+        };
+        let summary = format!("{source} risk_score {risk_score:.3} >= {ALERT_THRESHOLD}");
         let alert_id = store.insert_alert(NewAlert {
             event_id: &event.event_id.to_string(),
             timestamp: event.timestamp_utc,
@@ -200,7 +229,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
 
     let mut containment = None;
     let mut containment_blocked = None;
-    if owner == OwnerState::Active && should_execute_containment(&decision, event) {
+    if mode == ObservationMode::Active && should_execute_containment(&decision, event) {
         match execute_decision(engine, event, &decision) {
             Ok(receipt) => {
                 containment = Some(persist_engine_receipt(
@@ -229,6 +258,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
     Ok(PipelineOutcome {
         decision,
         risk_score,
+        scoring_failed,
         tier2_recommended,
         features,
         alert_ids,
@@ -558,6 +588,113 @@ mod tests {
             image_name: name.to_string(),
             image_path: path.to_string(),
         });
+    }
+
+    #[test]
+    fn invalid_scores_preserve_hits_without_learning_or_arming_containment() {
+        let mut runtime = ServiceRuntime::open_in_memory(temp_vault()).unwrap();
+        let event = sample_event(4242, "demo.exe", r"C:\Synthetic\demo.exe", false);
+        seed_process(&mut runtime, 4242, "demo.exe", &event.process.image_path);
+        for score in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+            let outcome = process_event_with(
+                &runtime.store,
+                &mut FixedScorer(score),
+                &mut runtime.engine,
+                &event,
+                observation(80, 7.9, event.timestamp_utc),
+            )
+            .unwrap();
+            assert!(outcome.scoring_failed && outcome.tier2_recommended);
+            assert!(outcome.risk_score.is_finite());
+            assert!(outcome.decision.triggered());
+            assert_eq!(outcome.decision.action, ContainmentAction::LogOnly);
+            assert!(!outcome.decision.fast_path_override);
+            assert!(outcome
+                .decision
+                .hits
+                .iter()
+                .all(|hit| !hit.fast_path_override));
+            assert!(outcome.containment.is_none());
+            assert!(!outcome.alert_ids.is_empty());
+        }
+        assert!(!runtime.engine.process().is_suspended(4242));
+        assert!(runtime
+            .store
+            .list_containment_actions(10)
+            .unwrap()
+            .is_empty());
+        assert!(!runtime
+            .store
+            .binary_seen(event.process.sha256.as_ref().unwrap())
+            .unwrap());
+        for alert in runtime.store.list_alerts(20).unwrap() {
+            assert_eq!(alert.action_taken, ContainmentAction::LogOnly);
+            assert!(!alert.fast_path_override);
+            assert!(alert.summary.contains("Tier 1 scoring failed, log only"));
+        }
+    }
+
+    #[test]
+    fn scorer_error_is_local_to_one_event_and_does_not_leak_diagnostics() {
+        struct Once(bool);
+        impl RiskScorer for Once {
+            fn score(
+                &mut self,
+                _: &[f32; common::TIER1_FEATURE_COUNT],
+            ) -> std::result::Result<f32, inference::tier1_onnx::ScorerError> {
+                if std::mem::take(&mut self.0) {
+                    Err(inference::tier1_onnx::ScorerError::Inference(
+                        "private-fixture-path".into(),
+                    ))
+                } else {
+                    Ok(0.1)
+                }
+            }
+        }
+        let mut runtime = ServiceRuntime::open_in_memory(temp_vault()).unwrap();
+        let mut scorer = Once(true);
+        let mut event = sample_event(4242, "demo.exe", r"C:\Synthetic\demo.exe", true);
+        event.metrics_window_60s = Some(common::WindowMetrics60s {
+            files_modified_count: 70,
+            avg_written_file_entropy: 7.8,
+            ..Default::default()
+        });
+        event.event_type = EventType::DnsQuery;
+        event.network_detail = Some(common::NetworkDetail {
+            remote_ip: None,
+            remote_port: None,
+            protocol: None,
+            dns_domain: Some("offline.example".into()),
+        });
+        for failed in [true, false] {
+            event.event_id = Uuid::new_v4();
+            let outcome = process_event_with(
+                &runtime.store,
+                &mut scorer,
+                &mut runtime.engine,
+                &event,
+                observation(0, 0.0, event.timestamp_utc),
+            )
+            .unwrap();
+            assert_eq!(outcome.scoring_failed, failed);
+            assert_eq!(
+                runtime.store.domain_seen("offline.example").unwrap(),
+                !failed
+            );
+            assert_eq!(outcome.tier2_recommended, failed);
+            assert_eq!(
+                runtime
+                    .store
+                    .binary_seen(event.process.sha256.as_ref().unwrap())
+                    .unwrap(),
+                !failed
+            );
+            assert!(!format!("{outcome:?}").contains("private-fixture-path"));
+        }
+        let alerts = runtime.store.list_alerts(10).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].summary.contains("fallback heuristic"));
+        assert!(!alerts[0].summary.contains("private-fixture-path"));
     }
 
     #[test]

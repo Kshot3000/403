@@ -182,6 +182,14 @@ impl MockService {
             DesktopRequest::Ping => DesktopResponse::Pong {
                 service_name: SERVICE_NAME.to_string(),
             },
+            DesktopRequest::GetScoringHealth => {
+                DesktopResponse::ScoringHealth(crate::protocol::ScoringHealth {
+                    backend: common::ipc::ScoringBackend::Heuristic,
+                    evaluations: 0,
+                    scoring_failures: 0,
+                    last_score_failed: None,
+                })
+            }
             DesktopRequest::GetStatus => DesktopResponse::Status {
                 service_name: SERVICE_NAME.to_string(),
                 learning_mode: self.learning_mode,

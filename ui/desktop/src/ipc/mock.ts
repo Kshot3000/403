@@ -249,11 +249,12 @@ export class MockBridge {
       incidents: this.incidents.map((incident) => ({ ...incident })),
       quarantine: this.quarantine.map((entry) => ({ ...entry })),
       containment_actions: this.containmentActions.map((action) => ({ ...action })),
+      scoring_health: { backend: "heuristic", evaluations: 0, scoring_failures: 0, last_score_failed: null },
       model: {
         offline: true,
         cloud_calls: false,
         tier1_model: "tier1_classifier.onnx",
-        tier1_loaded: true,
+        tier1_loaded: false,
         tier2_model: "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
         tier2_loaded: false,
         models_dir: String.raw`C:\ProgramData\403\models`,

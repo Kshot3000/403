@@ -118,7 +118,22 @@ impl<T: IpcTransport> DesktopClient<T> {
             _ => ModelStatus::offline_fallback(),
         };
 
+        // Probe last so an older service can still supply the baseline snapshot.
+        // Never retain a previous result or use model filenames as evidence.
+        let scoring_health = match self.request(DesktopRequest::GetScoringHealth) {
+            Ok(DesktopResponse::ScoringHealth(health)) if health.consistent() => Some(health),
+            // A legacy service can close the pipe on an unknown operation.
+            // Only retain the other status fields if it still answers Ping.
+            Err(err) if err.is_disconnect() => {
+                if self.ping()? != service_name {
+                    return Err(DesktopError::Disconnected);
+                }
+                None
+            }
+            _ => None,
+        };
         let mut snapshot = DesktopSnapshot {
+            scoring_health,
             product: "403".into(),
             ui_binary: common::UI_BINARY.into(),
             service_name,

@@ -56,6 +56,7 @@ impl Lab {
         let runtime = ServiceRuntime {
             store,
             scorer: Tier1Scorer::fallback(),
+            scoring_health: Default::default(),
             engine,
         };
         let started = t0();

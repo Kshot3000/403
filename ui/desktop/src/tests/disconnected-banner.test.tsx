@@ -41,6 +41,7 @@ describe("disconnected banner UX", () => {
     expect(container.textContent).toContain("403Service");
     expect(container.textContent).toContain(String.raw`\\.\pipe\403Ipc`);
     expect(container.textContent).toContain("Not connected");
+    expect(container.textContent).toContain("Scoring status unavailable.");
     expect(container.textContent).not.toContain("locker.exe");
 
     const retry = Array.from(container.querySelectorAll("button")).find(
@@ -56,6 +57,7 @@ describe("disconnected banner UX", () => {
     expect(container.textContent).not.toContain("403Service unavailable");
     expect(container.textContent).toContain("403Service");
     expect(container.textContent).toContain("Action Required");
+    expect(container.textContent).toContain("Local heuristic selected. Waiting");
 
     await act(async () => {
       root.unmount();

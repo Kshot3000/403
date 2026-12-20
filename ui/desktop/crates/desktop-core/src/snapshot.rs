@@ -27,6 +27,8 @@ pub struct DesktopSnapshot {
     pub incidents: Vec<IncidentRecord>,
     pub quarantine: Vec<QuarantineRecord>,
     pub containment_actions: Vec<ContainmentLedgerRecord>,
+    #[serde(default)]
+    pub scoring_health: Option<crate::protocol::ScoringHealth>,
     pub model: ModelStatus,
 }
 
@@ -49,6 +51,7 @@ impl DesktopSnapshot {
             incidents: Vec::new(),
             quarantine: Vec::new(),
             containment_actions: Vec::new(),
+            scoring_health: None,
             model: ModelStatus::offline_fallback(),
         }
     }
