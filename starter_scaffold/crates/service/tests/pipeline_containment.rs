@@ -230,3 +230,82 @@ fn firewall_block_persists_rule_and_ipc_unblock() {
     assert!(!runtime.engine.firewall().rules.contains_key(&rule));
     let _ = fs::remove_dir_all(vault);
 }
+
+/// Persist the actual result, then read it through the same framed ListAlerts
+/// response used by desktop-core after a restart on the heuristic backend.
+fn verify_recorded_score(scorer: inference::Tier1Scorer, source: common::ipc::ScoreSource) {
+    let root = temp_vault();
+    fs::create_dir_all(&root).unwrap();
+    let db = root.join("synthetic.db");
+    let vault = root.join("vault");
+    let sample = event(4343, "fixture.exe", r"C:\Users\Public\fixture.exe", false);
+    let (id, score) = {
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        runtime.store = service::BaselineStore::open(&db).unwrap();
+        runtime.scorer = scorer;
+        let outcome =
+            process_event(&mut runtime, &sample, obs(0, 0.0, sample.timestamp_utc)).unwrap();
+        assert!(!outcome.scoring_failed);
+        assert!(outcome.decision.learning_mode);
+        assert!(outcome.containment.is_none());
+        assert_eq!(outcome.alert_ids.len(), 1);
+        (outcome.alert_ids[0], outcome.risk_score)
+    };
+    let mut reopened = ServiceRuntime::open_in_memory(&vault).unwrap();
+    reopened.store = service::BaselineStore::open(&db).unwrap();
+    assert!(matches!(
+        handle_request(&mut reopened, IpcRequest::GetScoringHealth),
+        IpcResponse::ScoringHealth {
+            backend: common::ipc::ScoringBackend::Heuristic,
+            ..
+        }
+    ));
+    let response = handle_request(&mut reopened, IpcRequest::ListAlerts { limit: 10 });
+    let mut frame = Vec::new();
+    common::write_frame(&mut frame, &response).unwrap();
+    let IpcResponse::Alerts { alerts } = common::read_frame(&mut frame.as_slice()).unwrap() else {
+        panic!("expected alerts");
+    };
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].id, id);
+    assert_eq!(alerts[0].event_id, sample.event_id.to_string());
+    assert_eq!(
+        alerts[0].tier1,
+        Some(common::ipc::AlertScore {
+            value: score,
+            source
+        })
+    );
+    assert_eq!(alerts[0].action_taken, ContainmentAction::LogOnly);
+    assert!(reopened
+        .store
+        .list_containment_actions(1)
+        .unwrap()
+        .is_empty());
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn heuristic_score_survives_restart_and_framed_ipc() {
+    verify_recorded_score(
+        inference::Tier1Scorer::fallback(),
+        common::ipc::ScoreSource::Heuristic,
+    );
+}
+
+/// Explicit acceptance gate. Missing runtime/model or fallback must fail this
+/// invocation, even on hosts where the default test suite has no ONNX assets.
+#[test]
+#[ignore = "requires local TIER1_ONNX_PATH and ORT_DYLIB_PATH"]
+fn onnx_score_survives_restart_on_heuristic_backend() {
+    let model = std::env::var_os("TIER1_ONNX_PATH").expect("set TIER1_ONNX_PATH");
+    let library = std::env::var_os("ORT_DYLIB_PATH").expect("set ORT_DYLIB_PATH");
+    assert!(
+        std::path::Path::new(&library).is_file(),
+        "expected local ONNX Runtime library"
+    );
+    let scorer = inference::Tier1Scorer::from_model_path(std::path::Path::new(&model))
+        .expect("load the local Tier 1 classifier");
+    verify_recorded_score(scorer, common::ipc::ScoreSource::Onnx);
+}

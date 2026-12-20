@@ -35,5 +35,13 @@ export function formatRisk({ alert, risk_score: score }: IncidentRecord): string
     other: "Tier 1",
   };
   const source = labels[alert.tier1?.source ?? "other"];
-  return `${source} · ${Math.round(score * 1000) / 10}% · ${alert.severity}`;
+  // Rounding must not move a score across either Tier 1 decision boundary
+  // or imply certainty at the ends of the range.
+  const percent = Math.round(score * 1000) / 10;
+  let display = `${percent}%`;
+  if (score > 0 && percent === 0) display = "<0.1%";
+  if (score < 0.65 && percent === 65) display = "<65%";
+  if (score < 0.85 && percent === 85) display = "<85%";
+  if (score < 1 && percent === 100) display = "<100%";
+  return `${source} · ${display} · ${alert.severity}`;
 }

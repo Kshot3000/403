@@ -21,3 +21,21 @@ it("identifies the original scorer even when a guardrail triggered at low risk",
     expect(formatRisk(row)).toBe(`${label} · 1.2% · critical`);
   }
 });
+
+it("keeps displayed scores on the correct side of classifier thresholds", () => {
+  const row = new MockBridge().incidents[0]!;
+  for (const [value, display] of [
+    [0, "0%"],
+    [0.0002, "<0.1%"],
+    [0.6499999, "<65%"],
+    [0.65, "65%"],
+    [0.8499999, "<85%"],
+    [0.85, "85%"],
+    [0.9997, "<100%"],
+    [1, "100%"],
+  ] as const) {
+    row.risk_score = value;
+    row.alert.tier1 = { value, source: "onnx" };
+    expect(formatRisk(row)).toBe(`Tier 1 ONNX · ${display} · critical`);
+  }
+});
