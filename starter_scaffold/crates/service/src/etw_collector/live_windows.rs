@@ -83,6 +83,7 @@ pub async fn run(
         forwarded = report.intake.forwarded,
         dropped_full = report.intake.dropped_full,
         lifecycle_dropped_full = report.intake.lifecycle_dropped_full,
+        stop_hints_processed = report.intake.stop_hints_processed,
         unfinished = report.intake.unfinished,
         unknown_provider = report.dispatch.unknown_provider,
         malformed = report.dispatch.malformed,
