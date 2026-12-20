@@ -1,0 +1,243 @@
+//! Opt-in, single-flight local triage. No runtime lock, IPC, disk or action handle.
+use super::{TriageCandidate, CAPACITY};
+use common::{MitreTactic, Tier2TriageVerdict, VerdictLevel};
+use std::{future::Future, time::Duration};
+use tokio::{sync::mpsc, time::Instant};
+use uuid::Uuid;
+
+const BUDGET: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(180);
+
+/// Implementations must sanitize untrusted telemetry, enforce constrained output,
+/// yield during inference and release local resources on cancellation and Drop.
+/// Return None on failure without forwarding backend diagnostics.
+pub trait LocalModel: Send {
+    fn evaluate(
+        &mut self,
+        candidate: TriageCandidate,
+    ) -> impl Future<Output = Option<Tier2TriageVerdict>> + Send;
+}
+
+/// Display as untrusted plain text. No model-selected action or target is forwarded.
+pub struct Advisory {
+    pub event_id: Uuid,
+    pub verdict: VerdictLevel,
+    pub confidence: f32,
+    pub tactic: MitreTactic,
+    pub summary: String,
+    pub indicators: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct WorkerStats {
+    pub expired: u64,
+    pub unavailable: u64,
+    pub rejected: u64,
+    pub backpressure: u64,
+}
+
+/// Pass the sole queue subscription, then spawn the returned future outside
+/// the service lock. Dropping the advisory receiver cancels pending evaluation.
+/// The factory must be cheap. Actual loading belongs in async evaluation.
+pub fn worker<M: LocalModel, F: FnMut() -> M + Send>(
+    mut input: mpsc::Receiver<TriageCandidate>,
+    mut create: F,
+) -> (
+    impl Future<Output = WorkerStats> + Send,
+    mpsc::Receiver<Advisory>,
+) {
+    let (output, receiver) = mpsc::channel(CAPACITY);
+    let run = async move {
+        let mut stats = WorkerStats::default();
+        let mut model = None;
+        let mut idle_at = Instant::now();
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = output.closed() => break,
+                _ = tokio::time::sleep_until(idle_at), if model.is_some() => {
+                    model = None;
+                    continue;
+                }
+                item = input.recv() => match item {
+                    Some(item) => item,
+                    None => break,
+                }
+            };
+            let deadline = item.queued_at + BUDGET;
+            if Instant::now() >= deadline {
+                stats.expired = stats.expired.saturating_add(1);
+                continue;
+            }
+            // Never spend model time on a result we cannot deliver.
+            let Ok(slot) = output.try_reserve() else {
+                stats.backpressure = stats.backpressure.saturating_add(1);
+                continue;
+            };
+            let event_id = item.event.event_id;
+            let backend = model.get_or_insert_with(&mut create);
+            let result = tokio::select! {
+                biased;
+                _ = output.closed() => break,
+                _ = tokio::time::sleep_until(deadline) => None,
+                value = backend.evaluate(item) => Some(value),
+            };
+            let now = Instant::now();
+            let Some(value) = result.filter(|_| now < deadline) else {
+                // A cancelled request may leave the local stream out of sync.
+                model = None;
+                stats.expired = stats.expired.saturating_add(1);
+                continue;
+            };
+            let Some(value) = value else {
+                model = None;
+                stats.unavailable = stats.unavailable.saturating_add(1);
+                continue;
+            };
+            idle_at = now + IDLE;
+            if value.validate().is_err() {
+                stats.rejected = stats.rejected.saturating_add(1);
+                continue;
+            }
+            slot.send(Advisory {
+                event_id,
+                verdict: value.verdict,
+                confidence: value.confidence,
+                tactic: value.mitre_tactic,
+                summary: value.plain_english_summary,
+                indicators: value.key_indicators,
+            });
+        }
+        stats
+    };
+    (run, receiver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc,
+    };
+    use tokio::time::advance;
+
+    fn candidate(id: u128) -> TriageCandidate {
+        TriageCandidate {
+            queued_at: Instant::now(),
+            event: serde_json::from_value(serde_json::json!({
+                "event_id": Uuid::from_u128(id),
+                "timestamp_utc": "2026-12-19T00:00:00Z",
+                "event_type": "process_start",
+                "process": {"pid": 123, "ppid": 42, "image_name": "demo.exe",
+                    "image_path": "demo.exe", "is_signed": true, "lineage": ["demo.exe"]}
+            }))
+            .unwrap(),
+            risk_score: 0.7,
+            triggered_rules: vec![],
+            seen_in_7day_baseline: false,
+        }
+    }
+
+    #[derive(Default)]
+    struct Counts {
+        calls: AtomicUsize,
+        drops: AtomicUsize,
+    }
+    struct Fake(Arc<Counts>);
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.0.drops.fetch_add(1, SeqCst);
+        }
+    }
+    impl LocalModel for Fake {
+        async fn evaluate(&mut self, item: TriageCandidate) -> Option<Tier2TriageVerdict> {
+            self.0.calls.fetch_add(1, SeqCst);
+            let confidence = match item.event.event_id.as_u128() {
+                1 => f32::NAN,
+                2 => return None,
+                3 => return std::future::pending().await,
+                _ => 0.8,
+            };
+            Some(Tier2TriageVerdict {
+                verdict: VerdictLevel::Suspicious,
+                confidence,
+                mitre_tactic: MitreTactic::Execution,
+                recommended_action: common::ContainmentAction::QuarantineFile,
+                plain_english_summary: "Synthetic observation".into(),
+                key_indicators: vec!["fixture".into()],
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_and_unavailable_results_never_reach_review() {
+        let (tx, rx) = mpsc::channel(CAPACITY);
+        let (task, mut out) = worker(rx, || Fake(Arc::default()));
+        for id in [1, 2, 4] {
+            tx.send(candidate(id)).await.unwrap();
+        }
+        drop(tx);
+        let stats = task.await;
+        assert_eq!((stats.rejected, stats.unavailable), (1, 1));
+        let item = out.recv().await.unwrap();
+        assert_eq!(item.event_id, Uuid::from_u128(4));
+        assert_eq!(item.summary, "Synthetic observation");
+        assert!(out.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_includes_queue_wait_and_resets_stalled_backend() {
+        let (tx, rx) = mpsc::channel(CAPACITY);
+        let counts = Arc::new(Counts::default());
+        let (task, mut out) = worker(rx, || Fake(counts.clone()));
+        tx.send(candidate(3)).await.unwrap();
+        tx.send(candidate(4)).await.unwrap();
+        drop(tx);
+        let stats = task.await;
+        assert_eq!(stats.expired, 2);
+        assert_eq!(counts.calls.load(SeqCst), 1);
+        assert_eq!(counts.drops.load(SeqCst), 1);
+        assert!(out.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn releases_after_idle_and_cancels_on_reader_exit() {
+        let (tx, rx) = mpsc::channel(CAPACITY);
+        let counts = Arc::new(Counts::default());
+        let shared = counts.clone();
+        let (task, mut out) = worker(rx, move || Fake(shared.clone()));
+        let join = tokio::spawn(task);
+        tx.send(candidate(4)).await.unwrap();
+        out.recv().await.unwrap();
+        advance(Duration::from_secs(179)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(counts.drops.load(SeqCst), 0);
+        advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(counts.drops.load(SeqCst), 1);
+        tx.send(candidate(3)).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(counts.calls.load(SeqCst), 2);
+        drop(out);
+        assert_eq!(join.await.unwrap().expired, 0);
+        assert_eq!(counts.drops.load(SeqCst), 2);
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_review_queue_skips_work() {
+        let (tx, rx) = mpsc::channel(CAPACITY);
+        let counts = Arc::new(Counts::default());
+        let (task, out) = worker(rx, || Fake(counts.clone()));
+        let feed = async move {
+            for _ in 0..=CAPACITY {
+                tx.send(candidate(4)).await.unwrap();
+            }
+        };
+        let (stats, ()) = tokio::join!(task, feed);
+        assert_eq!(stats.backpressure, 1);
+        assert_eq!(out.len(), CAPACITY);
+        assert_eq!(counts.calls.load(SeqCst), CAPACITY);
+    }
+}

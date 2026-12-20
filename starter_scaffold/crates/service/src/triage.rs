@@ -3,11 +3,14 @@ use crate::pipeline::PipelineOutcome;
 use common::{ProcessInfo, TelemetryEvent};
 use tokio::sync::mpsc;
 
+pub mod worker;
+
 const CAPACITY: usize = 4;
 
 /// Untrusted local data. The worker must sanitize fields before prompt assembly.
 /// Deliberately neither Debug nor Serialize.
 pub struct TriageCandidate {
+    queued_at: tokio::time::Instant,
     pub event: TelemetryEvent,
     pub risk_score: f32,
     pub triggered_rules: Vec<&'static str>,
@@ -59,6 +62,7 @@ impl TriageQueue {
             return;
         }
         permit.send(TriageCandidate {
+            queued_at: tokio::time::Instant::now(),
             event: TelemetryEvent {
                 event_id: event.event_id,
                 timestamp_utc: event.timestamp_utc,
