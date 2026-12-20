@@ -1,5 +1,7 @@
 //! Desktop client errors. Messages stay free of host secrets.
 
+use common::IpcRollbackError;
+use serde_json::json;
 use std::fmt;
 use std::io;
 
@@ -11,7 +13,23 @@ pub enum DesktopError {
     Service(String),
     Unsupported(String),
     Rejected(String),
+    Rollback(IpcRollbackError),
     Disconnected,
+}
+
+impl DesktopError {
+    /// Frontend-facing payload. Rollback failures stay structured JSON so the
+    /// React console can render `IpcRollbackError` banners without parsing prose.
+    pub fn frontend_message(&self) -> String {
+        match self {
+            Self::Rollback(error) => json!({
+                "op": "rollback_rejected",
+                "error": error,
+            })
+            .to_string(),
+            other => other.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for DesktopError {
@@ -22,6 +40,9 @@ impl fmt::Display for DesktopError {
             Self::Service(msg) => write!(f, "service error: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
             Self::Rejected(msg) => write!(f, "command rejected: {msg}"),
+            Self::Rollback(error) => {
+                write!(f, "rollback rejected [{}]: {}", error.code, error.message)
+            }
             Self::Disconnected => write!(f, "403Service is not connected"),
         }
     }

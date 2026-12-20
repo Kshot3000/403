@@ -57,6 +57,14 @@ pub struct NewAlert<'a> {
     pub fast_path_override: bool,
 }
 
+/// Result of `PRAGMA wal_checkpoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpointReport {
+    pub busy: i32,
+    pub log_frames: i32,
+    pub checkpointed_frames: i32,
+}
+
 /// Thread-safe SQLite store for the 7-day baseline and alert log.
 pub struct BaselineStore {
     path: PathBuf,
@@ -644,6 +652,37 @@ impl BaselineStore {
         Ok(())
     }
 
+    /// Flushes the SQLite WAL into the main database file.
+    ///
+    /// Uses `PRAGMA wal_checkpoint(TRUNCATE)` so `sc stop 403Service` and OS
+    /// shutdown persist the 7-day baseline before `403d.exe` exits. In-memory
+    /// stores return a zero report.
+    pub fn checkpoint_wal(&self) -> Result<WalCheckpointReport> {
+        if self.path.as_os_str() == ":memory:" {
+            return Ok(WalCheckpointReport {
+                busy: 0,
+                log_frames: 0,
+                checkpointed_frames: 0,
+            });
+        }
+        let conn = self.lock()?;
+        let (busy, log_frames, checkpointed_frames) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .context("failed to checkpoint SQLite WAL")?;
+        Ok(WalCheckpointReport {
+            busy,
+            log_frames,
+            checkpointed_frames,
+        })
+    }
+
+    /// Clean shutdown helper: checkpoint the WAL and keep the connection usable.
+    pub fn clean_shutdown(&self) -> Result<WalCheckpointReport> {
+        self.checkpoint_wal()
+    }
+
     /// Deletes baseline binary/domain rows whose last sighting is older than 7 days.
     pub fn prune_expired_baseline(&self, now: DateTime<Utc>) -> Result<usize> {
         let cutoff = (now - Duration::days(LEARNING_MODE_DAYS)).to_rfc3339();
@@ -917,5 +956,38 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn wal_checkpoint_truncate_persists_baseline_across_reopen() {
+        let path = temp_db_path();
+        let store = BaselineStore::open(&path).unwrap();
+        store.verify_wal_mode().unwrap();
+        store.observe_binary(&sample_binary(), t0()).unwrap();
+        store.observe_domain("wal.test", t0()).unwrap();
+        let report = store.clean_shutdown().unwrap();
+        assert_eq!(report.busy, 0);
+        drop(store);
+
+        let reopened = BaselineStore::open(&path).unwrap();
+        assert!(reopened.binary_seen(&"a".repeat(64)).unwrap());
+        assert!(reopened.domain_seen("wal.test").unwrap());
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn in_memory_checkpoint_is_a_zero_report() {
+        let store = BaselineStore::open_in_memory().unwrap();
+        assert_eq!(
+            store.checkpoint_wal().unwrap(),
+            WalCheckpointReport {
+                busy: 0,
+                log_frames: 0,
+                checkpointed_frames: 0,
+            }
+        );
     }
 }

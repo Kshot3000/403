@@ -1,5 +1,10 @@
+import { parseInvokeError } from "./errors";
 import { sharedMock } from "./mock";
-import type { DesktopSnapshot, RollbackResult } from "./types";
+import type {
+  ContainmentLedgerRecord,
+  DesktopSnapshot,
+  RollbackResult,
+} from "./types";
 
 type InvokeFn = (
   command: string,
@@ -19,17 +24,25 @@ async function dispatch(
 ): Promise<unknown> {
   const invoke = tauriInvoke();
   if (invoke) {
-    return invoke("ui_command", { command, payload });
+    try {
+      return await invoke("ui_command", { command, payload });
+    } catch (err) {
+      parseInvokeError(err);
+    }
   }
   switch (command) {
     case "get_snapshot":
       return sharedMock.snapshot();
+    case "list_containment_actions":
+      return sharedMock.listContainmentActions(Number(payload.limit ?? 50));
+    case "rollback_containment":
+      return sharedMock.rollbackContainment(String(payload.action_id));
     case "resume_process":
-      return sharedMock.resumeProcess(Number(payload.pid));
+      return sharedMock.resumeProcess(String(payload.action_id));
     case "remove_firewall_rule":
-      return sharedMock.removeFirewallRule(Number(payload.pid));
+      return sharedMock.removeFirewallRule(String(payload.action_id));
     case "restore_quarantine":
-      return sharedMock.restoreQuarantine(Number(payload.id));
+      return sharedMock.restoreQuarantine(String(payload.action_id));
     case "minimize_to_tray":
       sharedMock.windowMode = "hidden_to_tray";
       return sharedMock.snapshot();
@@ -45,16 +58,26 @@ export async function getSnapshot(): Promise<DesktopSnapshot> {
   return (await dispatch("get_snapshot")) as DesktopSnapshot;
 }
 
-export async function resumeProcess(pid: number): Promise<RollbackResult> {
-  return (await dispatch("resume_process", { pid })) as RollbackResult;
+export async function listContainmentActions(
+  limit = 50,
+): Promise<ContainmentLedgerRecord[]> {
+  return (await dispatch("list_containment_actions", { limit })) as ContainmentLedgerRecord[];
 }
 
-export async function removeFirewallRule(pid: number): Promise<RollbackResult> {
-  return (await dispatch("remove_firewall_rule", { pid })) as RollbackResult;
+export async function rollbackContainment(actionId: string): Promise<RollbackResult> {
+  return (await dispatch("rollback_containment", { action_id: actionId })) as RollbackResult;
 }
 
-export async function restoreQuarantine(id: number): Promise<RollbackResult> {
-  return (await dispatch("restore_quarantine", { id })) as RollbackResult;
+export async function resumeProcess(actionId: string): Promise<RollbackResult> {
+  return (await dispatch("resume_process", { action_id: actionId })) as RollbackResult;
+}
+
+export async function removeFirewallRule(actionId: string): Promise<RollbackResult> {
+  return (await dispatch("remove_firewall_rule", { action_id: actionId })) as RollbackResult;
+}
+
+export async function restoreQuarantine(actionId: string): Promise<RollbackResult> {
+  return (await dispatch("restore_quarantine", { action_id: actionId })) as RollbackResult;
 }
 
 export async function minimizeToTray(): Promise<DesktopSnapshot> {

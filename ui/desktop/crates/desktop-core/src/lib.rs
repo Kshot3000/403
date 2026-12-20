@@ -26,15 +26,15 @@ pub use tray::{
 };
 
 pub use common::{
-    FIREWALL_RULE_PREFIX, IPC_PIPE_NAME, QUARANTINE_VAULT_DIR, SERVICE_BINARY, SERVICE_NAME,
-    UI_BINARY,
+    ContainmentLedgerRecord, ContainmentLedgerStatus, IpcRollbackError, FIREWALL_RULE_PREFIX,
+    IPC_PIPE_NAME, QUARANTINE_VAULT_DIR, SERVICE_BINARY, SERVICE_NAME, UI_BINARY,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport::MockTransport;
-    use common::{read_frame, write_frame, IpcRequest};
+    use common::{read_frame, write_frame, ContainmentLedgerStatus, IpcRequest, IpcResponse};
     use std::io::Cursor;
 
     #[test]
@@ -48,7 +48,7 @@ mod tests {
     }
 
     #[test]
-    fn mock_snapshot_includes_tier_scores_and_verdicts() {
+    fn mock_snapshot_includes_tier_scores_verdicts_and_ledger() {
         let mut client = DesktopClient::new(MockTransport::new());
         let snapshot = client.snapshot();
         assert!(snapshot.connected);
@@ -63,19 +63,34 @@ mod tests {
         assert_eq!(snapshot.tray_state, TrayState::ActionRequired);
         assert!(snapshot.model.offline);
         assert!(!snapshot.model.cloud_calls);
+        assert!(snapshot
+            .containment_actions
+            .iter()
+            .any(|action| action.action_id == "act-suspend-4242"));
+        assert!(snapshot.containment_actions.iter().any(|action| {
+            action
+                .firewall_rule
+                .as_deref()
+                .is_some_and(|rule| rule.starts_with("403-Block-"))
+        }));
+        assert!(snapshot
+            .containment_actions
+            .iter()
+            .any(|action| action.vault_id.as_deref() == Some("11")));
     }
 
     #[test]
-    fn one_click_resume_remove_rule_and_restore() {
+    fn one_click_resume_remove_rule_and_restore_by_action_id() {
         let mut client = DesktopClient::new(MockTransport::new());
-        client.resume_process(4242).unwrap();
+        let resumed = client.resume_process("act-suspend-4242").unwrap();
+        assert_eq!(resumed.status, ContainmentLedgerStatus::RolledBack);
         assert!(!client
             .snapshot()
             .incidents
             .iter()
             .any(|incident| incident.alert.pid == Some(4242) && incident.suspended));
 
-        client.remove_firewall_rule(5100).unwrap();
+        client.remove_firewall_rule("act-fw-5100").unwrap();
         assert!(!client
             .transport()
             .service()
@@ -83,7 +98,7 @@ mod tests {
             .iter()
             .any(|rule| rule == "403-Block-5100"));
 
-        client.restore_quarantine(11).unwrap();
+        client.restore_quarantine("act-q-11").unwrap();
         let snapshot = client.snapshot();
         assert!(snapshot.quarantine.iter().all(|entry| entry.restored));
         assert!(snapshot
@@ -93,10 +108,32 @@ mod tests {
     }
 
     #[test]
-    fn protected_pid_resume_is_rejected() {
+    fn rollback_errors_stay_structured() {
         let mut client = DesktopClient::new(MockTransport::new());
-        let err = client.resume_process(4).unwrap_err();
-        assert!(err.to_string().contains("protected"));
+        let unknown = client.rollback_containment("missing").unwrap_err();
+        match unknown {
+            DesktopError::Rollback(error) => {
+                assert_eq!(error.code, "unknown_action");
+                assert_eq!(error.action_id.as_deref(), Some("missing"));
+            }
+            other => panic!("expected structured rollback error, got {other}"),
+        }
+
+        client.resume_process("act-suspend-4242").unwrap();
+        let again = client.rollback_containment("act-suspend-4242").unwrap_err();
+        match again {
+            DesktopError::Rollback(error) => {
+                assert_eq!(error.code, "already_rolled_back");
+                assert!(error.message.contains("already rolled back"));
+            }
+            other => panic!("expected already_rolled_back, got {other}"),
+        }
+
+        let mismatch = client.resume_process("act-fw-5100").unwrap_err();
+        match mismatch {
+            DesktopError::Rollback(error) => assert_eq!(error.code, "kind_mismatch"),
+            other => panic!("expected kind_mismatch, got {other}"),
+        }
     }
 
     #[test]
@@ -125,23 +162,75 @@ mod tests {
         let value = dispatch(
             &mut client,
             "restore_quarantine",
-            serde_json::json!({ "id": 11 }),
+            serde_json::json!({ "action_id": "act-q-11" }),
         )
         .unwrap();
         let restored = value["snapshot"]["quarantine"][0]["restored"]
             .as_bool()
             .unwrap();
         assert!(restored);
+        assert_eq!(value["action"]["action_id"], "act-q-11");
     }
 
     #[test]
-    fn common_framing_roundtrip_for_list_alerts() {
+    fn command_dispatch_lists_containment_ledger() {
+        let mut client = DesktopClient::new(MockTransport::new());
+        let value = dispatch(
+            &mut client,
+            "list_containment_actions",
+            serde_json::json!({ "limit": 10 }),
+        )
+        .unwrap();
+        let actions = value.as_array().unwrap();
+        assert!(actions
+            .iter()
+            .any(|action| action["action_id"] == "act-fw-5100"));
+    }
+
+    #[test]
+    fn common_framing_roundtrip_for_list_alerts_and_rollback() {
         let mut buf = Vec::new();
         write_frame(&mut buf, &IpcRequest::ListAlerts { limit: 25 }).unwrap();
         let decoded: IpcRequest = read_frame(&mut Cursor::new(buf)).unwrap();
         assert_eq!(decoded, IpcRequest::ListAlerts { limit: 25 });
-        let desktop = DesktopRequest::from_common(decoded).unwrap();
+        let desktop = DesktopRequest::from_common(decoded);
         assert_eq!(desktop, DesktopRequest::ListAlerts { limit: 25 });
+
+        let mut rollback = Vec::new();
+        write_frame(
+            &mut rollback,
+            &DesktopRequest::RollbackContainment {
+                action_id: "act-q-11".into(),
+            },
+        )
+        .unwrap();
+        let decoded: IpcRequest = read_frame(&mut Cursor::new(rollback)).unwrap();
+        assert_eq!(
+            decoded,
+            IpcRequest::RollbackContainment {
+                action_id: "act-q-11".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn common_containment_response_bytes_decode_as_desktop_response() {
+        let action = MockService::seeded().containment_actions[0].clone();
+        let mut buf = Vec::new();
+        write_frame(
+            &mut buf,
+            &IpcResponse::ContainmentActions {
+                actions: vec![action.clone()],
+            },
+        )
+        .unwrap();
+        let decoded: DesktopResponse = read_frame(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(
+            decoded,
+            DesktopResponse::ContainmentActions {
+                actions: vec![action],
+            }
+        );
     }
 
     #[test]
