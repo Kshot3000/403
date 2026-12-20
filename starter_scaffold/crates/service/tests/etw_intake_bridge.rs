@@ -1,0 +1,222 @@
+//! Linux coverage for the bounded ETW intake bridge: five-provider decode,
+//! fail-closed unknown GUIDs, backpressure, drain, and `process_event`.
+
+use chrono::{DateTime, Utc};
+use common::EventType;
+use service::etw_collector::bridge::{self, RawRecord, Submit};
+use service::etw_collector::{
+    GUID_DNS_CLIENT, GUID_KERNEL_FILE, GUID_KERNEL_PROCESS, GUID_POWERSHELL, GUID_TCPIP,
+};
+use service::pipeline::{process_event, PipelineObservation};
+use service::{ServiceRuntime, SharedProcessTreeGraph};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+const TIME: u64 = 133_485_408_000_000_001;
+
+fn guid(value: &str) -> Uuid {
+    Uuid::parse_str(value).unwrap()
+}
+
+fn at() -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp(1_704_067_200, 100).unwrap()
+}
+
+fn wide(data: &mut Vec<u8>, text: &str) {
+    data.extend(text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+}
+
+fn kernel_start(pid: u32, parent: u32, path: &str) -> Vec<u8> {
+    let mut data = pid.to_le_bytes().to_vec();
+    data.extend(TIME.to_le_bytes());
+    data.extend(parent.to_le_bytes());
+    data.extend(1u32.to_le_bytes());
+    wide(&mut data, path);
+    data
+}
+
+fn file_write() -> Vec<u8> {
+    let mut data = 0u64.to_le_bytes().to_vec();
+    data.extend(0x11u64.to_le_bytes());
+    data.extend(0x33u64.to_le_bytes());
+    data.extend(0x44u64.to_le_bytes());
+    data.extend(7u32.to_le_bytes());
+    data.extend(4096u32.to_le_bytes());
+    data.extend(0u32.to_le_bytes());
+    data.extend(0u32.to_le_bytes());
+    data
+}
+
+fn ipv4(ip: [u8; 4], port: u16) -> Vec<u8> {
+    let mut addr = vec![0u8; 16];
+    addr[0..2].copy_from_slice(&2u16.to_le_bytes());
+    addr[2..4].copy_from_slice(&port.to_be_bytes());
+    addr[4..8].copy_from_slice(&ip);
+    addr
+}
+
+fn tcp_connect(tcb: u64, remote: &[u8]) -> Vec<u8> {
+    let local = ipv4([10, 0, 0, 2], 50000);
+    let mut data = tcb.to_le_bytes().to_vec();
+    data.extend((local.len() as u32).to_le_bytes());
+    data.extend(local);
+    data.extend((remote.len() as u32).to_le_bytes());
+    data.extend(remote);
+    data.extend([0; 8]);
+    data
+}
+
+fn dns_query(name: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    wide(&mut data, name);
+    data.extend(1u32.to_le_bytes());
+    data.extend(0u64.to_le_bytes());
+    wide(&mut data, "");
+    data.extend([0; 16]);
+    data
+}
+
+fn powershell_4104(text: &str) -> Vec<u8> {
+    let mut data = 1i32.to_le_bytes().to_vec();
+    data.extend(1i32.to_le_bytes());
+    wide(&mut data, text);
+    wide(&mut data, "11111111-1111-1111-1111-111111111111");
+    wide(&mut data, "");
+    data
+}
+
+fn raw(provider: &str, event_id: u16, version: u8, pid: u32, user_data: Vec<u8>) -> RawRecord {
+    RawRecord {
+        provider: guid(provider),
+        event_id,
+        version,
+        process_id: pid,
+        timestamp: at(),
+        user_data,
+    }
+}
+
+#[tokio::test]
+async fn bridge_events_feed_process_event_for_all_five_providers() {
+    let (producer, worker, _) = bridge::channel(16);
+    let tree = SharedProcessTreeGraph::new();
+    let (tx, mut rx) = mpsc::channel(16);
+
+    for record in [
+        raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(300, 100, r"C:\Synthetic\powershell.exe"),
+        ),
+        raw(GUID_KERNEL_FILE, 16, 1, 300, file_write()),
+        raw(
+            GUID_TCPIP,
+            1002,
+            0,
+            300,
+            tcp_connect(0x55, &ipv4([198, 51, 100, 20], 443)),
+        ),
+        raw(GUID_DNS_CLIENT, 3006, 0, 300, dns_query("bridge.test")),
+        raw(
+            GUID_POWERSHELL,
+            4104,
+            1,
+            300,
+            powershell_4104("Write-Output bridge"),
+        ),
+    ] {
+        assert_eq!(producer.try_submit(record), Submit::Queued);
+    }
+    drop(producer);
+
+    let report = worker.run(&tree, &tx).await.unwrap();
+    drop(tx);
+    assert_eq!(report.dispatch.decoded, 5);
+    assert_eq!(report.intake.forwarded, 5);
+
+    let vault = std::env::temp_dir().join(format!("403-bridge-{}", Uuid::new_v4().simple()));
+    let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+    runtime
+        .store
+        .ensure_learning_mode_started(Utc::now())
+        .unwrap();
+
+    let mut seen = Vec::new();
+    while let Some(event) = rx.recv().await {
+        let (parent_image_name, mutation_count_3s, avg_entropy_3s) = tree.with_graph_mut(|graph| {
+            graph.guardrail_context(event.process.pid, event.process.ppid, event.timestamp_utc)
+        });
+        process_event(
+            &mut runtime,
+            &event,
+            PipelineObservation {
+                parent_image_name,
+                mutation_count_3s,
+                avg_entropy_3s,
+                opened_lsass_handle: false,
+                now: event.timestamp_utc,
+            },
+        )
+        .unwrap();
+        seen.push(event.event_type);
+    }
+    assert_eq!(
+        seen,
+        [
+            EventType::ProcessStart,
+            EventType::FileWriteBurst,
+            EventType::NetworkConnect,
+            EventType::DnsQuery,
+            EventType::PowershellScriptBlock,
+        ]
+    );
+    let _ = std::fs::remove_dir_all(vault);
+}
+
+#[tokio::test]
+async fn saturated_intake_counts_drops_and_keeps_accepted_order() {
+    let (producer, worker, stats) = bridge::channel(2);
+    let tree = SharedProcessTreeGraph::new();
+    let (tx, mut rx) = mpsc::channel(8);
+    assert_eq!(
+        producer.try_submit(raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(41, 1, r"C:\Synthetic\a.exe"),
+        )),
+        Submit::Queued
+    );
+    assert_eq!(
+        producer.try_submit(raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(42, 1, r"C:\Synthetic\b.exe"),
+        )),
+        Submit::Queued
+    );
+    assert_eq!(
+        producer.try_submit(raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(43, 1, r"C:\Synthetic\c.exe"),
+        )),
+        Submit::Full
+    );
+    drop(producer);
+    let report = worker.run(&tree, &tx).await.unwrap();
+    drop(tx);
+    assert_eq!(rx.recv().await.unwrap().process.pid, 41);
+    assert_eq!(rx.recv().await.unwrap().process.pid, 42);
+    assert!(rx.recv().await.is_none());
+    assert_eq!(report.intake.dropped_full, 1);
+    assert_eq!(stats.snapshot().queued, 2);
+    assert!(tree.with_graph(|graph| graph.get(43).is_none()));
+}

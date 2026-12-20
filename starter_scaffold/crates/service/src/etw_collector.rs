@@ -1,20 +1,25 @@
-//! Process lifecycle normalization shared by the offline replay and a future
-//! Windows provider. No platform produces live events in this build.
+//! Process lifecycle normalization, five-provider dispatch, and the bounded
+//! intake bridge. Windows builds also compile the live `ferrisetw` session.
 
 #[cfg(any(windows, test))]
 pub mod authenticode;
+pub mod bridge;
 pub mod dispatch;
 pub mod dns_client;
 pub mod ingress;
 pub mod kernel_file;
 pub mod kernel_process;
+#[cfg(windows)]
+pub mod live_windows;
 pub mod packed;
 pub mod powershell;
 pub mod session;
 pub mod tcpip;
 
 use crate::{ingest_event, BaselineStore, SharedProcessTreeGraph};
-use anyhow::{bail, ensure, Result};
+#[cfg(not(windows))]
+use anyhow::bail;
+use anyhow::{ensure, Result};
 use chrono::{DateTime, Duration, Utc};
 use common::{EventType, ProcessInfo, TelemetryEvent};
 use std::sync::Arc;
@@ -29,8 +34,7 @@ pub const GUID_DNS_CLIENT: &str = "1C95126E-7EEA-49A9-A3FE-A378B03DDB4D";
 pub const GUID_POWERSHELL: &str = "A0C1853B-5C40-4B15-8766-3CF1C58F985A";
 
 /// One provider the master spec (§3) requires the telemetry daemon to
-/// consume. The registry is descriptive only: listing a provider here does
-/// not subscribe to it, and `require_live_collector` still gates startup.
+/// consume. Windows live collection subscribes to exactly this set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Provider {
     pub name: &'static str,
@@ -43,8 +47,8 @@ impl Provider {
     }
 }
 
-/// All five providers named in master spec §3, in spec order. A future
-/// Windows adapter enables exactly this set — no more, no fewer.
+/// All five providers named in master spec §3, in spec order. The Windows
+/// adapter enables exactly this set — no more, no fewer.
 pub const PROVIDERS: [Provider; 5] = [
     Provider {
         name: "Microsoft-Windows-Kernel-Process",
@@ -80,16 +84,32 @@ pub fn provider_by_name(name: &str) -> Option<&'static Provider> {
 }
 
 /// Check before opening the persistent baseline or starting IPC. A fixture
-/// must never look like a successful native subscription.
+/// must never look like a successful native subscription. Linux builds stay
+/// fail-closed; Windows builds may open the live five-provider session.
 pub fn require_live_collector() -> Result<()> {
-    bail!("Live ETW collection is unavailable in this build. Use --self-test for isolated synthetic replay.")
+    #[cfg(windows)]
+    {
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        bail!("Live ETW collection is unavailable in this build. Use --self-test for isolated synthetic replay.")
+    }
 }
 
 pub async fn start_etw_pipeline(
-    _tree: Arc<SharedProcessTreeGraph>,
-    _tx: mpsc::Sender<TelemetryEvent>,
+    tree: Arc<SharedProcessTreeGraph>,
+    tx: mpsc::Sender<TelemetryEvent>,
 ) -> Result<()> {
-    require_live_collector()
+    #[cfg(windows)]
+    {
+        live_windows::run(tree, tx).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (tree, tx);
+        require_live_collector()
+    }
 }
 
 /// The decoder must supply the original creation time on exit. Resolving it
@@ -362,6 +382,7 @@ mod tests {
         assert_eq!(provider_by_name("Microsoft-Windows-Kernel-Process "), None);
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn unavailable_source_never_injects_an_event() {
         let tree = Arc::new(SharedProcessTreeGraph::new());

@@ -73,6 +73,9 @@ pub struct Context<'a> {
     pub sample: Option<&'a [u8]>,
 }
 
+/// Alias used by the live intake bridge. Decoding stays on [`Dispatcher`].
+pub type Router = Dispatcher;
+
 #[derive(Default)]
 pub struct Dispatcher {
     counts: Counts,
