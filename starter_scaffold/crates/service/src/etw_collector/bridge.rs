@@ -2,9 +2,10 @@
 //! decoder worker. Callbacks never wait on the process-tree lock or the
 //! downstream telemetry channel.
 
+use super::dispatch::Error as DispatchError;
 use super::dispatch::{Context, Counts as DispatchCounts, Decoded, ProcessRecord, Router};
 use super::packed::MAX_RECORD_BYTES;
-use crate::SharedProcessTreeGraph;
+use crate::{ProcessTreeGraph, SharedProcessTreeGraph};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use common::{ProcessInfo, TelemetryEvent};
@@ -175,8 +176,10 @@ impl Worker {
                 record.version,
                 &record.user_data,
             ) {
-                let (process, timestamp) = resolve_context(tree, &record, &decoded);
+                // Resolve and apply against the same process lifetime. Release
+                // the lock before awaiting the downstream telemetry queue.
                 let normalized = tree.with_graph_mut(|graph| {
+                    let (process, timestamp) = resolve_context(graph, &record, &decoded)?;
                     dispatcher.normalize(
                         graph,
                         decoded,
@@ -234,32 +237,28 @@ fn image_name(path: &str) -> String {
         .to_owned()
 }
 
-fn process_from_graph(tree: &SharedProcessTreeGraph, pid: u32) -> ProcessInfo {
-    tree.with_graph(|graph| {
-        graph.get(pid).map_or_else(
-            || stub_process(pid),
-            |node| ProcessInfo {
-                pid: node.pid,
-                ppid: node.parent_pid,
-                image_name: node.image_name.clone(),
-                image_path: node.image_path.clone(),
-                command_line: node.command_line.clone(),
-                sha256: None,
-                is_signed: false,
-                signer_name: None,
-                integrity_level: None,
-                lineage: Vec::new(),
-            },
-        )
-    })
+fn process_from_graph(graph: &ProcessTreeGraph, pid: u32) -> ProcessInfo {
+    graph
+        .get(pid)
+        .map_or_else(|| stub_process(pid), process_from_node)
+}
+
+fn process_from_node(node: &crate::process_tree::ProcessNode) -> ProcessInfo {
+    ProcessInfo {
+        ppid: node.parent_pid,
+        image_name: node.image_name.clone(),
+        image_path: node.image_path.clone(),
+        command_line: node.command_line.clone(),
+        ..stub_process(node.pid)
+    }
 }
 
 fn resolve_context(
-    tree: &SharedProcessTreeGraph,
+    graph: &ProcessTreeGraph,
     record: &RawRecord,
     decoded: &Decoded,
-) -> (ProcessInfo, DateTime<Utc>) {
-    match decoded {
+) -> Result<(ProcessInfo, DateTime<Utc>), DispatchError> {
+    Ok(match decoded {
         Decoded::Process(ProcessRecord::Start {
             pid,
             parent_pid,
@@ -281,16 +280,30 @@ fn resolve_context(
             *created,
         ),
         Decoded::Process(ProcessRecord::Stop { pid, exit, .. }) => {
-            (process_from_graph(tree, *pid), *exit)
+            (process_from_graph(graph, *pid), *exit)
         }
-        Decoded::Tcp(super::tcpip::Record::Connect { pid: Some(pid), .. }) => {
-            (process_from_graph(tree, *pid), record.timestamp)
-        }
-        _ => (
-            process_from_graph(tree, record.process_id),
+        // Completion payloads identify the owner even if the callback
+        // header names a different process. Dispatcher validates the flow.
+        Decoded::Tcp(
+            super::tcpip::Record::Connect { pid: Some(pid), .. }
+            | super::tcpip::Record::Disconnect { pid, .. },
+        ) => (process_from_graph(graph, *pid), record.timestamp),
+        // Keep TCP requests on the dispatcher path so even an unresolved
+        // new request invalidates any previous mapping for its TCB.
+        Decoded::Tcp(_) => (
+            process_from_graph(graph, record.process_id),
             record.timestamp,
         ),
-    }
+        Decoded::File(_) | Decoded::Dns(_) | Decoded::Powershell(_) => {
+            let node = graph
+                .get(record.process_id)
+                .ok_or(DispatchError::Unresolved)?;
+            if !node.active_at(record.timestamp) {
+                return Err(DispatchError::Mismatch);
+            }
+            (process_from_node(node), record.timestamp)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -383,6 +396,155 @@ mod tests {
             timestamp: at(),
             user_data,
         }
+    }
+
+    #[tokio::test]
+    async fn header_events_require_a_known_lifetime_at_event_time() {
+        let (producer, worker, _) = channel(16);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut stop = 200u32.to_le_bytes().to_vec();
+        stop.extend(TIME.to_le_bytes());
+        stop.extend((TIME + 10).to_le_bytes());
+        stop.extend([0; 29]);
+        let mut stale = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+        stale.timestamp -= chrono::Duration::seconds(1);
+        let mut late = raw(
+            GUID_POWERSHELL,
+            4104,
+            1,
+            200,
+            powershell_4104("Write-Output 'test'"),
+        );
+        late.timestamp += chrono::Duration::seconds(1);
+        for record in [
+            raw(GUID_DNS_CLIENT, 3006, 0, 200, dns_query("unknown.test")),
+            raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(200, 100, r"C:\Synthetic\demo.exe"),
+            ),
+            stale,
+            raw(GUID_KERNEL_FILE, 16, 1, 200, file_write()),
+            raw(GUID_KERNEL_PROCESS, 2, 0, 4, stop),
+            late,
+            // Delayed delivery is valid if the event occurred during the lifetime.
+            raw(GUID_DNS_CLIENT, 3006, 0, 200, dns_query("valid.test")),
+        ] {
+            assert_eq!(producer.try_submit(record), Submit::Queued);
+        }
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        assert_eq!(report.intake.normalize_failed, 3);
+        assert_eq!(report.intake.forwarded, 4);
+        for kind in [
+            EventType::ProcessStart,
+            EventType::FileWriteBurst,
+            EventType::ProcessStop,
+            EventType::DnsQuery,
+        ] {
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event.event_type, kind);
+            assert_eq!(event.process.image_name, "demo.exe");
+        }
+        assert_eq!(
+            tree.with_graph_mut(|g| g.metrics(200, at()).files_modified_count),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_write_does_not_follow_a_reused_pid() {
+        let (producer, worker, _) = channel(8);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut replacement = kernel_start(200, 100, r"C:\Synthetic\new.exe");
+        replacement[4..12].copy_from_slice(&(TIME + 10_000_000).to_le_bytes());
+        let delayed = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+        let mut current = delayed.clone();
+        current.timestamp += chrono::Duration::seconds(2);
+        for record in [
+            raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(200, 100, r"C:\Synthetic\old.exe"),
+            ),
+            raw(GUID_KERNEL_PROCESS, 1, 0, 4, replacement),
+            delayed,
+            current,
+        ] {
+            assert_eq!(producer.try_submit(record), Submit::Queued);
+        }
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        assert_eq!(report.intake.normalize_failed, 1);
+        assert_eq!(report.intake.forwarded, 3);
+        for name in ["old.exe", "new.exe"] {
+            let start = rx.try_recv().unwrap();
+            assert_eq!(start.event_type, EventType::ProcessStart);
+            assert_eq!(start.process.image_name, name);
+        }
+        let write = rx.try_recv().unwrap();
+        assert_eq!(write.event_type, EventType::FileWriteBurst);
+        assert_eq!(write.process.image_name, "new.exe");
+        assert_eq!(write.metrics_window_60s.unwrap().files_modified_count, 1);
+    }
+
+    #[tokio::test]
+    async fn completion_owner_comes_from_payload_and_disconnect_retires_sends() {
+        let (producer, worker, _) = channel(16);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut completion = Vec::new();
+        for addr in [ipv4([10, 0, 0, 2], 50000), ipv4([203, 0, 113, 10], 443)] {
+            completion.extend((addr.len() as u32).to_le_bytes());
+            completion.extend(addr);
+        }
+        completion.extend(0u32.to_le_bytes());
+        completion.extend(200u32.to_le_bytes());
+        completion.extend(0u32.to_le_bytes());
+        completion.extend(9u64.to_le_bytes());
+        let mut send = 9u64.to_le_bytes().to_vec();
+        send.extend([0; 12]);
+        send.extend(42u32.to_le_bytes());
+        send.extend([0; 32]);
+        for record in [
+            raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(200, 100, r"C:\Synthetic\demo.exe"),
+            ),
+            raw(GUID_TCPIP, 1033, 0, 4, completion.clone()),
+            raw(GUID_TCPIP, 1073, 0, 200, send.clone()),
+            raw(GUID_TCPIP, 1043, 0, 4, completion),
+            raw(GUID_TCPIP, 1073, 0, 200, send),
+        ] {
+            assert_eq!(producer.try_submit(record), Submit::Queued);
+        }
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        assert_eq!(report.intake.forwarded, 4);
+        assert_eq!(report.intake.normalize_failed, 1);
+        for kind in [
+            EventType::ProcessStart,
+            EventType::NetworkConnect,
+            EventType::NetworkConnect,
+            EventType::NetworkDisconnect,
+        ] {
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event.event_type, kind);
+            assert_eq!(event.process.pid, 200);
+        }
+        assert_eq!(
+            tree.with_graph_mut(|g| g.metrics(200, at()).outbound_bytes_total),
+            42
+        );
     }
 
     #[tokio::test]
