@@ -128,7 +128,18 @@ pub async fn forward_lifecycle(
     tx: &mpsc::Sender<TelemetryEvent>,
     kind: Lifecycle,
     at: DateTime<Utc>,
+    process: ProcessInfo,
+) -> Result<bool> {
+    forward_lifecycle_inner(tree, tx, kind, at, process, None).await
+}
+
+async fn forward_lifecycle_inner(
+    tree: &SharedProcessTreeGraph,
+    tx: &mpsc::Sender<TelemetryEvent>,
+    kind: Lifecycle,
+    at: DateTime<Utc>,
     mut process: ProcessInfo,
+    pin: Option<kernel_process::PinnedStart>,
 ) -> Result<bool> {
     let slot = tx
         .reserve()
@@ -153,6 +164,9 @@ pub async fn forward_lifecycle(
                     None,
                     at,
                 );
+                if process.is_signed && pin.is_some_and(|proof| proof.matches(pid, at)) {
+                    graph.mark_pinned_start(pid, at);
+                }
                 EventType::ProcessStart
             }
             Lifecycle::Stop { started_at } => {
