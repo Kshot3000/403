@@ -79,10 +79,10 @@ pub type Router = Dispatcher;
 #[derive(Default)]
 pub struct Dispatcher {
     counts: Counts,
-    // One exit per PID, independent of graph pruning. No image paths or
+    // One start rejection cutoff per PID, independent of graph pruning. No image paths or
     // command lines are retained for stop-before-start delivery.
-    last_exit: HashMap<u32, DateTime<Utc>>,
-    exits_by_time: BTreeSet<(DateTime<Utc>, u32)>,
+    blocked_through: HashMap<u32, DateTime<Utc>>,
+    cutoffs_by_time: BTreeSet<(DateTime<Utc>, u32)>,
     connections: HashMap<u64, Connection>,
     by_time: BTreeSet<(DateTime<Utc>, u64)>,
     evictions: u64,
@@ -221,7 +221,7 @@ impl Dispatcher {
             return Err(Error::Mismatch);
         }
         let Some(node) = graph.get(pid) else {
-            self.remember_exit(pid, exit);
+            self.block_through(pid, exit);
             return Err(Error::Unresolved);
         };
         if created < node.started_at {
@@ -235,29 +235,48 @@ impl Dispatcher {
                 return Err(Error::Mismatch);
             }
             graph.forget_process(pid);
-            self.remember_exit(pid, exit);
+            self.block_through(pid, exit);
             return Err(Error::Unresolved);
         }
         if node.stopped_at.is_some() {
             return Err(Error::Mismatch);
         }
-        self.remember_exit(pid, exit);
+        self.block_through(pid, exit);
         graph.record_process_stop(pid, exit);
         Ok(())
     }
 
-    fn remember_exit(&mut self, pid: u32, exit: DateTime<Utc>) {
-        if let Some(&previous) = self.last_exit.get(&pid) {
-            if previous >= exit {
+    /// A validated but dropped start invalidates an older owner. Do not
+    /// create a node or infer an exit. Leave the exact start eligible for
+    /// subsequent full delivery, even after delayed older records arrive.
+    pub(super) fn apply_start_hint(
+        &mut self,
+        graph: &mut ProcessTreeGraph,
+        pid: u32,
+        created: DateTime<Utc>,
+    ) {
+        if let Some(node) = graph.get(pid) {
+            if created <= node.started_at || node.stopped_at.is_some_and(|end| created <= end) {
                 return;
             }
-            self.exits_by_time.remove(&(previous, pid));
+            graph.forget_process(pid);
         }
-        self.last_exit.insert(pid, exit);
-        self.exits_by_time.insert((exit, pid));
-        if self.last_exit.len() > MAX_TRACKED {
-            if let Some((_, oldest)) = self.exits_by_time.pop_first() {
-                self.last_exit.remove(&oldest);
+        // Parsed FILETIMEs are restricted to the Unix epoch or later.
+        self.block_through(pid, created - chrono::Duration::nanoseconds(1));
+    }
+
+    fn block_through(&mut self, pid: u32, cutoff: DateTime<Utc>) {
+        if let Some(&previous) = self.blocked_through.get(&pid) {
+            if previous >= cutoff {
+                return;
+            }
+            self.cutoffs_by_time.remove(&(previous, pid));
+        }
+        self.blocked_through.insert(pid, cutoff);
+        self.cutoffs_by_time.insert((cutoff, pid));
+        if self.blocked_through.len() > MAX_TRACKED {
+            if let Some((_, oldest)) = self.cutoffs_by_time.pop_first() {
+                self.blocked_through.remove(&oldest);
             }
         }
     }
@@ -391,9 +410,9 @@ impl Dispatcher {
                 // must not resurrect an exited PID or borrow newer lineage.
                 if pid != process.pid
                     || self
-                        .last_exit
+                        .blocked_through
                         .get(&pid)
-                        .is_some_and(|exit| created <= *exit)
+                        .is_some_and(|cutoff| created <= *cutoff)
                     || graph.get(pid).is_some_and(|node| {
                         created <= node.started_at
                             || node.stopped_at.is_some_and(|exit| created < exit)
@@ -936,15 +955,15 @@ mod tests {
     fn recent_exits_are_bounded_and_never_move_backwards() {
         let mut d = Dispatcher::new();
         for pid in 1..=MAX_TRACKED as u32 + 1 {
-            d.remember_exit(pid, context(pid, i64::from(pid)).timestamp);
+            d.block_through(pid, context(pid, i64::from(pid)).timestamp);
         }
-        assert!(!d.last_exit.contains_key(&1));
-        d.remember_exit(2, context(2, 8000).timestamp);
-        d.remember_exit(2, context(2, 1).timestamp);
-        assert_eq!(d.last_exit[&2], context(2, 8000).timestamp);
-        assert_eq!(d.last_exit.len(), MAX_TRACKED);
-        assert_eq!(d.exits_by_time.len(), MAX_TRACKED);
-        assert_eq!(d.exits_by_time.first().unwrap().1, 3);
+        assert!(!d.blocked_through.contains_key(&1));
+        d.block_through(2, context(2, 8000).timestamp);
+        d.block_through(2, context(2, 1).timestamp);
+        assert_eq!(d.blocked_through[&2], context(2, 8000).timestamp);
+        assert_eq!(d.blocked_through.len(), MAX_TRACKED);
+        assert_eq!(d.cutoffs_by_time.len(), MAX_TRACKED);
+        assert_eq!(d.cutoffs_by_time.first().unwrap().1, 3);
     }
 
     #[test]
