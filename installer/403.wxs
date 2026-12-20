@@ -7,6 +7,10 @@
     Pipe     \\.\pipe\403Ipc
     Vault    C:\ProgramData\403\Vault  SDDL D:P(A;;FA;;;SY)
     Firewall 403-Block-<PID>
+
+  Upgrade keeps ProgramData (vault, models, baseline data).
+  Uninstall stops 403.exe, removes 403-Block-* firewall rules, and
+  leaves the SYSTEM-only vault in place as evidence.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
@@ -17,11 +21,35 @@
            Scope="perMachine"
            Compressed="yes">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of 403 is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="no"
+                  Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of 403 is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <!-- Close the tray UI before files are replaced or removed. -->
+    <util:CloseApplication Id="Close403Desktop"
+                           Target="403.exe"
+                           CloseMessage="yes"
+                           TerminateProcess="5"
+                           Timeout="8" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="403">
+        <Component Id="InstallFolderAcl" Guid="1a2b3c4d-4030-4e11-8a01-403040304039" Bitness="always64">
+          <!-- Users can launch 403.exe; only SYSTEM and Administrators can replace binaries. -->
+          <CreateFolder>
+            <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+            <util:PermissionEx User="Administrators" GenericAll="yes" />
+            <util:PermissionEx User="Users" GenericRead="yes" GenericExecute="yes" />
+          </CreateFolder>
+          <RegistryValue Root="HKLM"
+                         Key="Software\Kshot\403"
+                         Name="InstallDir"
+                         Type="string"
+                         Value="[INSTALLFOLDER]"
+                         KeyPath="yes" />
+        </Component>
+
         <Component Id="ServiceBinary" Guid="1a2b3c4d-4030-4e11-8a01-403040304031" Bitness="always64">
           <File Id="ServiceExe"
                 Source="..\starter_scaffold\target\release\403d.exe"
@@ -54,6 +82,12 @@
                 Source="..\ui\desktop\src-tauri\target\release\403.exe"
                 KeyPath="yes" />
         </Component>
+
+        <Component Id="UninstallCleanupScript" Guid="1a2b3c4d-4030-4e11-8a01-40304030403a" Bitness="always64">
+          <File Id="UninstallCleanupPs1"
+                Source="Invoke-403UninstallCleanup.ps1"
+                KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -66,7 +100,8 @@
                     Target="[INSTALLFOLDER]403.exe"
                     WorkingDirectory="INSTALLFOLDER" />
           <RemoveFolder Id="RemoveAppProgramMenu" On="uninstall" />
-          <RegistryValue Root="HKCU"
+          <!-- perMachine install: HKLM keypath so every interactive user keeps the shortcut. -->
+          <RegistryValue Root="HKLM"
                          Key="Software\Kshot\403"
                          Name="StartMenu"
                          Type="integer"
@@ -78,8 +113,12 @@
 
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="DataRoot" Name="403">
-        <Component Id="DataRootDir" Guid="1a2b3c4d-4030-4e11-8a01-403040304034">
-          <CreateFolder />
+        <Component Id="DataRootDir" Guid="1a2b3c4d-4030-4e11-8a01-403040304034" Permanent="yes" NeverOverwrite="yes">
+          <CreateFolder>
+            <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+            <util:PermissionEx User="Administrators" GenericAll="yes" />
+            <util:PermissionEx User="Users" GenericRead="yes" GenericExecute="yes" />
+          </CreateFolder>
           <RegistryValue Root="HKLM"
                          Key="Software\Kshot\403"
                          Name="DataRoot"
@@ -88,7 +127,7 @@
                          KeyPath="yes" />
         </Component>
         <Directory Id="VaultDir" Name="Vault">
-          <Component Id="VaultFolder" Guid="1a2b3c4d-4030-4e11-8a01-403040304035">
+          <Component Id="VaultFolder" Guid="1a2b3c4d-4030-4e11-8a01-403040304035" Permanent="yes" NeverOverwrite="yes">
             <CreateFolder>
               <!-- SYSTEM-only protected DACL. Matches containment vault SDDL D:P(A;;FA;;;SY). -->
               <util:PermissionEx User="SYSTEM" GenericAll="yes" />
@@ -102,8 +141,12 @@
           </Component>
         </Directory>
         <Directory Id="ModelsDir" Name="models">
-          <Component Id="ModelsFolder" Guid="1a2b3c4d-4030-4e11-8a01-403040304036">
-            <CreateFolder />
+          <Component Id="ModelsFolder" Guid="1a2b3c4d-4030-4e11-8a01-403040304036" Permanent="yes" NeverOverwrite="yes">
+            <CreateFolder>
+              <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+              <util:PermissionEx User="Administrators" GenericAll="yes" />
+              <util:PermissionEx User="Users" GenericRead="yes" GenericExecute="yes" />
+            </CreateFolder>
             <RegistryValue Root="HKLM"
                            Key="Software\Kshot\403"
                            Name="ModelsDir"
@@ -113,8 +156,12 @@
           </Component>
         </Directory>
         <Directory Id="DataDir" Name="data">
-          <Component Id="AppDataFolder" Guid="1a2b3c4d-4030-4e11-8a01-403040304037">
-            <CreateFolder />
+          <Component Id="AppDataFolder" Guid="1a2b3c4d-4030-4e11-8a01-403040304037" Permanent="yes" NeverOverwrite="yes">
+            <CreateFolder>
+              <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+              <util:PermissionEx User="Administrators" GenericAll="yes" />
+              <util:PermissionEx User="Users" GenericRead="yes" GenericExecute="yes" />
+            </CreateFolder>
             <RegistryValue Root="HKLM"
                            Key="Software\Kshot\403"
                            Name="AppData"
@@ -136,9 +183,28 @@
                      KeyPath="yes" />
     </Component>
 
+    <!--
+      Immediate uninstall cleanup. perMachine MSI runs elevated, so properties
+      resolve and firewall changes are allowed. UPGRADINGPRODUCTCODE is set
+      while a MajorUpgrade removes the old product, so active 403-Block-*
+      rules survive an upgrade.
+    -->
+    <CustomAction Id="UninstallCleanup"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Invoke-403UninstallCleanup.ps1&quot;"
+                  Execute="immediate"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="UninstallCleanup"
+              Before="StopServices"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
     <Feature Id="Main" Title="403" Level="1">
+      <ComponentRef Id="InstallFolderAcl" />
       <ComponentRef Id="ServiceBinary" />
       <ComponentRef Id="DesktopBinary" />
+      <ComponentRef Id="UninstallCleanupScript" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="DataRootDir" />
       <ComponentRef Id="VaultFolder" />

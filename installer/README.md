@@ -20,7 +20,7 @@ Canonical identifiers used by `403.wxs` and the verification scripts:
 python3 installer/tests/test_installer.py
 ```
 
-These tests check XML validity, required identifiers, SYSTEM DACL / SDDL markers, and script hygiene (no download cradles, no remote URLs). They do **not** produce an MSI.
+These tests check XML validity, required identifiers, SYSTEM DACL / SDDL markers, install-folder ACLs, MajorUpgrade / uninstall cleanup hooks, vault preservation, and script hygiene (no download cradles, no remote URLs). They do **not** produce an MSI.
 
 ## Windows 10/11 verification (required hardware)
 
@@ -30,15 +30,20 @@ On a clean Windows 10/11 machine with WiX v4, Rust, and Node already installed:
 .\installer\Build-403Installer.ps1
 msiexec /i .\installer\out\403.msi
 .\installer\Verify-403Install.ps1 -LaunchUi
+msiexec /x .\installer\out\403.msi
+.\installer\Verify-403Uninstall.ps1
 ```
+
+Upgrade (`msiexec /i` over an older 403 MSI) must keep `C:\ProgramData\403\Vault\`, models, and baseline data, and must not drop active `403-Block-<PID>` firewall rules. Full uninstall stops `403.exe`, removes `403-Block-*` rules, unregisters `403Service`, and leaves the SYSTEM-only vault in place.
 
 Still needs Windows hardware:
 
-- `wix build` and MSI install / uninstall
+- `wix build` and MSI install / upgrade / uninstall
 - SCM registration of `403Service` as `LocalSystem` with failure recovery
-- Live NTFS DACL on `C:\ProgramData\403\Vault\`
+- Live NTFS DACLs on the install folder, `C:\ProgramData\403\`, and `C:\ProgramData\403\Vault\`
 - Live `\\.\pipe\403Ipc` SDDL and client connect
 - `403.exe` launch, Start Menu shortcut, tray autostart
+- Uninstall cleanup of `403-Block-*` firewall rules
 - WebView2 RAM budget: `< 80 MB` active, `< 15 MB` minimized to tray
 
 The Linux VM cannot install a Windows service, apply NTFS DACLs, or host WebView2.
