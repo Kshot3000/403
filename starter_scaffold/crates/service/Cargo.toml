@@ -41,6 +41,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 windows-sys = { version = "0.61.2", features = ["Win32_Security_WinTrust", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 jsonschema.workspace = true
 
 [features]
