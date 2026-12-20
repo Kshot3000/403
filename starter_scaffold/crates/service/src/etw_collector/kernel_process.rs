@@ -253,6 +253,16 @@ fn parse(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Parsed<'_>
     })
 }
 
+/// Only the handle-bound verifier can construct this admission token.
+/// It travels with the checked record, never through the wire schema.
+pub(super) struct PinnedStart(Instance);
+
+impl PinnedStart {
+    pub(super) fn matches(&self, pid: u32, created: DateTime<Utc>) -> bool {
+        self.0.pid == pid && self.0.created == created
+    }
+}
+
 /// Result supplied by an offline verifier. A lookup error, an unsupported
 /// signature format or a missing catalog check is not evidence of absence.
 #[derive(Clone, Copy)]
@@ -310,7 +320,7 @@ impl ProcessPairs {
         if instance != evidence.instance || image_path != evidence.image_path {
             return Err(Error::Mismatch);
         }
-        self.admit_start(instance, parent_pid, image_path, evidence.signature)
+        self.admit_start(instance, parent_pid, image_path, evidence.signature, None)
     }
 
     fn admit_start(
@@ -319,6 +329,7 @@ impl ProcessPairs {
         parent_pid: u32,
         image_path: String,
         signature: Signature,
+        pin: Option<PinnedStart>,
     ) -> Result<Submit, Error> {
         let is_signed = match signature {
             Signature::Verified => true,
@@ -359,9 +370,9 @@ impl ProcessPairs {
         if next_bytes > Self::MAX_STRING_BYTES {
             return Err(Error::Capacity);
         }
-        let outcome = self
-            .input
-            .submit(Lifecycle::Start, instance.created, process.clone());
+        let outcome =
+            self.input
+                .submit_inner(Lifecycle::Start, instance.created, process.clone(), pin);
         if outcome == Submit::Queued {
             self.active.insert(instance.pid, (instance, process));
             self.string_bytes = next_bytes;
