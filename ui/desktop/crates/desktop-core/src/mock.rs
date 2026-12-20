@@ -2,7 +2,8 @@
 
 use crate::protocol::{DesktopRequest, DesktopResponse, IncidentRecord, ModelStatus};
 use common::{
-    is_protected_os_pid, AlertRecord, ContainmentAction, QuarantineRecord, FIREWALL_RULE_PREFIX,
+    is_protected_os_pid, AlertRecord, ContainmentAction, ContainmentLedgerRecord,
+    ContainmentLedgerStatus, IpcRollbackError, QuarantineRecord, FIREWALL_RULE_PREFIX,
     QUARANTINE_VAULT_DIR, SERVICE_NAME,
 };
 
@@ -14,6 +15,7 @@ pub struct MockService {
     pub learning_remaining_secs: u64,
     pub incidents: Vec<IncidentRecord>,
     pub quarantine: Vec<QuarantineRecord>,
+    pub containment_actions: Vec<ContainmentLedgerRecord>,
     pub firewall_rules: Vec<String>,
     pub suspended_pids: Vec<u32>,
 }
@@ -113,6 +115,60 @@ impl MockService {
                 quarantined_at_utc: "2026-12-19T07:08:01Z".into(),
                 restored: false,
             }],
+            containment_actions: vec![
+                ledger_record(
+                    "act-suspend-4242",
+                    Some(1),
+                    "550e8400-e29b-41d4-a716-446655440001",
+                    ContainmentAction::SuspendProcessTree,
+                    Some(4242),
+                    None,
+                    Some(r"C:\Users\Public\locker.exe"),
+                    None,
+                    None,
+                    "2026-12-19T07:00:00Z",
+                    r#"{"kind":"suspended","pids":[4242],"root_pid":4242}"#,
+                ),
+                ledger_record(
+                    "act-fw-4242",
+                    Some(1),
+                    "550e8400-e29b-41d4-a716-446655440001",
+                    ContainmentAction::BlockOutboundIp,
+                    Some(4242),
+                    Some("203.0.113.10"),
+                    Some(r"C:\Users\Public\locker.exe"),
+                    None,
+                    Some(&format!("{FIREWALL_RULE_PREFIX}4242")),
+                    "2026-12-19T07:00:01Z",
+                    r#"{"kind":"firewall","rule_name":"403-Block-4242"}"#,
+                ),
+                ledger_record(
+                    "act-fw-5100",
+                    Some(2),
+                    "550e8400-e29b-41d4-a716-446655440002",
+                    ContainmentAction::BlockOutboundIp,
+                    Some(5100),
+                    Some("198.51.100.24"),
+                    Some(r"C:\Users\Public\powershell.exe"),
+                    None,
+                    Some(&format!("{FIREWALL_RULE_PREFIX}5100")),
+                    "2026-12-19T07:05:00Z",
+                    r#"{"kind":"firewall","rule_name":"403-Block-5100"}"#,
+                ),
+                ledger_record(
+                    "act-q-11",
+                    Some(3),
+                    "550e8400-e29b-41d4-a716-446655440003",
+                    ContainmentAction::QuarantineFile,
+                    Some(6200),
+                    None,
+                    Some(r"C:\Users\Public\dropper.exe"),
+                    Some("11"),
+                    None,
+                    "2026-12-19T07:08:01Z",
+                    r#"{"kind":"quarantine","vault_id":"11"}"#,
+                ),
+            ],
             firewall_rules: vec![
                 format!("{FIREWALL_RULE_PREFIX}4242"),
                 format!("{FIREWALL_RULE_PREFIX}5100"),
@@ -143,6 +199,26 @@ impl MockService {
             DesktopRequest::ListQuarantine => DesktopResponse::Quarantine {
                 entries: self.quarantine.clone(),
             },
+            DesktopRequest::ListContainmentActions { limit } => {
+                DesktopResponse::ContainmentActions {
+                    actions: self
+                        .containment_actions
+                        .iter()
+                        .take(limit.max(1) as usize)
+                        .cloned()
+                        .collect(),
+                }
+            }
+            DesktopRequest::RollbackContainment { action_id } => self.rollback(&action_id, None),
+            DesktopRequest::ResumeProcess { action_id } => {
+                self.rollback(&action_id, Some(ContainmentAction::SuspendProcessTree))
+            }
+            DesktopRequest::RemoveFirewallRule { action_id } => {
+                self.rollback(&action_id, Some(ContainmentAction::BlockOutboundIp))
+            }
+            DesktopRequest::RestoreQuarantine { action_id } => {
+                self.rollback(&action_id, Some(ContainmentAction::QuarantineFile))
+            }
             DesktopRequest::ListIncidents { limit } => DesktopResponse::Incidents {
                 incidents: self
                     .incidents
@@ -151,9 +227,6 @@ impl MockService {
                     .cloned()
                     .collect(),
             },
-            DesktopRequest::ResumeProcess { pid } => self.resume(pid),
-            DesktopRequest::RemoveFirewallRule { pid } => self.remove_rule(pid),
-            DesktopRequest::RestoreQuarantine { id } => self.restore(id),
             DesktopRequest::GetModelStatus => DesktopResponse::ModelStatus {
                 status: ModelStatus {
                     offline: true,
@@ -168,69 +241,141 @@ impl MockService {
         }
     }
 
-    fn resume(&mut self, pid: u32) -> DesktopResponse {
-        if is_protected_os_pid(pid) {
-            return DesktopResponse::Error {
-                message: format!("refusing to resume protected PID {pid}"),
-            };
-        }
-        if !self.suspended_pids.contains(&pid) {
-            return DesktopResponse::Error {
-                message: format!("PID {pid} is not suspended"),
-            };
-        }
-        self.suspended_pids.retain(|value| *value != pid);
-        for incident in &mut self.incidents {
-            if incident.alert.pid == Some(pid) {
-                incident.suspended = false;
-            }
-        }
-        DesktopResponse::Rollback {
-            action: "resume_process".into(),
-            detail: format!("resumed PID {pid}"),
-        }
-    }
-
-    fn remove_rule(&mut self, pid: u32) -> DesktopResponse {
-        let name = format!("{FIREWALL_RULE_PREFIX}{pid}");
-        if !self.firewall_rules.iter().any(|rule| rule == &name) {
-            return DesktopResponse::Error {
-                message: format!("firewall rule {name} is not present"),
-            };
-        }
-        self.firewall_rules.retain(|rule| rule != &name);
-        for incident in &mut self.incidents {
-            if incident.firewall_rule.as_deref() == Some(name.as_str()) {
-                incident.firewall_rule = None;
-            }
-        }
-        DesktopResponse::Rollback {
-            action: "remove_firewall_rule".into(),
-            detail: format!("removed {name}"),
-        }
-    }
-
-    fn restore(&mut self, id: i64) -> DesktopResponse {
-        let Some(entry) = self.quarantine.iter_mut().find(|entry| entry.id == id) else {
-            return DesktopResponse::Error {
-                message: format!("quarantine id {id} was not found"),
-            };
+    fn rollback(
+        &mut self,
+        action_id: &str,
+        expected: Option<ContainmentAction>,
+    ) -> DesktopResponse {
+        let Some(index) = self
+            .containment_actions
+            .iter()
+            .position(|action| action.action_id == action_id)
+        else {
+            return rejected(
+                action_id,
+                "unknown_action",
+                format!("unknown containment action id {action_id}"),
+            );
         };
-        if entry.restored {
-            return DesktopResponse::Error {
-                message: format!("quarantine id {id} is already restored"),
-            };
+
+        let record = self.containment_actions[index].clone();
+        if record.status == ContainmentLedgerStatus::RolledBack {
+            return rejected(
+                action_id,
+                "already_rolled_back",
+                format!("action {action_id} was already rolled back"),
+            );
         }
-        entry.restored = true;
-        let original = entry.original_path.clone();
-        for incident in &mut self.incidents {
-            if incident.quarantine_id == Some(id) {
-                incident.quarantine_id = None;
+        if let Some(expected) = expected {
+            if record.action_kind != expected {
+                return rejected(
+                    action_id,
+                    "kind_mismatch",
+                    format!(
+                        "action {action_id} is {:?}, expected {:?}",
+                        record.action_kind, expected
+                    ),
+                );
             }
         }
-        DesktopResponse::Rollback {
-            action: "restore_quarantine".into(),
-            detail: format!("restored {original} from {QUARANTINE_VAULT_DIR}"),
+
+        match record.action_kind {
+            ContainmentAction::SuspendProcessTree => {
+                if let Some(pid) = record.target_pid {
+                    if is_protected_os_pid(pid) {
+                        return rejected(
+                            action_id,
+                            "rollback_failed",
+                            format!("refusing to resume protected PID {pid}"),
+                        );
+                    }
+                    self.suspended_pids.retain(|value| *value != pid);
+                    for incident in &mut self.incidents {
+                        if incident.alert.pid == Some(pid) {
+                            incident.suspended = false;
+                        }
+                    }
+                }
+            }
+            ContainmentAction::BlockOutboundIp => {
+                if let Some(rule) = record.firewall_rule.clone() {
+                    self.firewall_rules.retain(|name| name != &rule);
+                    for incident in &mut self.incidents {
+                        if incident.firewall_rule.as_deref() == Some(rule.as_str()) {
+                            incident.firewall_rule = None;
+                        }
+                    }
+                }
+            }
+            ContainmentAction::QuarantineFile => {
+                if let Some(vault_id) = record.vault_id.as_deref() {
+                    if let Ok(id) = vault_id.parse::<i64>() {
+                        if let Some(entry) = self.quarantine.iter_mut().find(|entry| entry.id == id)
+                        {
+                            entry.restored = true;
+                        }
+                        for incident in &mut self.incidents {
+                            if incident.quarantine_id == Some(id) {
+                                incident.quarantine_id = None;
+                            }
+                        }
+                    }
+                }
+            }
+            ContainmentAction::LogOnly | ContainmentAction::PromptUser => {}
         }
+
+        let rolled_back = ContainmentLedgerRecord {
+            status: ContainmentLedgerStatus::RolledBack,
+            rollback_at_utc: Some("2026-12-19T07:10:00Z".into()),
+            rollback_error: None,
+            ..record
+        };
+        self.containment_actions[index] = rolled_back.clone();
+        DesktopResponse::ContainmentRolledBack {
+            action: rolled_back,
+        }
+    }
+}
+
+fn rejected(action_id: &str, code: &str, message: String) -> DesktopResponse {
+    DesktopResponse::RollbackRejected {
+        error: IpcRollbackError {
+            action_id: Some(action_id.to_string()),
+            code: code.to_string(),
+            message,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ledger_record(
+    action_id: &str,
+    alert_id: Option<i64>,
+    event_id: &str,
+    action_kind: ContainmentAction,
+    target_pid: Option<u32>,
+    target_ip: Option<&str>,
+    target_path: Option<&str>,
+    vault_id: Option<&str>,
+    firewall_rule: Option<&str>,
+    timestamp_utc: &str,
+    rollback_handle: &str,
+) -> ContainmentLedgerRecord {
+    ContainmentLedgerRecord {
+        action_id: action_id.into(),
+        alert_id,
+        event_id: event_id.into(),
+        action_kind,
+        target_pid,
+        target_ip: target_ip.map(ToString::to_string),
+        target_path: target_path.map(ToString::to_string),
+        vault_id: vault_id.map(ToString::to_string),
+        firewall_rule: firewall_rule.map(ToString::to_string),
+        timestamp_utc: timestamp_utc.into(),
+        status: ContainmentLedgerStatus::Active,
+        rollback_at_utc: None,
+        rollback_error: None,
+        rollback_handle: rollback_handle.into(),
     }
 }

@@ -2,7 +2,10 @@
 
 use crate::protocol::{IncidentRecord, ModelStatus};
 use crate::tray::{derive_tray_state, TrayState, WindowMode};
-use common::{QuarantineRecord, IPC_PIPE_NAME, QUARANTINE_VAULT_DIR, SERVICE_NAME, UI_BINARY};
+use common::{
+    ContainmentLedgerRecord, QuarantineRecord, IPC_PIPE_NAME, QUARANTINE_VAULT_DIR, SERVICE_NAME,
+    UI_BINARY,
+};
 use serde::{Deserialize, Serialize};
 
 /// One UI refresh payload.
@@ -23,6 +26,7 @@ pub struct DesktopSnapshot {
     pub ram_budget_mb: u32,
     pub incidents: Vec<IncidentRecord>,
     pub quarantine: Vec<QuarantineRecord>,
+    pub containment_actions: Vec<ContainmentLedgerRecord>,
     pub model: ModelStatus,
 }
 
@@ -44,20 +48,14 @@ impl DesktopSnapshot {
             ram_budget_mb: WindowMode::Visible.ram_budget_mb(),
             incidents: Vec::new(),
             quarantine: Vec::new(),
-            model: ModelStatus {
-                offline: true,
-                cloud_calls: false,
-                tier1_model: "tier1_classifier.onnx".into(),
-                tier1_loaded: false,
-                tier2_model: "Llama-3.2-3B-Instruct-Q4_K_M.gguf".into(),
-                tier2_loaded: false,
-                models_dir: r"C:\ProgramData\403\models".into(),
-            },
+            containment_actions: Vec::new(),
+            model: ModelStatus::offline_fallback(),
         }
     }
 
     pub fn refresh_tray(&mut self) {
-        self.tray_state = derive_tray_state(self.connected, &self.incidents);
+        self.tray_state =
+            derive_tray_state(self.connected, &self.incidents, &self.containment_actions);
         self.protection_label = self.tray_state.protection_label().into();
         self.ram_budget_mb = self.window_mode.ram_budget_mb();
     }

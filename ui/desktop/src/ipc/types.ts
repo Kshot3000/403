@@ -6,6 +6,15 @@ export type TrayState =
 
 export type WindowMode = "visible" | "hidden_to_tray";
 
+export type ContainmentActionKind =
+  | "log_only"
+  | "prompt_user"
+  | "suspend_process_tree"
+  | "block_outbound_ip"
+  | "quarantine_file";
+
+export type ContainmentLedgerStatus = "active" | "rolled_back";
+
 export interface AlertRecord {
   id: number;
   event_id: string;
@@ -39,6 +48,29 @@ export interface QuarantineRecord {
   restored: boolean;
 }
 
+export interface ContainmentLedgerRecord {
+  action_id: string;
+  alert_id: number | null;
+  event_id: string;
+  action_kind: ContainmentActionKind;
+  target_pid: number | null;
+  target_ip: string | null;
+  target_path: string | null;
+  vault_id: string | null;
+  firewall_rule: string | null;
+  timestamp_utc: string;
+  status: ContainmentLedgerStatus;
+  rollback_at_utc: string | null;
+  rollback_error: string | null;
+  rollback_handle: string;
+}
+
+export interface IpcRollbackError {
+  action_id: string | null;
+  code: string;
+  message: string;
+}
+
 export interface ModelStatus {
   offline: boolean;
   cloud_calls: boolean;
@@ -65,10 +97,12 @@ export interface DesktopSnapshot {
   ram_budget_mb: number;
   incidents: IncidentRecord[];
   quarantine: QuarantineRecord[];
+  containment_actions: ContainmentLedgerRecord[];
   model: ModelStatus;
 }
 
 export interface RollbackResult {
   detail: string;
+  action: ContainmentLedgerRecord;
   snapshot: DesktopSnapshot;
 }

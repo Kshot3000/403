@@ -5,9 +5,22 @@ import {
   removeFirewallRule,
   restoreQuarantine,
   resumeProcess,
+  rollbackContainment,
 } from "./ipc/bridge";
-import type { DesktopSnapshot } from "./ipc/types";
-import { formatRisk, pendingRollback } from "./state/alerts";
+import { formatRollbackBanner, RollbackRejectedError } from "./ipc/errors";
+import type {
+  ContainmentLedgerRecord,
+  DesktopSnapshot,
+  IpcRollbackError,
+} from "./ipc/types";
+import { formatRisk, pendingLedgerRollback } from "./state/alerts";
+import {
+  actionForQuarantine,
+  actionsForAlert,
+  ledgerTargetLabel,
+  rollbackCommandFor,
+  rollbackLabel,
+} from "./state/containment";
 import { restorableEntries, vaultLabel } from "./state/quarantine";
 
 type Tab = "dashboard" | "alerts" | "quarantine" | "settings";
@@ -16,6 +29,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("dashboard");
   const [snapshot, setSnapshot] = useState<DesktopSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [rollbackError, setRollbackError] = useState<IpcRollbackError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   async function refresh() {
@@ -41,9 +55,33 @@ export default function App() {
         setSnapshot(result as DesktopSnapshot);
       }
       setError(null);
+      setRollbackError(null);
     } catch (err) {
+      if (err instanceof RollbackRejectedError) {
+        setRollbackError(err.toIpcError());
+        setError(null);
+        return;
+      }
+      setRollbackError(null);
       setError(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  function rollbackAction(action: ContainmentLedgerRecord) {
+    const command = rollbackCommandFor(action);
+    if (command === "resume_process") {
+      return run(() => resumeProcess(action.action_id));
+    }
+    if (command === "remove_firewall_rule") {
+      return run(() => removeFirewallRule(action.action_id));
+    }
+    if (command === "restore_quarantine") {
+      return run(() => restoreQuarantine(action.action_id));
+    }
+    if (command === "rollback_containment") {
+      return run(() => rollbackContainment(action.action_id));
+    }
+    return Promise.resolve();
   }
 
   const pillClass = snapshot?.tray_state ?? "disconnected";
@@ -80,6 +118,11 @@ export default function App() {
         ))}
       </nav>
 
+      {rollbackError ? (
+        <p className="error" role="alert">
+          {formatRollbackBanner(rollbackError)}
+        </p>
+      ) : null}
       {error ? <p className="error">{error}</p> : null}
       {notice ? <p className="banner">{notice}</p> : null}
 
@@ -87,17 +130,12 @@ export default function App() {
         <Dashboard snapshot={snapshot} onTray={() => run(() => minimizeToTray())} />
       ) : null}
       {tab === "alerts" && snapshot ? (
-        <Alerts
-          snapshot={snapshot}
-          onResume={(pid) => run(() => resumeProcess(pid))}
-          onUnblock={(pid) => run(() => removeFirewallRule(pid))}
-          onRestore={(id) => run(() => restoreQuarantine(id))}
-        />
+        <Alerts snapshot={snapshot} onRollback={(action) => void rollbackAction(action)} />
       ) : null}
       {tab === "quarantine" && snapshot ? (
         <Quarantine
           snapshot={snapshot}
-          onRestore={(id) => run(() => restoreQuarantine(id))}
+          onRestore={(actionId) => run(() => restoreQuarantine(actionId))}
         />
       ) : null}
       {tab === "settings" && snapshot ? <Settings snapshot={snapshot} /> : null}
@@ -112,6 +150,7 @@ function Dashboard({
   snapshot: DesktopSnapshot;
   onTray: () => void;
 }) {
+  const active = snapshot.containment_actions.filter((action) => action.status === "active");
   return (
     <>
       <dl className="status-grid" aria-label="Service status">
@@ -142,6 +181,9 @@ function Dashboard({
           Protection stays on this PC. Tray state is {snapshot.tray_state.replaceAll("_", " ")}.
           Active budget {snapshot.ram_budget_mb} MB
           {snapshot.window_mode === "hidden_to_tray" ? " (tray)" : ""}.
+          {active.length > 0
+            ? ` ${active.length} containment action${active.length === 1 ? "" : "s"} can be rolled back.`
+            : ""}
         </p>
         <div className="actions">
           <button className="ghost" type="button" onClick={onTray}>
@@ -155,65 +197,87 @@ function Dashboard({
 
 function Alerts({
   snapshot,
-  onResume,
-  onUnblock,
-  onRestore,
+  onRollback,
 }: {
   snapshot: DesktopSnapshot;
-  onResume: (pid: number) => void;
-  onUnblock: (pid: number) => void;
-  onRestore: (id: number) => void;
+  onRollback: (action: ContainmentLedgerRecord) => void;
 }) {
   return (
-    <section className="panel">
-      <h2>Alerts and 1-click rollback</h2>
-      {snapshot.incidents.map((incident) => {
-        const action = pendingRollback(incident);
-        return (
-          <article className="incident" key={incident.alert.id}>
+    <>
+      <section className="panel">
+        <h2>Containment ledger</h2>
+        <p className="meta">
+          1-click rollback is keyed by ledger action_id on {snapshot.pipe_name}.
+        </p>
+        {snapshot.containment_actions.map((action) => (
+          <article className="ledger-row" key={action.action_id}>
             <header>
-              <strong>
-                {incident.alert.image_name ?? "unknown"} · PID {incident.alert.pid ?? "—"}
-              </strong>
-              <span>Tier 1 {formatRisk(incident.risk_score)}</span>
+              <strong>{action.action_id}</strong>
+              <span>{action.status.replaceAll("_", " ")}</span>
             </header>
-            <p>{incident.tier2_summary ?? incident.alert.summary}</p>
             <p className="meta">
-              Tier 2 verdict: {incident.tier2_verdict ?? "pending"} · {incident.alert.rule_id}
+              {action.action_kind.replaceAll("_", " ")} · {ledgerTargetLabel(action)}
             </p>
-            <div className="actions">
-              {action === "resume_process" && incident.alert.pid !== null ? (
+            <p className="meta">
+              Recorded {action.timestamp_utc}
+              {action.rollback_at_utc ? ` · rolled back ${action.rollback_at_utc}` : ""}
+            </p>
+            {rollbackCommandFor(action) ? (
+              <div className="actions">
                 <button
                   className="primary"
                   type="button"
-                  onClick={() => onResume(incident.alert.pid as number)}
+                  onClick={() => onRollback(action)}
                 >
-                  Resume process
+                  {rollbackLabel(action)}
                 </button>
-              ) : null}
-              {incident.firewall_rule && incident.alert.pid !== null ? (
-                <button
-                  className="ghost"
-                  type="button"
-                  onClick={() => onUnblock(incident.alert.pid as number)}
-                >
-                  Remove {incident.firewall_rule}
-                </button>
-              ) : null}
-              {incident.quarantine_id !== null ? (
-                <button
-                  className="ghost"
-                  type="button"
-                  onClick={() => onRestore(incident.quarantine_id as number)}
-                >
-                  Restore from vault
-                </button>
-              ) : null}
-            </div>
+              </div>
+            ) : null}
           </article>
-        );
-      })}
-    </section>
+        ))}
+      </section>
+      <section className="panel">
+        <h2>Alerts and 1-click rollback</h2>
+        {snapshot.incidents.map((incident) => {
+          const pending = pendingLedgerRollback(incident, snapshot.containment_actions);
+          const related = actionsForAlert(snapshot.containment_actions, incident.alert.id);
+          return (
+            <article className="incident" key={incident.alert.id}>
+              <header>
+                <strong>
+                  {incident.alert.image_name ?? "unknown"} · PID {incident.alert.pid ?? "—"}
+                </strong>
+                <span>Tier 1 {formatRisk(incident.risk_score)}</span>
+              </header>
+              <p>{incident.tier2_summary ?? incident.alert.summary}</p>
+              <p className="meta">
+                Tier 2 verdict: {incident.tier2_verdict ?? "pending"} · {incident.alert.rule_id}
+              </p>
+              {related.map((action) => (
+                <p className="meta" key={action.action_id}>
+                  Ledger {action.action_id} · {action.action_kind.replaceAll("_", " ")} ·{" "}
+                  {action.status.replaceAll("_", " ")}
+                </p>
+              ))}
+              <div className="actions">
+                {related
+                  .filter((action) => rollbackCommandFor(action) !== null)
+                  .map((action) => (
+                    <button
+                      className={pending?.action_id === action.action_id ? "primary" : "ghost"}
+                      type="button"
+                      key={action.action_id}
+                      onClick={() => onRollback(action)}
+                    >
+                      {rollbackLabel(action)}
+                    </button>
+                  ))}
+              </div>
+            </article>
+          );
+        })}
+      </section>
+    </>
   );
 }
 
@@ -222,31 +286,39 @@ function Quarantine({
   onRestore,
 }: {
   snapshot: DesktopSnapshot;
-  onRestore: (id: number) => void;
+  onRestore: (actionId: string) => void;
 }) {
   const pending = restorableEntries(snapshot.quarantine);
   return (
     <section className="panel">
       <h2>Quarantine vault</h2>
       <p className="meta">{snapshot.vault_dir} · SYSTEM-only DACLs · AES-256-GCM</p>
-      {snapshot.quarantine.map((entry) => (
-        <article className="vault-row" key={entry.id}>
-          <header>
-            <strong>{entry.original_path}</strong>
-            <span>{vaultLabel(entry)}</span>
-          </header>
-          <p className="meta">
-            SHA-256 {entry.sha256} · {entry.vault_path}
-          </p>
-          {!entry.restored ? (
-            <div className="actions">
-              <button className="primary" type="button" onClick={() => onRestore(entry.id)}>
-                Restore
-              </button>
-            </div>
-          ) : null}
-        </article>
-      ))}
+      {snapshot.quarantine.map((entry) => {
+        const action = actionForQuarantine(snapshot.containment_actions, entry);
+        return (
+          <article className="vault-row" key={entry.id}>
+            <header>
+              <strong>{entry.original_path}</strong>
+              <span>{vaultLabel(entry)}</span>
+            </header>
+            <p className="meta">
+              SHA-256 {entry.sha256} · {entry.vault_path}
+              {action ? ` · ${action.action_id}` : ""}
+            </p>
+            {!entry.restored && action ? (
+              <div className="actions">
+                <button
+                  className="primary"
+                  type="button"
+                  onClick={() => onRestore(action.action_id)}
+                >
+                  Restore
+                </button>
+              </div>
+            ) : null}
+          </article>
+        );
+      })}
       {pending.length === 0 ? <p className="banner">No isolated files remain.</p> : null}
     </section>
   );

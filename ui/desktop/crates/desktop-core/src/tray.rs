@@ -1,6 +1,7 @@
 //! System tray state and minimize-to-tray RAM budget targets.
 
 use crate::protocol::IncidentRecord;
+use common::{ContainmentLedgerRecord, ContainmentLedgerStatus};
 use serde::{Deserialize, Serialize};
 
 /// Active window budget from the master spec.
@@ -56,13 +57,19 @@ impl WindowMode {
 }
 
 /// Derive tray state from connectivity and open containment.
-pub fn derive_tray_state(connected: bool, incidents: &[IncidentRecord]) -> TrayState {
+pub fn derive_tray_state(
+    connected: bool,
+    incidents: &[IncidentRecord],
+    containment_actions: &[ContainmentLedgerRecord],
+) -> TrayState {
     if !connected {
         return TrayState::Disconnected;
     }
     let action_required = incidents.iter().any(|incident| {
         incident.suspended || incident.firewall_rule.is_some() || incident.quarantine_id.is_some()
-    });
+    }) || containment_actions
+        .iter()
+        .any(|action| action.status == ContainmentLedgerStatus::Active);
     if action_required {
         return TrayState::ActionRequired;
     }
@@ -88,17 +95,17 @@ mod tests {
     fn seeded_mock_requires_action() {
         let mock = MockService::seeded();
         assert_eq!(
-            derive_tray_state(true, &mock.incidents),
+            derive_tray_state(true, &mock.incidents, &mock.containment_actions),
             TrayState::ActionRequired
         );
         assert_eq!(
-            derive_tray_state(false, &mock.incidents),
+            derive_tray_state(false, &mock.incidents, &mock.containment_actions),
             TrayState::Disconnected
         );
     }
 
     #[test]
     fn empty_connected_feed_is_protected() {
-        assert_eq!(derive_tray_state(true, &[]), TrayState::Protected);
+        assert_eq!(derive_tray_state(true, &[], &[]), TrayState::Protected);
     }
 }

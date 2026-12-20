@@ -8,6 +8,8 @@ pub use desktop_core::{
 /// Canonical invoke command names exposed to the React console.
 pub const UI_COMMANDS: &[&str] = &[
     "get_snapshot",
+    "list_containment_actions",
+    "rollback_containment",
     "resume_process",
     "remove_firewall_rule",
     "restore_quarantine",
@@ -27,6 +29,8 @@ mod tests {
     fn ui_binary_name_is_403_exe() {
         assert_eq!(UI_BINARY, "403.exe");
         assert!(UI_COMMANDS.contains(&"restore_quarantine"));
+        assert!(UI_COMMANDS.contains(&"list_containment_actions"));
+        assert!(UI_COMMANDS.contains(&"rollback_containment"));
     }
 
     #[test]
@@ -35,5 +39,18 @@ mod tests {
         let value = dispatch(&mut client, "get_snapshot", serde_json::json!({})).unwrap();
         assert_eq!(value["ui_binary"], "403.exe");
         assert_eq!(value["pipe_name"], r"\\.\pipe\403Ipc");
+        assert!(value["containment_actions"].as_array().unwrap().len() >= 3);
+    }
+
+    #[test]
+    fn dispatch_rollback_uses_action_id() {
+        let mut client = DesktopClient::new(MockTransport::new());
+        let value = dispatch(
+            &mut client,
+            "resume_process",
+            serde_json::json!({ "action_id": "act-suspend-4242" }),
+        )
+        .unwrap();
+        assert_eq!(value["action"]["status"], "rolled_back");
     }
 }

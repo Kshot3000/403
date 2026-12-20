@@ -1,4 +1,6 @@
+import { RollbackRejectedError } from "./errors";
 import type {
+  ContainmentLedgerRecord,
   DesktopSnapshot,
   IncidentRecord,
   QuarantineRecord,
@@ -91,7 +93,80 @@ function seedQuarantine(): QuarantineRecord[] {
   ];
 }
 
-function trayFrom(incidents: IncidentRecord[], connected: boolean) {
+function seedLedger(): ContainmentLedgerRecord[] {
+  return [
+    {
+      action_id: "act-suspend-4242",
+      alert_id: 1,
+      event_id: "550e8400-e29b-41d4-a716-446655440001",
+      action_kind: "suspend_process_tree",
+      target_pid: 4242,
+      target_ip: null,
+      target_path: String.raw`C:\Users\Public\locker.exe`,
+      vault_id: null,
+      firewall_rule: null,
+      timestamp_utc: "2026-12-19T07:00:00Z",
+      status: "active",
+      rollback_at_utc: null,
+      rollback_error: null,
+      rollback_handle: '{"kind":"suspended","pids":[4242],"root_pid":4242}',
+    },
+    {
+      action_id: "act-fw-4242",
+      alert_id: 1,
+      event_id: "550e8400-e29b-41d4-a716-446655440001",
+      action_kind: "block_outbound_ip",
+      target_pid: 4242,
+      target_ip: "203.0.113.10",
+      target_path: String.raw`C:\Users\Public\locker.exe`,
+      vault_id: null,
+      firewall_rule: "403-Block-4242",
+      timestamp_utc: "2026-12-19T07:00:01Z",
+      status: "active",
+      rollback_at_utc: null,
+      rollback_error: null,
+      rollback_handle: '{"kind":"firewall","rule_name":"403-Block-4242"}',
+    },
+    {
+      action_id: "act-fw-5100",
+      alert_id: 2,
+      event_id: "550e8400-e29b-41d4-a716-446655440002",
+      action_kind: "block_outbound_ip",
+      target_pid: 5100,
+      target_ip: "198.51.100.24",
+      target_path: String.raw`C:\Users\Public\powershell.exe`,
+      vault_id: null,
+      firewall_rule: "403-Block-5100",
+      timestamp_utc: "2026-12-19T07:05:00Z",
+      status: "active",
+      rollback_at_utc: null,
+      rollback_error: null,
+      rollback_handle: '{"kind":"firewall","rule_name":"403-Block-5100"}',
+    },
+    {
+      action_id: "act-q-11",
+      alert_id: 3,
+      event_id: "550e8400-e29b-41d4-a716-446655440003",
+      action_kind: "quarantine_file",
+      target_pid: 6200,
+      target_ip: null,
+      target_path: String.raw`C:\Users\Public\dropper.exe`,
+      vault_id: "11",
+      firewall_rule: null,
+      timestamp_utc: "2026-12-19T07:08:01Z",
+      status: "active",
+      rollback_at_utc: null,
+      rollback_error: null,
+      rollback_handle: '{"kind":"quarantine","vault_id":"11"}',
+    },
+  ];
+}
+
+function trayFrom(
+  incidents: IncidentRecord[],
+  actions: ContainmentLedgerRecord[],
+  connected: boolean,
+) {
   if (!connected) {
     return {
       tray_state: "disconnected" as const,
@@ -103,7 +178,7 @@ function trayFrom(incidents: IncidentRecord[], connected: boolean) {
       incident.suspended ||
       incident.firewall_rule !== null ||
       incident.quarantine_id !== null,
-  );
+  ) || actions.some((entry) => entry.status === "active");
   if (action) {
     return {
       tray_state: "action_required" as const,
@@ -124,9 +199,10 @@ export class MockBridge {
   windowMode: DesktopSnapshot["window_mode"] = "visible";
   incidents = seedIncidents();
   quarantine = seedQuarantine();
+  containmentActions = seedLedger();
 
   snapshot(): DesktopSnapshot {
-    const tray = trayFrom(this.incidents, this.connected);
+    const tray = trayFrom(this.incidents, this.containmentActions, this.connected);
     return {
       product: "403",
       ui_binary: "403.exe",
@@ -143,6 +219,7 @@ export class MockBridge {
       ram_budget_mb: this.windowMode === "hidden_to_tray" ? 15 : 80,
       incidents: this.incidents.map((incident) => ({ ...incident })),
       quarantine: this.quarantine.map((entry) => ({ ...entry })),
+      containment_actions: this.containmentActions.map((action) => ({ ...action })),
       model: {
         offline: true,
         cloud_calls: false,
@@ -155,44 +232,95 @@ export class MockBridge {
     };
   }
 
-  resumeProcess(pid: number): RollbackResult {
-    if (pid === 0 || pid === 4) {
-      throw new Error(`refusing to resume protected PID ${pid}`);
-    }
-    const incident = this.incidents.find((row) => row.alert.pid === pid);
-    if (!incident || !incident.suspended) {
-      throw new Error(`PID ${pid} is not suspended`);
-    }
-    incident.suspended = false;
-    return { detail: `resumed PID ${pid}`, snapshot: this.snapshot() };
+  listContainmentActions(limit = 50): ContainmentLedgerRecord[] {
+    return this.containmentActions.slice(0, Math.max(limit, 1)).map((action) => ({
+      ...action,
+    }));
   }
 
-  removeFirewallRule(pid: number): RollbackResult {
-    const name = `403-Block-${pid}`;
-    const incident = this.incidents.find((row) => row.firewall_rule === name);
-    if (!incident) {
-      throw new Error(`firewall rule ${name} is not present`);
-    }
-    incident.firewall_rule = null;
-    return { detail: `removed ${name}`, snapshot: this.snapshot() };
+  rollbackContainment(actionId: string): RollbackResult {
+    return this.rollback(actionId, null);
   }
 
-  restoreQuarantine(id: number): RollbackResult {
-    const entry = this.quarantine.find((row) => row.id === id);
-    if (!entry) {
-      throw new Error(`quarantine id ${id} was not found`);
+  resumeProcess(actionId: string): RollbackResult {
+    return this.rollback(actionId, "suspend_process_tree");
+  }
+
+  removeFirewallRule(actionId: string): RollbackResult {
+    return this.rollback(actionId, "block_outbound_ip");
+  }
+
+  restoreQuarantine(actionId: string): RollbackResult {
+    return this.rollback(actionId, "quarantine_file");
+  }
+
+  private rollback(
+    actionId: string,
+    expected: ContainmentLedgerRecord["action_kind"] | null,
+  ): RollbackResult {
+    const action = this.containmentActions.find((row) => row.action_id === actionId);
+    if (!action) {
+      throw new RollbackRejectedError({
+        action_id: actionId,
+        code: "unknown_action",
+        message: `unknown containment action id ${actionId}`,
+      });
     }
-    if (entry.restored) {
-      throw new Error(`quarantine id ${id} is already restored`);
+    if (action.status === "rolled_back") {
+      throw new RollbackRejectedError({
+        action_id: actionId,
+        code: "already_rolled_back",
+        message: `action ${actionId} was already rolled back`,
+      });
     }
-    entry.restored = true;
-    for (const incident of this.incidents) {
-      if (incident.quarantine_id === id) {
-        incident.quarantine_id = null;
+    if (expected && action.action_kind !== expected) {
+      throw new RollbackRejectedError({
+        action_id: actionId,
+        code: "kind_mismatch",
+        message: `action ${actionId} is ${action.action_kind}, expected ${expected}`,
+      });
+    }
+    if (action.target_pid === 0 || action.target_pid === 4) {
+      throw new RollbackRejectedError({
+        action_id: actionId,
+        code: "rollback_failed",
+        message: `refusing to resume protected PID ${action.target_pid}`,
+      });
+    }
+
+    if (action.action_kind === "suspend_process_tree") {
+      for (const incident of this.incidents) {
+        if (incident.alert.pid === action.target_pid) {
+          incident.suspended = false;
+        }
       }
     }
+    if (action.action_kind === "block_outbound_ip" && action.firewall_rule) {
+      for (const incident of this.incidents) {
+        if (incident.firewall_rule === action.firewall_rule) {
+          incident.firewall_rule = null;
+        }
+      }
+    }
+    if (action.action_kind === "quarantine_file" && action.vault_id) {
+      const vaultId = Number(action.vault_id);
+      const entry = this.quarantine.find((row) => row.id === vaultId);
+      if (entry) {
+        entry.restored = true;
+      }
+      for (const incident of this.incidents) {
+        if (incident.quarantine_id === vaultId) {
+          incident.quarantine_id = null;
+        }
+      }
+    }
+
+    action.status = "rolled_back";
+    action.rollback_at_utc = "2026-12-19T07:10:00Z";
+    action.rollback_error = null;
     return {
-      detail: `restored ${entry.original_path} from ${VAULT}`,
+      detail: `rolled back ${action.action_id}`,
+      action: { ...action },
       snapshot: this.snapshot(),
     };
   }
