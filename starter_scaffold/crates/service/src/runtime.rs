@@ -24,10 +24,29 @@ pub type PlatformContainmentEngine = containment::RecordingContainmentEngine;
 pub type PlatformContainmentEngine =
     ContainmentEngine<WindowsProcessController, WindowsFirewallController>;
 
+/// Bounded per-runtime accounting. Access uses the existing runtime lock.
+#[derive(Default)]
+pub struct ScoringHealth {
+    pub(crate) evaluations: u64,
+    pub(crate) scoring_failures: u64,
+    pub(crate) last_score_failed: Option<bool>,
+}
+
+impl ScoringHealth {
+    pub(crate) fn record(&mut self, failed: bool) {
+        self.evaluations = self.evaluations.saturating_add(1);
+        if failed {
+            self.scoring_failures = self.scoring_failures.saturating_add(1);
+        }
+        self.last_score_failed = Some(failed);
+    }
+}
+
 /// In-process state shared by the telemetry loop and `\\.\pipe\403Ipc`.
 pub struct ServiceRuntime {
     pub store: BaselineStore,
     pub scorer: Tier1Scorer,
+    pub scoring_health: ScoringHealth,
     pub engine: PlatformContainmentEngine,
 }
 
@@ -41,6 +60,7 @@ impl ServiceRuntime {
         let engine = open_engine(vault_root.as_ref())?;
         let mut runtime = Self {
             store,
+            scoring_health: ScoringHealth::default(),
             scorer: Tier1Scorer::load_default(),
             engine,
         };
@@ -54,6 +74,7 @@ impl ServiceRuntime {
         let engine = open_engine(vault_root.as_ref())?;
         Ok(Self {
             store,
+            scoring_health: ScoringHealth::default(),
             scorer: Tier1Scorer::fallback(),
             engine,
         })

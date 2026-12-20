@@ -30,6 +30,20 @@ pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcR
         IpcRequest::Ping => IpcResponse::Pong {
             service_name: SERVICE_NAME.to_string(),
         },
+        IpcRequest::GetScoringHealth => {
+            use common::ipc::ScoringBackend;
+            let health = &runtime.scoring_health;
+            IpcResponse::ScoringHealth {
+                backend: match runtime.scorer.backend_name() {
+                    "onnx" => ScoringBackend::Onnx,
+                    "heuristic_fallback" => ScoringBackend::Heuristic,
+                    _ => ScoringBackend::Unknown,
+                },
+                evaluations: health.evaluations,
+                scoring_failures: health.scoring_failures,
+                last_score_failed: health.last_score_failed,
+            }
+        }
         IpcRequest::GetStatus => match status_response(&runtime.store) {
             Ok(response) => response,
             Err(err) => IpcResponse::Error {
@@ -508,6 +522,65 @@ mod tests {
             response,
             IpcResponse::Pong {
                 service_name: SERVICE_NAME.to_string(),
+            }
+        );
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn scoring_health_wire_is_read_only_and_runtime_local() {
+        let (vault, mut runtime) = runtime_with_learning();
+        let query = |runtime: &mut ServiceRuntime| {
+            let mut request = Vec::new();
+            write_frame(&mut request, &IpcRequest::GetScoringHealth).unwrap();
+            assert_eq!(&request[4..], br#"{"op":"get_scoring_health"}"#);
+            let mut duplex = Duplex::new(request);
+            serve_one(&mut duplex, runtime).unwrap();
+            read_frame::<_, serde_json::Value>(&mut Cursor::new(duplex.output)).unwrap()
+        };
+        let initial = serde_json::json!({"op":"scoring_health","backend":"heuristic",
+            "evaluations":0,"scoring_failures":0,"last_score_failed":null});
+        assert_eq!(query(&mut runtime), initial);
+        runtime.scoring_health.record(true);
+        let failed = serde_json::json!({"op":"scoring_health","backend":"heuristic",
+            "evaluations":1,"scoring_failures":1,"last_score_failed":true});
+        assert_eq!(query(&mut runtime), failed);
+        assert_eq!(query(&mut runtime), failed);
+        assert_eq!(runtime.store.alert_count().unwrap(), 0);
+        let (other_vault, mut other) = runtime_with_learning();
+        assert_eq!(query(&mut other), initial);
+        let _ = fs::remove_dir_all(vault);
+        let _ = fs::remove_dir_all(other_vault);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn scoring_health_counts_active_and_historical_scores_but_skips_bookkeeping() {
+        let (vault, mut runtime) = runtime_with_learning();
+        runtime.scoring_health.record(true);
+        let mut event = sample_event(4242, "fixture.exe", r"C:\Synthetic\fixture.exe");
+        let observation = PipelineObservation {
+            parent_image_name: None,
+            mutation_count_3s: 0,
+            avg_entropy_3s: 0.0,
+            opened_lsass_handle: false,
+            now: event.timestamp_utc,
+        };
+        for kind in [EventType::ProcessStop, EventType::NetworkDisconnect] {
+            event.event_type = kind;
+            process_event(&mut runtime, &event, observation.clone()).unwrap();
+        }
+        assert_eq!(runtime.scoring_health.last_score_failed, Some(true));
+        event.event_type = EventType::FileWriteBurst;
+        process_event(&mut runtime, &event, observation.clone()).unwrap();
+        crate::pipeline::process_historical_event(&mut runtime, &event, observation).unwrap();
+        assert_eq!(
+            handle_request(&mut runtime, IpcRequest::GetScoringHealth),
+            IpcResponse::ScoringHealth {
+                backend: common::ipc::ScoringBackend::Heuristic,
+                evaluations: 3,
+                scoring_failures: 1,
+                last_score_failed: Some(false)
             }
         );
         let _ = fs::remove_dir_all(vault);

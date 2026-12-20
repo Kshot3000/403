@@ -81,13 +81,37 @@ pub struct IpcRollbackError {
 pub enum IpcRequest {
     Ping,
     GetStatus,
-    ListAlerts { limit: u32 },
+    /// Read-only. Older services may not support this operation.
+    GetScoringHealth,
+    ListAlerts {
+        limit: u32,
+    },
     ListQuarantine,
-    ListContainmentActions { limit: u32 },
-    RollbackContainment { action_id: String },
-    ResumeProcess { action_id: String },
-    RemoveFirewallRule { action_id: String },
-    RestoreQuarantine { action_id: String },
+    ListContainmentActions {
+        limit: u32,
+    },
+    RollbackContainment {
+        action_id: String,
+    },
+    ResumeProcess {
+        action_id: String,
+    },
+    RemoveFirewallRule {
+        action_id: String,
+    },
+    RestoreQuarantine {
+        action_id: String,
+    },
+}
+
+/// Selected backend only. This is independent of the last evaluation result
+/// and cannot establish whether endpoint protection is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoringBackend {
+    Onnx,
+    Heuristic,
+    Unknown,
 }
 
 /// Service -> UI response.
@@ -102,6 +126,14 @@ pub enum IpcResponse {
         learning_mode: bool,
         learning_remaining_secs: u64,
         alert_count: u64,
+    },
+    /// Runtime-local totals for completed evaluations. A null last result
+    /// means no events have been scored since startup.
+    ScoringHealth {
+        backend: ScoringBackend,
+        evaluations: u64,
+        scoring_failures: u64,
+        last_score_failed: Option<bool>,
     },
     Alerts {
         alerts: Vec<AlertRecord>,

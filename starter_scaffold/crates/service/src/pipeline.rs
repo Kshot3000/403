@@ -55,12 +55,7 @@ pub fn process_event(
     event: &TelemetryEvent,
     observation: PipelineObservation,
 ) -> Result<PipelineOutcome> {
-    let ServiceRuntime {
-        store,
-        scorer,
-        engine,
-    } = runtime;
-    process_event_with(store, scorer, engine, event, observation)
+    process_runtime_event(runtime, event, observation, ObservationMode::Active)
 }
 
 /// Same pipeline with explicit scorer / engine backends (tests inject mocks).
@@ -92,13 +87,33 @@ pub(crate) fn process_historical_event(
     event: &TelemetryEvent,
     observation: PipelineObservation,
 ) -> Result<PipelineOutcome> {
-    process_with_owner(
+    process_runtime_event(runtime, event, observation, ObservationMode::Exited)
+}
+
+fn process_runtime_event(
+    runtime: &mut ServiceRuntime,
+    event: &TelemetryEvent,
+    observation: PipelineObservation,
+    owner: ObservationMode,
+) -> Result<PipelineOutcome> {
+    let outcome = process_with_owner(
         &runtime.store,
         &mut runtime.scorer,
         &mut runtime.engine,
         event,
         observation,
-        ObservationMode::Exited,
+        owner,
+    )?;
+    if !is_bookkeeping(event) {
+        runtime.scoring_health.record(outcome.scoring_failed);
+    }
+    Ok(outcome)
+}
+
+fn is_bookkeeping(event: &TelemetryEvent) -> bool {
+    matches!(
+        event.event_type,
+        common::EventType::NetworkDisconnect | common::EventType::ProcessStop
     )
 }
 
@@ -112,10 +127,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
 ) -> Result<PipelineOutcome> {
     // Stops and disconnects are lifecycle bookkeeping. Do not replay stale burst
     // evidence or trigger a new action while retiring a connection.
-    if matches!(
-        event.event_type,
-        common::EventType::NetworkDisconnect | common::EventType::ProcessStop
-    ) {
+    if is_bookkeeping(event) {
         return Ok(PipelineOutcome {
             decision: GuardrailDecision {
                 hits: Vec::new(),
