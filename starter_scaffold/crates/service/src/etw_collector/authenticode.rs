@@ -1,8 +1,13 @@
-//! Offline embedded-signature check for a pinned local image. No path lookup
-//! from telemetry, catalog search, publisher inference or containment authority.
+//! Offline embedded and catalog checks for a pinned local image. No path lookup
+//! from telemetry, publisher inference or containment authority.
+#[cfg(feature = "offline-catalog")]
+mod catalog;
 use super::kernel_process::Signature;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::{Foundation::HANDLE, Security::WinTrust::*};
+use windows_sys::Win32::{
+    Foundation::{HANDLE, TRUST_E_NOSIGNATURE},
+    Security::WinTrust::*,
+};
 
 /// Obtained independently from the original pinned image, never from a path.
 /// This identifier is local to the machine and must not enter telemetry.
@@ -64,6 +69,19 @@ struct Snapshot {
     changed: i64,
 }
 
+fn offline_request(choice: WINTRUST_DATA_UNION_CHOICE, subject: WINTRUST_DATA_0) -> WINTRUST_DATA {
+    WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: choice,
+        Anonymous: subject,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE | WTD_DISABLE_MD2_MD4,
+        ..Default::default()
+    }
+}
+
 // Keep the same request and file info alive until CLOSE, even on rejection.
 // The callback is private so only the native adapter can forward raw pointers.
 fn check(
@@ -71,6 +89,7 @@ fn check(
     expected: Option<FileIdentity>,
     now: Instant,
     handle: HANDLE,
+    catalog_check: impl FnOnce(&[u16]) -> bool,
     mut snapshot: impl FnMut() -> Option<Snapshot>,
     mut call: impl FnMut(&mut WINTRUST_DATA) -> i32,
 ) -> Signature {
@@ -97,21 +116,22 @@ fn check(
         hFile: handle,
         ..Default::default()
     };
-    let mut data = WINTRUST_DATA {
-        cbStruct: size_of::<WINTRUST_DATA>() as u32,
-        dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
-        dwUnionChoice: WTD_CHOICE_FILE,
-        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE | WTD_DISABLE_MD2_MD4,
-        ..Default::default()
-    };
+    let mut data = offline_request(WTD_CHOICE_FILE, WINTRUST_DATA_0 { pFile: &mut file });
     let result = call(&mut data);
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     let closed = call(&mut data);
     // LONG, not HRESULT. Even "no signature" could be catalog-signed.
-    if result == 0 && closed == 0 && snapshot().as_ref() == Some(&before) {
+    // Limit fallback work to small, independently identified images.
+    // Trust failures other than a missing signature are never retried.
+    if closed != 0 {
+        return Signature::Unknown;
+    }
+    let verified = result == 0
+        || (result == TRUST_E_NOSIGNATURE
+            && expected.is_some()
+            && before.size <= 64 * 1024 * 1024
+            && catalog_check(&before.path));
+    if verified && snapshot().as_ref() == Some(&before) {
         cache.remember(before, now);
         Signature::Verified
     } else {
@@ -133,7 +153,8 @@ pub fn verify_embedded(file: &std::fs::File) -> Signature {
 impl EmbeddedCache {
     /// Same file and sharing requirements as verify_embedded. Supply the
     /// original image identity while its pin is still alive. This checks file
-    /// identity only. The caller must also validate the process generation.
+    /// identity only. A missing embedded signature can fall back to one
+    /// local SHA-256 catalog. The caller must also validate the process generation.
     pub fn verify_pinned(&mut self, file: &std::fs::File, expected: FileIdentity) -> Signature {
         verify(file, Some(expected), self)
     }
@@ -146,7 +167,7 @@ fn verify(
     cache: &mut EmbeddedCache,
 ) -> Signature {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
+    use windows_sys::Win32::Storage::FileSystem::*;
 
     let handle = file.as_raw_handle();
     let snapshot = || {
@@ -209,18 +230,33 @@ fn verify(
             changed: info.ChangeTime,
         })
     };
+    check(
+        cache,
+        expected,
+        Instant::now(),
+        handle,
+        #[cfg(not(feature = "offline-catalog"))]
+        |_| false,
+        #[cfg(feature = "offline-catalog")]
+        |path| catalog::lookup(file, path),
+        snapshot,
+        native_call,
+    )
+}
+
+#[cfg(windows)]
+fn native_call(data: &mut WINTRUST_DATA) -> i32 {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    check(cache, expected, Instant::now(), handle, snapshot, |data| {
-        // SAFETY: check retains file info and the terminated path through CLOSE.
-        // INVALID_HANDLE_VALUE suppresses interactive desktop access.
-        unsafe {
-            WinVerifyTrust(
-                INVALID_HANDLE_VALUE,
-                &mut action,
-                (data as *mut WINTRUST_DATA).cast(),
-            )
-        }
-    })
+    // SAFETY: both private request builders retain the selected subject,
+    // handle and terminated strings through the synchronous CLOSE call.
+    unsafe {
+        WinVerifyTrust(
+            INVALID_HANDLE_VALUE,
+            &mut action,
+            (data as *mut WINTRUST_DATA).cast(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -252,6 +288,7 @@ mod tests {
                 None,
                 Instant::now(),
                 handle,
+                |_| panic!(),
                 || Some(fixture()),
                 |data| {
                     assert_eq!(data.dwUIChoice, WTD_UI_NONE);
@@ -293,6 +330,7 @@ mod tests {
                 None,
                 Instant::now(),
                 handle,
+                |_| panic!(),
                 || None,
                 |_| panic!()
             ),
@@ -324,6 +362,7 @@ mod tests {
                     None,
                     Instant::now(),
                     handle,
+                    |_| panic!(),
                     || samples.next().unwrap(),
                     |_| 0
                 ),
@@ -347,6 +386,7 @@ mod tests {
             Some(image().identity),
             now,
             std::ptr::dangling_mut(),
+            |_| panic!(),
             || Some(image()),
             |_| {
                 calls += 1;
@@ -419,6 +459,7 @@ mod tests {
                 Some(expected),
                 t,
                 std::ptr::dangling_mut(),
+                |_| panic!(),
                 || {
                     Some(Snapshot {
                         identity,
@@ -496,10 +537,87 @@ mod tests {
             Some(fixture().identity),
             t,
             std::ptr::dangling_mut(),
+            |_| panic!(),
             || samples.next(),
             |_| panic!(),
         );
         assert!(matches!(result, Signature::Unknown));
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn fallback_requires_missing_embedded_signature_pin_size_and_cleanup() {
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        for (status, close, pinned, size, should_lookup) in [
+            (TRUST_E_NOSIGNATURE, 0, true, LIMIT, true),
+            (TRUST_E_NOSIGNATURE, 0, true, LIMIT + 1, false),
+            (TRUST_E_NOSIGNATURE, 0, false, 1, false),
+            (TRUST_E_NOSIGNATURE, -1, true, 1, false),
+            (-1, 0, true, 1, false),
+            (0, 0, true, 1, false),
+        ] {
+            let mut looked_up = false;
+            let mut cache = EmbeddedCache::default();
+            let result = check(
+                &mut cache,
+                pinned.then_some(fixture().identity),
+                Instant::now(),
+                std::ptr::dangling_mut(),
+                |path| {
+                    assert_eq!(path, fixture().path);
+                    looked_up = true;
+                    true
+                },
+                || Some(Snapshot { size, ..fixture() }),
+                |data| {
+                    if data.dwStateAction == WTD_STATEACTION_VERIFY {
+                        status
+                    } else {
+                        close
+                    }
+                },
+            );
+            assert_eq!(looked_up, should_lookup);
+            assert_eq!(
+                matches!(result, Signature::Verified),
+                should_lookup || status == 0
+            );
+            assert_eq!(
+                cache.entries.len(),
+                usize::from(should_lookup || status == 0)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_catalog_or_change_during_lookup_stays_unknown() {
+        for accepted in [false, true] {
+            let mut samples = [
+                fixture(),
+                Snapshot {
+                    changed: 31,
+                    ..fixture()
+                },
+            ]
+            .into_iter();
+            let mut cache = EmbeddedCache::default();
+            let result = check(
+                &mut cache,
+                Some(fixture().identity),
+                Instant::now(),
+                std::ptr::dangling_mut(),
+                |_| accepted,
+                || samples.next(),
+                |data| {
+                    if data.dwStateAction == WTD_STATEACTION_VERIFY {
+                        TRUST_E_NOSIGNATURE
+                    } else {
+                        0
+                    }
+                },
+            );
+            assert!(matches!(result, Signature::Unknown));
+            assert!(cache.entries.is_empty());
+        }
     }
 }

@@ -39,3 +39,11 @@ windows-sys = { version = "0.61.2", features = ["Win32_Security_WinTrust", "Win3
 
 [dev-dependencies]
 jsonschema.workspace = true
+
+[features]
+default = ["offline-catalog"]
+# Embedded-only builds keep missing signatures unknown.
+offline-catalog = [
+    "windows-sys/Win32_Security_Cryptography_Catalog",
+    "windows-sys/Win32_System_SystemInformation",
+]
