@@ -6,8 +6,9 @@
 //! (protected OS allowlist + 7-day learning mode) -> persist alert + ledger.
 
 use crate::baseline::{BaselineStore, NewAlert, NewContainmentAction};
-use crate::engine::ingest_event;
+use crate::engine::{ingest_observation, OwnerState};
 use crate::guardrails::GuardrailDecision;
+use crate::guardrails::GuardrailObservation;
 use crate::runtime::ServiceRuntime;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
@@ -72,9 +73,46 @@ where
     P: ProcessController,
     F: FirewallController,
 {
-    // Disconnect is lifecycle bookkeeping. Do not replay stale burst
+    process_with_owner(
+        store,
+        scorer,
+        engine,
+        event,
+        observation,
+        OwnerState::Active,
+    )
+}
+
+/// Score evidence from a known exited lifetime without targeting its PID.
+pub(crate) fn process_historical_event(
+    runtime: &mut ServiceRuntime,
+    event: &TelemetryEvent,
+    observation: PipelineObservation,
+) -> Result<PipelineOutcome> {
+    process_with_owner(
+        &runtime.store,
+        &mut runtime.scorer,
+        &mut runtime.engine,
+        event,
+        observation,
+        OwnerState::Exited,
+    )
+}
+
+fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController>(
+    store: &BaselineStore,
+    scorer: &mut S,
+    engine: &mut ContainmentEngine<P, F>,
+    event: &TelemetryEvent,
+    observation: PipelineObservation,
+    owner: OwnerState,
+) -> Result<PipelineOutcome> {
+    // Stops and disconnects are lifecycle bookkeeping. Do not replay stale burst
     // evidence or trigger a new action while retiring a connection.
-    if event.event_type == common::EventType::NetworkDisconnect {
+    if matches!(
+        event.event_type,
+        common::EventType::NetworkDisconnect | common::EventType::ProcessStop
+    ) {
         return Ok(PipelineOutcome {
             decision: GuardrailDecision {
                 hits: Vec::new(),
@@ -105,14 +143,18 @@ where
         .transpose()?
         .unwrap_or(true);
 
-    let decision = ingest_event(
+    let decision = ingest_observation(
         store,
         event,
-        observation.parent_image_name.clone(),
-        observation.mutation_count_3s,
-        observation.avg_entropy_3s,
-        observation.opened_lsass_handle,
+        GuardrailObservation {
+            process: event.process.clone(),
+            parent_image_name: observation.parent_image_name.clone(),
+            mutation_count_3s: observation.mutation_count_3s,
+            avg_entropy_3s: observation.avg_entropy_3s,
+            opened_lsass_handle: observation.opened_lsass_handle,
+        },
         observation.now,
+        owner,
     )?;
 
     let window = feature_window(
@@ -158,7 +200,7 @@ where
 
     let mut containment = None;
     let mut containment_blocked = None;
-    if should_execute_containment(&decision, event) {
+    if owner == OwnerState::Active && should_execute_containment(&decision, event) {
         match execute_decision(engine, event, &decision) {
             Ok(receipt) => {
                 containment = Some(persist_engine_receipt(
