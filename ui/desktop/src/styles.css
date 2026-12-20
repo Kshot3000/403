@@ -191,3 +191,30 @@ button.ghost {
 .process-chain li:last-child { color: var(--focus); }
 .process-chain li:last-child::after { background: var(--accent); }
 .process-chain small { font-weight: 600; }
+
+.alert-tree { margin: 0.75rem 0; overflow-wrap: anywhere; }
+.alert-tree button + button { margin-left: 0.5rem; }
+.alert-tree ul { list-style: none; margin: 0; padding-left: 1rem; }
+.alert-tree > ul {
+  max-height: 20rem;
+  overflow: auto;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  border-radius: 8px;
+}
+.alert-tree li { position: relative; padding-block: 0.15rem; }
+.alert-tree li li {
+  padding-left: 1rem;
+  border-left: 1px solid var(--line);
+}
+.alert-tree li li::before {
+  content: "";
+  position: absolute;
+  top: 1rem;
+  left: 0;
+  width: 0.8rem;
+  border-top: 1px solid var(--muted);
+}
+.alert-tree bdi { font-family: Consolas, monospace; }
+.alert-tree > ul > li > bdi { color: var(--focus); }

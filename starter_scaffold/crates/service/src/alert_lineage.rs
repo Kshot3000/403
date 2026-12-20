@@ -1,8 +1,10 @@
 //! Session-only snapshots for the desktop's 50 most recent alert rows.
 //! Always use the event's captured chain. A live PID may already be reused.
-use crate::process_tree::MAX_LINEAGE_DEPTH;
+use crate::process_tree::{SharedProcessTreeGraph, MAX_LINEAGE_DEPTH};
+use chrono::{DateTime, Utc};
 use common::{AlertRecord, TelemetryEvent};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
 const ROWS: usize = 50;
@@ -10,10 +12,17 @@ const MAX_NAME_BYTES: usize = 256;
 
 #[derive(Default)]
 pub struct AlertLineages {
-    rows: BTreeMap<i64, (Uuid, Vec<String>)>,
+    rows: BTreeMap<i64, Snapshot>,
+    graph: Weak<SharedProcessTreeGraph>,
 }
 
-fn valid_name(name: &str) -> bool {
+struct Snapshot {
+    event_id: Uuid,
+    names: Vec<String>,
+    lifetime: Option<(u32, DateTime<Utc>)>,
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && name.trim() == name
@@ -24,6 +33,22 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl AlertLineages {
+    pub(crate) fn bind(&mut self, graph: &Arc<SharedProcessTreeGraph>) {
+        self.rows.clear();
+        self.graph = Arc::downgrade(graph);
+    }
+
+    pub(crate) fn current_tree(&self, id: i64, event_id: &str) -> Option<common::ipc::AlertTree> {
+        let row = self.rows.get(&id)?;
+        if row.event_id != Uuid::parse_str(event_id).ok()? {
+            return None;
+        }
+        let (pid, start) = row.lifetime?;
+        self.graph
+            .upgrade()?
+            .alert_tree(pid, start, row.names.last()?)
+    }
+
     pub(crate) fn record(&mut self, event: &TelemetryEvent, ids: &[i64]) {
         let chain = &event.process.lineage;
         // Omit the entire chain if incomplete or malformed. Removing a middle
@@ -36,8 +61,19 @@ impl AlertLineages {
             return;
         }
 
+        let lifetime = self
+            .graph
+            .upgrade()
+            .and_then(|graph| graph.pin_alert(event));
         for &id in ids {
-            self.rows.insert(id, (event.event_id, chain.clone()));
+            self.rows.insert(
+                id,
+                Snapshot {
+                    event_id: event.event_id,
+                    names: chain.clone(),
+                    lifetime,
+                },
+            );
             if self.rows.len() > ROWS {
                 self.rows.pop_first();
             }
@@ -46,11 +82,11 @@ impl AlertLineages {
 
     pub(crate) fn attach(&self, alerts: &mut [AlertRecord]) {
         for alert in alerts.iter_mut().take(ROWS) {
-            if let Some((event_id, chain)) = self.rows.get(&alert.id) {
-                if Uuid::parse_str(&alert.event_id).ok() == Some(*event_id)
-                    && chain.last() == alert.image_name.as_ref()
+            if let Some(row) = self.rows.get(&alert.id) {
+                if Uuid::parse_str(&alert.event_id).ok() == Some(row.event_id)
+                    && row.names.last() == alert.image_name.as_ref()
                 {
-                    alert.lineage.clone_from(chain);
+                    alert.lineage.clone_from(&row.names);
                 }
             }
         }

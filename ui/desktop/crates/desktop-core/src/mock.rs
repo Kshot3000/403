@@ -196,6 +196,32 @@ impl MockService {
 
     pub fn handle(&mut self, request: DesktopRequest) -> DesktopResponse {
         match request {
+            DesktopRequest::GetAlertTree { alert_id, event_id } => {
+                use common::ipc::{AlertTree, ProcessBranch};
+                let tree = self
+                    .incidents
+                    .iter()
+                    .find(|i| i.alert.id == alert_id && i.alert.event_id == event_id)
+                    .and_then(|row| row.alert.image_name.clone())
+                    .map(|image_name| AlertTree {
+                        nodes: vec![
+                            ProcessBranch {
+                                image_name,
+                                parent: None,
+                            },
+                            ProcessBranch {
+                                image_name: "helper.exe".into(),
+                                parent: Some(0),
+                            },
+                            ProcessBranch {
+                                image_name: "worker.exe".into(),
+                                parent: Some(1),
+                            },
+                        ],
+                        partial: false,
+                    });
+                DesktopResponse::AlertTree { tree }
+            }
             DesktopRequest::Ping => DesktopResponse::Pong {
                 service_name: SERVICE_NAME.to_string(),
             },

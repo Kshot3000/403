@@ -606,7 +606,9 @@ pub async fn run_service_with_shutdown_ready(
 
     let db_path = baseline_db_path();
     let vault_root = runtime_vault_root();
-    let runtime = ServiceRuntime::open(&db_path, &vault_root)?;
+    let mut runtime = ServiceRuntime::open(&db_path, &vault_root)?;
+    let tree = Arc::new(SharedProcessTreeGraph::new());
+    runtime.lineages.bind(&tree);
     runtime.store.verify_wal_mode()?;
     runtime.store.ensure_learning_mode_started(Utc::now())?;
     runtime.store.prune_expired_baseline(Utc::now())?;
@@ -629,7 +631,6 @@ pub async fn run_service_with_shutdown_ready(
         }
     });
 
-    let tree = Arc::new(SharedProcessTreeGraph::new());
     let (tx, rx) = mpsc::channel(4096);
     let collector_handle = tokio::spawn({
         let tree = Arc::clone(&tree);
