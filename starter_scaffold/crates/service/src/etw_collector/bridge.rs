@@ -20,8 +20,9 @@ use uuid::Uuid;
 /// once this many raw records are waiting for the worker.
 pub const QUEUE_CAPACITY: usize = 1024;
 
-// Additional FIFO space for compact stop evidence only, never raw payloads.
+// Additional FIFO space for compact lifecycle evidence only, never raw payloads.
 const STOP_RESERVE: usize = 16;
+const START_RESERVE: usize = 8;
 
 /// Raw ETW metadata copied out of a native callback. `version` is required
 /// by the packed decoders even though it is not part of the schema event.
@@ -57,6 +58,8 @@ pub struct IntakeCounts {
     /// Subset of lifecycle_dropped_full processed as state-only stops.
     /// Includes stale and orphan evidence, never forwarded events.
     pub stop_hints_processed: u64,
+    /// Processed start hints, including stale and duplicate observations.
+    pub start_hints_processed: u64,
     pub dropped_closed: u64,
     pub dropped_oversize: u64,
     pub forwarded: u64,
@@ -78,6 +81,7 @@ struct Totals {
     dropped_full: AtomicU64,
     lifecycle_dropped_full: AtomicU64,
     stop_hints_processed: AtomicU64,
+    start_hints_processed: AtomicU64,
     dropped_closed: AtomicU64,
     dropped_oversize: AtomicU64,
     forwarded: AtomicU64,
@@ -90,6 +94,7 @@ impl Totals {
         IntakeCounts {
             submitted: self.submitted.load(Relaxed),
             queued: self.queued.load(Relaxed),
+            start_hints_processed: self.start_hints_processed.load(Relaxed),
             stop_hints_processed: self.stop_hints_processed.load(Relaxed),
             dropped_full: self.dropped_full.load(Relaxed),
             lifecycle_dropped_full: self.lifecycle_dropped_full.load(Relaxed),
@@ -122,6 +127,11 @@ enum Queued {
         ordinary: Option<OwnedSemaphorePermit>,
         slot: OwnedSemaphorePermit,
     },
+    StartHint {
+        _permit: OwnedSemaphorePermit,
+        pid: u32,
+        created: DateTime<Utc>,
+    },
     StopHint {
         _permit: OwnedSemaphorePermit,
         pid: u32,
@@ -136,6 +146,7 @@ pub struct Producer {
     tx: mpsc::Sender<Queued>,
     raw_slots: Arc<Semaphore>,
     hints: Arc<Semaphore>,
+    start_hints: Arc<Semaphore>,
     ordinary: Arc<Semaphore>,
     stats: Stats,
 }
@@ -152,11 +163,12 @@ pub struct Worker {
 /// Drop every [`Producer`] clone to drain the worker.
 pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
     let capacity = capacity.max(1);
-    let (tx, rx) = mpsc::channel(capacity + STOP_RESERVE);
+    let (tx, rx) = mpsc::channel(capacity + STOP_RESERVE + START_RESERVE);
     let stats = Stats::default();
     (
         Producer {
             tx,
+            start_hints: Arc::new(Semaphore::new(START_RESERVE)),
             hints: Arc::new(Semaphore::new(STOP_RESERVE)),
             raw_slots: Arc::new(Semaphore::new(capacity)),
             ordinary: Arc::new(Semaphore::new(capacity - capacity / 16)),
@@ -171,6 +183,28 @@ pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
 }
 
 impl Producer {
+    // Keep start pressure independent of the stop reserve. A missing
+    // path is never replaced with a guessed owner or an empty image.
+    fn try_start_hint(&self, record: &RawRecord) {
+        if record.user_data.len() > 512 {
+            return;
+        }
+        let Ok(permit) = self.start_hints.clone().try_acquire_owned() else {
+            return;
+        };
+        if let Ok(instance) = super::kernel_process::start_identity(
+            record.provider,
+            record.version,
+            &record.user_data,
+        ) {
+            let _ = self.tx.try_send(Queued::StartHint {
+                _permit: permit,
+                pid: instance.pid,
+                created: instance.created,
+            });
+        }
+    }
+
     // On overflow only, validate short stops without allocating,
     // looking up the graph, or retaining the raw image name.
     fn try_stop_hint(&self, record: &RawRecord) {
@@ -231,7 +265,11 @@ impl Producer {
                     .totals
                     .lifecycle_dropped_full
                     .fetch_add(1, Relaxed);
-                self.try_stop_hint(&record);
+                if record.event_id == 1 {
+                    self.try_start_hint(&record);
+                } else {
+                    self.try_stop_hint(&record);
+                }
             }
             self.stats.totals.dropped_full.fetch_add(1, Relaxed);
             return Submit::Full;
@@ -283,6 +321,14 @@ impl Worker {
                 } => {
                     drop((ordinary, slot));
                     record
+                }
+                Queued::StartHint { pid, created, .. } => {
+                    tree.with_graph_mut(|graph| dispatcher.apply_start_hint(graph, pid, created));
+                    self.stats
+                        .totals
+                        .start_hints_processed
+                        .fetch_add(1, Relaxed);
+                    continue;
                 }
                 Queued::StopHint {
                     pid, created, exit, ..
