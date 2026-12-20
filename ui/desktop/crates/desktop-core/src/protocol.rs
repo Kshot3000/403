@@ -85,7 +85,7 @@ impl DesktopRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IncidentRecord {
     pub alert: AlertRecord,
-    pub risk_score: f32,
+    pub risk_score: Option<f32>,
     pub tier2_verdict: Option<String>,
     pub tier2_summary: Option<String>,
     pub suspended: bool,

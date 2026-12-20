@@ -24,6 +24,23 @@ impl std::fmt::Debug for AlertAdvisory {
     }
 }
 
+/// Source used for this particular alert, independent of current service status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoreSource {
+    Onnx,
+    Heuristic,
+    ErrorFallback,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertScore {
+    pub value: f32,
+    pub source: ScoreSource,
+}
+
 /// One persisted guardrail / baseline alert returned over IPC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertRecord {
@@ -38,6 +55,8 @@ pub struct AlertRecord {
     pub action_taken: ContainmentAction,
     pub learning_mode: bool,
     pub fast_path_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier1: Option<AlertScore>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory: Option<AlertAdvisory>,
 }

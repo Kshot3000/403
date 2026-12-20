@@ -27,11 +27,12 @@ export interface AlertRecord {
   action_taken: string;
   learning_mode: boolean;
   fast_path_override: boolean;
+  tier1?: { value: number; source: "onnx" | "heuristic" | "error_fallback" | "other" };
 }
 
 export interface IncidentRecord {
   alert: AlertRecord;
-  risk_score: number;
+  risk_score: number | null;
   tier2_verdict: string | null;
   tier2_summary: string | null;
   suspended: boolean;

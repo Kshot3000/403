@@ -184,7 +184,15 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
     } else {
         owner
     };
-    let decision = ingest_observation(
+    let score = common::ipc::AlertScore {
+        value: risk_score,
+        source: if scoring_failed {
+            common::ipc::ScoreSource::ErrorFallback
+        } else {
+            scorer.score_source()
+        },
+    };
+    let (decision, mut alert_ids) = ingest_observation(
         store,
         event,
         GuardrailObservation {
@@ -196,6 +204,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
         },
         observation.now,
         mode,
+        Some(score),
     )?;
 
     let high_signal = decision.triggered();
@@ -208,36 +217,30 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
             .iter()
             .any(|hit| hit.rule == crate::guardrails::GuardrailRule::RansomwareFastPath);
 
-    let alert_ids = if decision.triggered() {
-        store
-            .list_alerts(decision.hits.len() as u32)?
-            .into_iter()
-            .filter(|alert| alert.event_id == event.event_id.to_string())
-            .map(|alert| alert.id)
-            .collect()
-    } else if alert_required {
+    if !high_signal && alert_required {
         let source = if scoring_failed {
             "Tier 1 fallback heuristic"
         } else {
             "Tier 1"
         };
         let summary = format!("{source} risk_score {risk_score:.3} >= {ALERT_THRESHOLD}");
-        let alert_id = store.insert_alert(NewAlert {
-            event_id: &event.event_id.to_string(),
-            timestamp: event.timestamp_utc,
-            rule_id: "tier1_risk_score",
-            severity: "high",
-            pid: Some(event.process.pid),
-            image_name: Some(event.process.image_name.as_str()),
-            summary: &summary,
-            action_taken: decision.action,
-            learning_mode: decision.learning_mode,
-            fast_path_override: decision.fast_path_override,
-        })?;
-        vec![alert_id]
-    } else {
-        Vec::new()
-    };
+        let alert_id = store.insert_scored_alert(
+            NewAlert {
+                event_id: &event.event_id.to_string(),
+                timestamp: event.timestamp_utc,
+                rule_id: "tier1_risk_score",
+                severity: "high",
+                pid: Some(event.process.pid),
+                image_name: Some(event.process.image_name.as_str()),
+                summary: &summary,
+                action_taken: decision.action,
+                learning_mode: decision.learning_mode,
+                fast_path_override: decision.fast_path_override,
+            },
+            Some(score),
+        )?;
+        alert_ids.push(alert_id);
+    }
 
     let mut containment = None;
     let mut containment_blocked = None;
@@ -641,6 +644,10 @@ mod tests {
             .binary_seen(event.process.sha256.as_ref().unwrap())
             .unwrap());
         for alert in runtime.store.list_alerts(20).unwrap() {
+            assert_eq!(
+                alert.tier1.unwrap().source,
+                common::ipc::ScoreSource::ErrorFallback
+            );
             assert_eq!(alert.action_taken, ContainmentAction::LogOnly);
             assert!(!alert.fast_path_override);
             assert!(alert.summary.contains("Tier 1 scoring failed, log only"));
@@ -822,6 +829,13 @@ mod tests {
         assert!(outcome.risk_score >= ALERT_THRESHOLD);
         assert!(!outcome.decision.triggered());
         assert_eq!(outcome.alert_ids.len(), 1);
+        assert_eq!(
+            runtime.store.list_alerts(1).unwrap()[0]
+                .tier1
+                .unwrap()
+                .value,
+            0.65
+        );
         assert!(outcome.tier2_recommended);
         assert_eq!(outcome.decision.action, ContainmentAction::LogOnly);
         assert!(!runtime.engine.process().is_suspended(4343));
@@ -920,6 +934,9 @@ mod tests {
         )
         .unwrap();
         assert!(outcome.decision.triggered());
+        let row = runtime.store.list_alerts(1).unwrap().remove(0);
+        assert_eq!(outcome.alert_ids, vec![row.id]);
+        assert_eq!(row.tier1.unwrap().value, 0.01);
         assert!(outcome.tier2_recommended);
         let _ = fs::remove_dir_all(vault);
     }
@@ -967,6 +984,10 @@ mod tests {
         let rows = list(&mut runtime);
         assert_eq!(rows.len(), 2);
         assert!(rows[0].advisory.is_none());
+        assert_eq!(
+            rows[1].tier1.unwrap().source,
+            common::ipc::ScoreSource::Heuristic
+        );
         assert_eq!(
             rows[1].advisory.as_ref().unwrap().summary,
             "Synthetic explanation"

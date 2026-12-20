@@ -180,7 +180,8 @@ impl BaselineStore {
                 summary TEXT NOT NULL,
                 action_taken TEXT NOT NULL,
                 learning_mode INTEGER NOT NULL,
-                fast_path_override INTEGER NOT NULL DEFAULT 0
+                fast_path_override INTEGER NOT NULL DEFAULT 0,
+                tier1_json TEXT
             );
             CREATE TABLE IF NOT EXISTS quarantine_vault (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -219,6 +220,14 @@ impl BaselineStore {
             "#,
         )
         .context("failed to create baseline schema")?;
+        // Keep pre-upgrade evidence intact. Legacy alerts have no recorded score.
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('alerts') WHERE name='tier1_json')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute("ALTER TABLE alerts ADD COLUMN tier1_json TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -376,13 +385,24 @@ impl BaselineStore {
     }
 
     pub fn insert_alert(&self, alert: NewAlert<'_>) -> Result<i64> {
+        self.insert_scored_alert(alert, None)
+    }
+
+    pub(crate) fn insert_scored_alert(
+        &self,
+        alert: NewAlert<'_>,
+        score: Option<common::ipc::AlertScore>,
+    ) -> Result<i64> {
+        let tier1 = score
+            .map(|value| serde_json::to_string(&value))
+            .transpose()?;
         let conn = self.lock()?;
         conn.execute(
             r#"
             INSERT INTO alerts(
                 event_id, timestamp_utc, rule_id, severity, pid, image_name,
-                summary, action_taken, learning_mode, fast_path_override
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                summary, action_taken, learning_mode, fast_path_override, tier1_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             "#,
             params![
                 alert.event_id,
@@ -395,6 +415,7 @@ impl BaselineStore {
                 action_to_sql(alert.action_taken),
                 alert.learning_mode as i64,
                 alert.fast_path_override as i64,
+                tier1,
             ],
         )
         .context("failed to insert alert")?;
@@ -407,7 +428,7 @@ impl BaselineStore {
             .prepare(
                 r#"
                 SELECT id, event_id, timestamp_utc, rule_id, severity, pid, image_name,
-                       summary, action_taken, learning_mode, fast_path_override
+                       summary, action_taken, learning_mode, fast_path_override, tier1_json
                 FROM alerts
                 ORDER BY id DESC
                 LIMIT ?1
@@ -428,6 +449,7 @@ impl BaselineStore {
                     row.get::<_, String>(8)?,
                     row.get::<_, i64>(9)?,
                     row.get::<_, i64>(10)?,
+                    row.get::<_, Option<String>>(11)?,
                 ))
             })
             .context("failed to query alerts")?;
@@ -445,9 +467,14 @@ impl BaselineStore {
                 action_taken,
                 learning_mode,
                 fast_path_override,
+                tier1,
             ) = row.context("failed to decode alert row")?;
             alerts.push(AlertRecord {
                 advisory: None,
+                tier1: tier1
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<common::ipc::AlertScore>(raw).ok())
+                    .filter(|score| (0.0..=1.0).contains(&score.value)),
                 id,
                 event_id,
                 timestamp_utc,
@@ -957,6 +984,30 @@ mod tests {
         );
         assert_eq!(report.total_removed(), 2);
         assert!(store.domain_seen("fresh.test").unwrap());
+    }
+
+    #[test]
+    fn upgrade_preserves_legacy_alerts_without_inventing_scores() {
+        let store = BaselineStore::open_in_memory().unwrap();
+        store.lock().unwrap().execute_batch(
+            "ALTER TABLE alerts DROP COLUMN tier1_json;
+             INSERT INTO alerts(event_id, timestamp_utc, rule_id, severity, summary, action_taken, learning_mode)
+             VALUES ('legacy', '2026-12-19T00:00:00Z', 'legacy_rule', 'high', 'original evidence', 'log_only', 1);"
+        ).unwrap();
+        store.initialize().unwrap();
+        store.initialize().unwrap();
+        let rows = store.list_alerts(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].summary, "original evidence");
+        assert!(rows[0].tier1.is_none());
+        for invalid in ["corrupt", r#"{"value":2.0,"source":"onnx"}"#] {
+            store
+                .lock()
+                .unwrap()
+                .execute("UPDATE alerts SET tier1_json=?1", [invalid])
+                .unwrap();
+            assert_eq!(store.list_alerts(10).unwrap(), rows);
+        }
     }
 
     #[test]

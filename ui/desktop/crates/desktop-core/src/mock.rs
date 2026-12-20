@@ -41,6 +41,7 @@ impl MockService {
             learning_mode: false,
             fast_path_override: true,
             advisory: None,
+            tier1: None,
         };
         let powershell = AlertRecord {
             id: 2,
@@ -55,6 +56,7 @@ impl MockService {
             learning_mode: false,
             fast_path_override: false,
             advisory: None,
+            tier1: None,
         };
         let dropper = AlertRecord {
             id: 3,
@@ -69,6 +71,7 @@ impl MockService {
             learning_mode: false,
             fast_path_override: false,
             advisory: None,
+            tier1: None,
         };
 
         Self {
@@ -78,7 +81,7 @@ impl MockService {
             incidents: vec![
                 IncidentRecord {
                     alert: ransomware,
-                    risk_score: 0.94,
+                    risk_score: Some(0.94),
                     tier2_verdict: Some("malicious".into()),
                     tier2_summary: Some(
                         "A process wrote many high-entropy files in a few seconds.".into(),
@@ -89,7 +92,7 @@ impl MockService {
                 },
                 IncidentRecord {
                     alert: powershell,
-                    risk_score: 0.81,
+                    risk_score: Some(0.81),
                     tier2_verdict: Some("suspicious".into()),
                     tier2_summary: Some(
                         "Encoded PowerShell started and then reached an unfamiliar address.".into(),
@@ -100,7 +103,7 @@ impl MockService {
                 },
                 IncidentRecord {
                     alert: dropper,
-                    risk_score: 0.88,
+                    risk_score: Some(0.88),
                     tier2_verdict: Some("malicious".into()),
                     tier2_summary: Some(
                         "An unsigned file from a public folder was isolated in the vault.".into(),

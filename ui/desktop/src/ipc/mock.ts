@@ -185,7 +185,10 @@ function trayFrom(
       protection_label: "Action Required",
     };
   }
-  if (incidents.some((incident) => incident.risk_score >= 0.65)) {
+  if (incidents.some((incident) =>
+    (incident.risk_score ?? 0) >= 0.65 ||
+    ["critical", "high", "medium"].includes(incident.alert.severity.toLowerCase()),
+  )) {
     return {
       tray_state: "triage_active" as const,
       protection_label: "At Risk",
