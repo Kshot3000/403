@@ -10,6 +10,7 @@ const CAPACITY: usize = 4;
 /// Untrusted local data. The worker must sanitize fields before prompt assembly.
 /// Deliberately neither Debug nor Serialize.
 pub struct TriageCandidate {
+    alert_ids: Vec<i64>,
     queued_at: tokio::time::Instant,
     pub event: TelemetryEvent,
     pub risk_score: f32,
@@ -21,6 +22,8 @@ pub struct TriageCandidate {
 pub struct TriageQueue {
     sender: Option<mpsc::Sender<TriageCandidate>>,
     dropped: u64,
+    reviews: Option<mpsc::Receiver<worker::Advisory>>,
+    recent: std::collections::VecDeque<worker::Advisory>,
 }
 
 impl TriageQueue {
@@ -30,8 +33,58 @@ impl TriageQueue {
             return None;
         }
         let (tx, rx) = mpsc::channel(CAPACITY);
+        self.reviews = None;
+        self.recent.clear();
         self.sender = Some(tx);
         Some(rx)
+    }
+
+    /// Spawn the returned task outside the runtime lock. No worker runs by default.
+    /// When the UI stops polling, the bounded output queue throttles inference.
+    pub fn review_worker<M: worker::LocalModel + 'static>(
+        &mut self,
+        create: impl FnMut() -> M + Send + 'static,
+    ) -> Option<impl std::future::Future<Output = worker::WorkerStats> + Send + 'static> {
+        let (task, reviews) = worker::worker(self.subscribe()?, create);
+        self.reviews = Some(reviews);
+        Some(task)
+    }
+
+    /// Attach only to the original SQLite rows. A PID or replayed event UUID
+    /// alone cannot associate a new alert with a previous model response.
+    pub(crate) fn attach_reviews(&mut self, alerts: &mut [common::AlertRecord]) {
+        let Some(rx) = &mut self.reviews else { return };
+        // Bound work under the service lock even if the producer keeps refilling.
+        for _ in 0..CAPACITY {
+            let Ok(mut review) = rx.try_recv() else { break };
+            // The review UI only needs a verdict and plain-text summary.
+            review.indicators.clear();
+            if self.recent.len() == 32 {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(review);
+        }
+        self.recent
+            .retain(|r| r.completed.elapsed() < std::time::Duration::from_secs(300));
+        if self.recent.is_empty() {
+            return;
+        }
+        for alert in alerts {
+            let Ok(event_id) = uuid::Uuid::parse_str(&alert.event_id) else {
+                continue;
+            };
+            if let Some(review) = self
+                .recent
+                .iter()
+                .rev()
+                .find(|r| r.event_id == event_id && r.alert_ids.contains(&alert.id))
+            {
+                alert.advisory = Some(common::ipc::AlertAdvisory {
+                    verdict: review.verdict,
+                    summary: review.summary.clone(),
+                });
+            }
+        }
     }
 
     pub fn dropped(&self) -> u64 {
@@ -62,6 +115,7 @@ impl TriageQueue {
             return;
         }
         permit.send(TriageCandidate {
+            alert_ids: outcome.alert_ids.clone(),
             queued_at: tokio::time::Instant::now(),
             event: TelemetryEvent {
                 event_id: event.event_id,

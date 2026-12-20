@@ -923,4 +923,70 @@ mod tests {
         assert!(outcome.tier2_recommended);
         let _ = fs::remove_dir_all(vault);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_is_ephemeral_and_scoped_to_the_original_alert() {
+        use crate::triage::{worker::LocalModel, TriageCandidate};
+        use common::{IpcRequest, IpcResponse, Tier2TriageVerdict};
+        struct Synthetic;
+        impl LocalModel for Synthetic {
+            async fn evaluate(&mut self, _: TriageCandidate) -> Option<Tier2TriageVerdict> {
+                Some(Tier2TriageVerdict {
+                    verdict: common::VerdictLevel::Suspicious,
+                    confidence: 0.8,
+                    mitre_tactic: common::MitreTactic::Execution,
+                    recommended_action: ContainmentAction::QuarantineFile,
+                    plain_english_summary: "Synthetic explanation".into(),
+                    key_indicators: vec!["private indicator".into()],
+                })
+            }
+        }
+        fn list(runtime: &mut ServiceRuntime) -> Vec<common::AlertRecord> {
+            let response = crate::handle_request(runtime, IpcRequest::ListAlerts { limit: 50 });
+            let mut frame = Vec::new();
+            common::write_frame(&mut frame, &response).unwrap();
+            let payload = std::str::from_utf8(&frame[4..]).unwrap();
+            assert!(!payload.contains("private indicator"));
+            assert!(!payload.contains("quarantine_file"));
+            let IpcResponse::Alerts { alerts } = common::read_frame(&mut frame.as_slice()).unwrap()
+            else {
+                panic!("expected alerts")
+            };
+            alerts
+        }
+        let vault = temp_vault();
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        let task = runtime.triage.review_worker(|| Synthetic).unwrap();
+        let handle = tokio::spawn(task);
+        let event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
+        let obs = || observation(0, 0.0, event.timestamp_utc);
+        process_event(&mut runtime, &event, obs()).unwrap();
+        tokio::task::yield_now().await;
+        // Replay the same PID and event UUID without submitting another request.
+        process_historical_event(&mut runtime, &event, obs()).unwrap();
+        let rows = list(&mut runtime);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].advisory.is_none());
+        assert_eq!(
+            rows[1].advisory.as_ref().unwrap().summary,
+            "Synthetic explanation"
+        );
+        assert!(!format!("{:?}", rows[1]).contains("Synthetic explanation"));
+        assert!(runtime
+            .store
+            .list_alerts(50)
+            .unwrap()
+            .iter()
+            .all(|a| a.advisory.is_none()));
+        assert!(runtime
+            .store
+            .list_containment_actions(10)
+            .unwrap()
+            .is_empty());
+        tokio::time::advance(std::time::Duration::from_secs(300)).await;
+        assert!(list(&mut runtime).iter().all(|a| a.advisory.is_none()));
+        drop(runtime);
+        handle.await.unwrap();
+        let _ = fs::remove_dir_all(vault);
+    }
 }

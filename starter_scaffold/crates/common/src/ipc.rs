@@ -10,6 +10,20 @@ use std::io::{self, Read, Write};
 /// Maximum accepted JSON payload size (1 MiB).
 pub const IPC_MAX_FRAME_BYTES: u32 = 1_048_576;
 
+/// Ephemeral display data only. Never interpret summary text as an action.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertAdvisory {
+    pub verdict: crate::VerdictLevel,
+    pub summary: String,
+}
+
+impl std::fmt::Debug for AlertAdvisory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AlertAdvisory([redacted])")
+    }
+}
+
 /// One persisted guardrail / baseline alert returned over IPC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertRecord {
@@ -24,6 +38,8 @@ pub struct AlertRecord {
     pub action_taken: ContainmentAction,
     pub learning_mode: bool,
     pub fast_path_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<AlertAdvisory>,
 }
 
 /// Quarantine vault metadata row. File bytes live under [`crate::QUARANTINE_VAULT_DIR`].

@@ -51,7 +51,10 @@ pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcR
             },
         },
         IpcRequest::ListAlerts { limit } => match runtime.store.list_alerts(limit.max(1)) {
-            Ok(alerts) => IpcResponse::Alerts { alerts },
+            Ok(mut alerts) => {
+                runtime.triage.attach_reviews(&mut alerts);
+                IpcResponse::Alerts { alerts }
+            }
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },

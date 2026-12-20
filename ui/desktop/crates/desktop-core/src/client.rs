@@ -238,7 +238,7 @@ fn overlay_ledger(incidents: &mut [IncidentRecord], actions: &[ContainmentLedger
 }
 
 /// Best-effort incident mapping when the service only returns [`AlertRecord`].
-pub fn incident_from_alert(alert: AlertRecord) -> IncidentRecord {
+pub fn incident_from_alert(mut alert: AlertRecord) -> IncidentRecord {
     let risk_score = match alert.severity.to_ascii_lowercase().as_str() {
         "critical" => 0.95,
         "high" => 0.85,
@@ -253,9 +253,17 @@ pub fn incident_from_alert(alert: AlertRecord) -> IncidentRecord {
     } else {
         None
     };
+    let advisory = alert.advisory.take();
     IncidentRecord {
-        tier2_summary: Some(alert.summary.clone()),
-        tier2_verdict: None,
+        tier2_verdict: advisory.as_ref().map(|note| {
+            match note.verdict {
+                common::VerdictLevel::Benign => "benign",
+                common::VerdictLevel::Suspicious => "suspicious",
+                common::VerdictLevel::Malicious => "malicious",
+            }
+            .to_owned()
+        }),
+        tier2_summary: advisory.map(|note| note.summary),
         risk_score,
         suspended,
         firewall_rule,
@@ -277,4 +285,30 @@ pub fn quarantine_inventory_paths(entries: &[QuarantineRecord]) -> Vec<String> {
         .iter()
         .map(|entry| entry.vault_path.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod advisory_tests {
+    use super::*;
+
+    #[test]
+    fn optional_assessment_preserves_original_alert_and_actions() {
+        let mut alert = crate::mock::MockService::seeded().incidents[0]
+            .alert
+            .clone();
+        let legacy = serde_json::to_value(&alert).unwrap();
+        assert!(legacy.get("advisory").is_none());
+        let before = incident_from_alert(serde_json::from_value(legacy).unwrap());
+        assert!(before.tier2_summary.is_none() && before.tier2_verdict.is_none());
+        alert.advisory = Some(common::ipc::AlertAdvisory {
+            verdict: common::VerdictLevel::Benign,
+            summary: "Synthetic assessment".into(),
+        });
+        let after = incident_from_alert(alert);
+        assert_eq!(after.tier2_summary.as_deref(), Some("Synthetic assessment"));
+        assert_eq!(after.tier2_verdict.as_deref(), Some("benign"));
+        assert_eq!(before.alert, after.alert);
+        assert_eq!(before.suspended, after.suspended);
+        assert_eq!(before.risk_score, after.risk_score);
+    }
 }

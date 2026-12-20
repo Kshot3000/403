@@ -447,6 +447,7 @@ impl BaselineStore {
                 fast_path_override,
             ) = row.context("failed to decode alert row")?;
             alerts.push(AlertRecord {
+                advisory: None,
                 id,
                 event_id,
                 timestamp_utc,
