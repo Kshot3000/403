@@ -21,6 +21,7 @@ use common::{
 };
 use containment::{ContainmentRequest, MockProcess, ProcessController};
 use inference::Tier1Scorer;
+use service::authenticode::AuthenticodeCache;
 use service::baseline::NewContainmentAction;
 use service::guardrails::GuardrailRule;
 use service::ipc::handle_request;
@@ -57,6 +58,7 @@ impl Lab {
             store,
             scorer: Tier1Scorer::fallback(),
             engine,
+            authenticode: AuthenticodeCache::platform_default(),
         };
         let started = t0();
         runtime

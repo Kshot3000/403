@@ -51,12 +51,15 @@ pub fn process_event(
     event: &TelemetryEvent,
     observation: PipelineObservation,
 ) -> Result<PipelineOutcome> {
+    let mut enriched = event.clone();
+    runtime.authenticode.enrich_process(&mut enriched.process);
     let ServiceRuntime {
         store,
         scorer,
         engine,
+        authenticode: _,
     } = runtime;
-    process_event_with(store, scorer, engine, event, observation)
+    process_event_with(store, scorer, engine, &enriched, observation)
 }
 
 /// Same pipeline with explicit scorer / engine backends (tests inject mocks).
