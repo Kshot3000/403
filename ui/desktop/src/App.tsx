@@ -1,3 +1,4 @@
+import { scoringSummary } from "./state/scoring";
 import { useEffect, useState } from "react";
 import {
   getSnapshot,
@@ -43,8 +44,9 @@ export default function App() {
     try {
       setSnapshot(await getSnapshot());
       setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+    } catch {
+      setSnapshot(null);
+      setError("Unable to refresh local service status.");
     }
   }
 
@@ -105,7 +107,7 @@ export default function App() {
         </div>
         <div className="product">LOCAL AI ENDPOINT DEFENSE</div>
         <div className={`pill ${pillClass}`}>
-          {snapshot?.protection_label ?? "Loading"}
+          {snapshot?.protection_label ?? (error ? "Unavailable" : "Loading")}
         </div>
       </header>
 
@@ -198,9 +200,15 @@ function Dashboard({
         </div>
       </dl>
       <section className="panel">
+        <h2>Local scoring</h2>
+        <p className={snapshot.scoring_health?.last_score_failed ? "banner" : "meta"} role="status">
+          {scoringSummary(snapshot)}
+        </p>
+      </section>
+      <section className="panel">
         <h2>Live shield</h2>
         <p className="meta">
-          Protection stays on this PC. Tray state is {snapshot.tray_state.replaceAll("_", " ")}.
+          Tray state is {snapshot.tray_state.replaceAll("_", " ")}.
           Active budget {snapshot.ram_budget_mb} MB
           {snapshot.window_mode === "hidden_to_tray" ? " (tray)" : ""}.
           {active.length > 0
@@ -362,7 +370,7 @@ function Settings({ snapshot }: { snapshot: DesktopSnapshot }) {
         <div>
           <dt>TIER 1</dt>
           <dd>
-            {snapshot.model.tier1_model} · {snapshot.model.tier1_loaded ? "loaded" : "idle"}
+            {scoringSummary(snapshot)}
           </dd>
         </div>
         <div>

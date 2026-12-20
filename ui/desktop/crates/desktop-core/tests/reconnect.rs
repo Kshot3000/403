@@ -83,3 +83,56 @@ fn ping_after_reconnect_uses_live_service_name() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn optional_health_never_reuses_stale_data_or_replaces_service_status() {
+    use desktop_core::{DesktopError, DesktopResponse};
+    struct Probe(MockTransport, u8);
+    impl IpcTransport for Probe {
+        fn roundtrip(&mut self, request: &DesktopRequest) -> desktop_core::Result<DesktopResponse> {
+            if matches!(request, DesktopRequest::GetScoringHealth) {
+                match self.1 {
+                    4 => return Err(DesktopError::Disconnected),
+                    5 => {
+                        self.0.service_mut().connected = false;
+                        return Err(DesktopError::Disconnected);
+                    }
+                    1 => return Err(DesktopError::Unsupported("old service".into())),
+                    2 => {
+                        return Ok(DesktopResponse::ScoringHealth(
+                            desktop_core::protocol::ScoringHealth {
+                                backend: common::ipc::ScoringBackend::Onnx,
+                                evaluations: 1,
+                                scoring_failures: 2,
+                                last_score_failed: Some(true),
+                            },
+                        ))
+                    }
+                    3 => {
+                        return Ok(DesktopResponse::Error {
+                            message: "private-fixture-path".into(),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            self.0.roundtrip(request)
+        }
+    }
+    let mut client = DesktopClient::new(Probe(MockTransport::new(), 0));
+    assert!(client.snapshot().scoring_health.is_some());
+    for mode in 1..=4 {
+        client.transport_mut().1 = mode;
+        let snapshot = client.snapshot();
+        assert!(snapshot.connected);
+        assert!(snapshot.scoring_health.is_none());
+        assert!(!serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains("private-fixture-path"));
+    }
+    client.transport_mut().1 = 0;
+    assert!(client.snapshot().scoring_health.is_some());
+    client.transport_mut().1 = 5;
+    assert!(!client.snapshot().connected);
+    assert!(client.snapshot().scoring_health.is_none());
+}

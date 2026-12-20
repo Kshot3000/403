@@ -81,7 +81,15 @@ export interface ModelStatus {
   models_dir: string;
 }
 
+export interface ScoringHealth {
+  backend: "onnx" | "heuristic" | "unknown";
+  evaluations: number;
+  scoring_failures: number;
+  last_score_failed: boolean | null;
+}
+
 export interface DesktopSnapshot {
+  scoring_health?: ScoringHealth | null;
   product: string;
   ui_binary: string;
   service_name: string;
