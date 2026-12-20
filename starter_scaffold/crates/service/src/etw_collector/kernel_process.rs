@@ -19,6 +19,11 @@ const PROVIDER: Uuid = match Uuid::try_parse(GUID_KERNEL_PROCESS) {
     Err(_) => panic!("invalid Kernel-Process GUID"),
 };
 
+/// Metadata check only. Full payload validation stays on the decoder worker.
+pub(super) fn supported_lifecycle(provider: Uuid, id: u16, version: u8) -> bool {
+    provider == PROVIDER && matches!((id, version), (1, 0..=3) | (2, 0..=2))
+}
+
 /// Creation time is the payload FILETIME, including its 100 ns precision.
 /// Sequence numbers distinguish generations on newer provider versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +118,7 @@ impl<'a> Fields<'a> {
 /// Only the listed manifest versions are accepted. Unknown layouts must
 /// be counted separately by the provider adapter, never guessed by length.
 pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Record, Error> {
-    if provider != PROVIDER || !matches!((id, version), (1, 0..=3) | (2, 0..=2)) {
+    if !supported_lifecycle(provider, id, version) {
         return Err(Error::Unsupported);
     }
     if data.len() > u16::MAX as usize {
