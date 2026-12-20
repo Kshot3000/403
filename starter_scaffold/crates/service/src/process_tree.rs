@@ -7,7 +7,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use common::{shannon_entropy, WindowMetrics60s};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::RwLock;
 
 /// Default sliding window used by Tier 1 metrics.
@@ -33,6 +33,10 @@ impl<T> Samples<T> {
         let end = self.0.partition_point(|(at, _)| *at <= to);
         let begin = self.0.partition_point(|(at, _)| *at < from).min(end);
         self.0.range(begin..end).map(|(_, value)| value)
+    }
+
+    fn oldest(&self) -> Option<DateTime<Utc>> {
+        self.0.front().map(|(at, _)| *at)
     }
 
     fn expire(&mut self, cutoff: DateTime<Utc>) {
@@ -78,6 +82,19 @@ pub struct ProcessNode {
 }
 
 impl ProcessNode {
+    fn oldest_evidence(&self) -> Option<DateTime<Utc>> {
+        [
+            self.file_writes.oldest(),
+            self.file_renames.oldest(),
+            self.child_spawns.oldest(),
+            self.connections.oldest(),
+            self.stopped_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     pub(crate) fn active_at(&self, at: DateTime<Utc>) -> bool {
         self.started_at <= at && self.stopped_at.is_none_or(|end| at <= end)
     }
@@ -111,6 +128,8 @@ impl ProcessNode {
 #[derive(Debug)]
 pub struct ProcessTreeGraph {
     window: Duration,
+    // One entry per PID with samples or an exit. Idle live nodes need no timer.
+    expiry: BTreeSet<(DateTime<Utc>, u32)>,
     nodes: HashMap<u32, ProcessNode>,
     children: HashMap<u32, HashSet<u32>>,
 }
@@ -129,6 +148,7 @@ impl ProcessTreeGraph {
     pub fn with_window(window: Duration) -> Self {
         Self {
             window,
+            expiry: BTreeSet::new(),
             nodes: HashMap::new(),
             children: HashMap::new(),
         }
@@ -251,8 +271,7 @@ impl ProcessTreeGraph {
             if now <= existing.started_at || existing.stopped_at.is_some_and(|stop| now < stop) {
                 return;
             }
-            self.unlink_child(existing.parent_pid, pid);
-            self.children.remove(&pid);
+            self.forget_process(pid);
         } else if let Some(waiting) = self.children.get_mut(&pid) {
             // A parent start can arrive after its child. Keep only possible edges.
             waiting.retain(|child| self.nodes.get(child).is_some_and(|n| n.started_at >= now));
@@ -275,27 +294,27 @@ impl ProcessTreeGraph {
                 .is_none_or(|parent| parent.active_at(now))
         {
             self.children.entry(parent_pid).or_default().insert(pid);
-            if let Some(parent) = self.nodes.get_mut(&parent_pid) {
-                parent.child_spawns.record(now, ());
-            }
+            self.update_active(parent_pid, now, |parent| {
+                parent.child_spawns.record(now, ())
+            });
         }
     }
 
     pub fn record_process_stop(&mut self, pid: u32, now: DateTime<Utc>) {
         self.prune(now);
-        if let Some(node) = self.nodes.get_mut(&pid).filter(|n| n.active_at(now)) {
+        self.update_active(pid, now, |node| {
             node.stopped_at = Some(now);
             // A stop can be delivered after activity from a different lifetime.
             node.file_writes.stop(now);
             node.file_renames.stop(now);
             node.child_spawns.stop(now);
             node.connections.stop(now);
-        }
+        });
     }
 
     pub fn record_file_write(&mut self, pid: u32, entropy: f32, now: DateTime<Utc>) {
         self.prune(now);
-        if let Some(node) = self.nodes.get_mut(&pid).filter(|n| n.active_at(now)) {
+        self.update_active(pid, now, |node| {
             // Preserve the write count without treating an invalid measurement
             // as evidence of high entropy or serializing a non-numeric value.
             let entropy = if entropy.is_finite() {
@@ -304,7 +323,7 @@ impl ProcessTreeGraph {
                 0.0
             };
             node.file_writes.record(now, entropy);
-        }
+        });
     }
 
     pub fn record_file_write_buffer(&mut self, pid: u32, data: &[u8], now: DateTime<Utc>) {
@@ -313,9 +332,9 @@ impl ProcessTreeGraph {
 
     pub fn record_file_rename(&mut self, pid: u32, now: DateTime<Utc>) {
         self.prune(now);
-        if let Some(node) = self.nodes.get_mut(&pid).filter(|n| n.active_at(now)) {
+        self.update_active(pid, now, |node| {
             node.file_renames.record(now, ());
-        }
+        });
     }
 
     pub fn record_network_connect(
@@ -326,10 +345,10 @@ impl ProcessTreeGraph {
         now: DateTime<Utc>,
     ) {
         self.prune(now);
-        if let Some(node) = self.nodes.get_mut(&pid).filter(|n| n.active_at(now)) {
+        self.update_active(pid, now, |node| {
             node.connections
                 .record(now, (remote_ip.into(), outbound_bytes));
-        }
+        });
     }
 
     /// Snapshot of schema `metrics_window_60s` for `pid` at `now`.
@@ -394,33 +413,61 @@ impl ProcessTreeGraph {
         node.file_writes.summary(cutoff, now)
     }
 
-    /// Drop metric samples older than the window and evict stopped processes
-    /// whose stop time is outside the window. Live processes stay for lineage.
+    fn update_active(
+        &mut self,
+        pid: u32,
+        at: DateTime<Utc>,
+        update: impl FnOnce(&mut ProcessNode),
+    ) {
+        let Some(node) = self.nodes.get_mut(&pid).filter(|n| n.active_at(at)) else {
+            return;
+        };
+        let before = node.oldest_evidence();
+        update(node);
+        let after = node.oldest_evidence();
+        // Ordered appends usually leave the oldest sample unchanged. A delayed
+        // sample or earlier stop can move the deadline backwards.
+        if before != after {
+            if let Some(old) = before {
+                self.expiry.remove(&(old, pid));
+            }
+            if let Some(new) = after {
+                self.expiry.insert((new, pid));
+            }
+        }
+    }
+
+    /// Expire only due nodes. A sample exactly at the cutoff is still valid.
     pub fn prune(&mut self, now: DateTime<Utc>) {
         let cutoff = now - self.window;
-        let mut expired_pids = Vec::new();
-
-        for node in self.nodes.values_mut() {
+        while let Some(&(oldest, pid)) = self.expiry.first() {
+            if oldest >= cutoff {
+                break;
+            }
+            self.expiry.pop_first();
+            let Some(node) = self.nodes.get_mut(&pid) else {
+                continue;
+            };
+            if node.stopped_at.is_some_and(|stop| stop < cutoff) {
+                self.forget_process(pid);
+                continue;
+            }
             node.file_writes.expire(cutoff);
             node.file_renames.expire(cutoff);
             node.child_spawns.expire(cutoff);
             node.connections.expire(cutoff);
-
-            if let Some(stopped_at) = node.stopped_at {
-                if stopped_at < cutoff {
-                    expired_pids.push(node.pid);
-                }
+            if let Some(next) = node.oldest_evidence() {
+                self.expiry.insert((next, pid));
             }
-        }
-
-        for pid in expired_pids {
-            self.forget_process(pid);
         }
     }
 
     /// Discard an obsolete lifetime without inventing an exit timestamp.
     pub(crate) fn forget_process(&mut self, pid: u32) {
         if let Some(node) = self.nodes.remove(&pid) {
+            if let Some(at) = node.oldest_evidence() {
+                self.expiry.remove(&(at, pid));
+            }
             self.unlink_child(node.parent_pid, pid);
             self.children.remove(&pid);
         }
@@ -484,6 +531,54 @@ mod tests {
             Some(name.to_string()),
             now,
         );
+    }
+
+    #[test]
+    fn expiry_is_bounded_across_busy_idle_and_reused_pids() {
+        let mut g = ProcessTreeGraph::new();
+        let t = t0();
+        for pid in 1..=1024 {
+            start(&mut g, pid, 0, "idle.exe", t);
+        }
+        assert!(g.expiry.is_empty());
+        for ms in 0..4096 {
+            g.record_file_rename(1, t + Duration::milliseconds(ms));
+        }
+        assert_eq!(g.expiry.len(), 1);
+        g.record_process_stop(1, t + Duration::seconds(5));
+        start(&mut g, 1, 0, "new.exe", t + Duration::seconds(6));
+        assert!(g.expiry.is_empty());
+        g.record_file_write(1, 2.0, t + Duration::seconds(7));
+        g.prune(t + Duration::seconds(66));
+        assert_eq!(g.get(1).unwrap().image_name, "new.exe");
+        assert_eq!(g.expiry.len(), 1);
+        g.forget_process(1);
+        assert!(g.expiry.is_empty());
+    }
+
+    #[test]
+    fn expiry_reindexes_late_samples_ties_and_stops_at_inclusive_cutoff() {
+        let mut g = ProcessTreeGraph::new();
+        let at = |s| t0() + Duration::seconds(s);
+        start(&mut g, 1, 0, "parent.exe", at(0));
+        start(&mut g, 2, 1, "child.exe", at(5));
+        g.record_network_connect(1, "192.0.2.1", 12, at(8));
+        g.record_file_write(1, 1.0, at(2));
+        g.record_file_rename(2, at(5));
+        g.record_process_stop(2, at(9));
+        g.prune(at(62));
+        assert_eq!(g.expiry.first(), Some(&(at(2), 1)));
+        g.prune(at(65));
+        assert_eq!(g.expiry, BTreeSet::from([(at(5), 1), (at(5), 2)]));
+        assert!(g.get(1).unwrap().file_writes.0.is_empty());
+        g.prune(at(66));
+        assert_eq!(g.expiry, BTreeSet::from([(at(8), 1), (at(9), 2)]));
+        g.prune(at(69));
+        assert!(g.get(2).is_some());
+        g.prune(at(69) + Duration::nanoseconds(1));
+        assert!(g.get(2).is_none());
+        assert!(g.expiry.is_empty());
+        assert!(g.children_of(1).is_empty());
     }
 
     #[test]
