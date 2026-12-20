@@ -21,6 +21,13 @@ import {
   rollbackCommandFor,
   rollbackLabel,
 } from "./state/containment";
+import {
+  disconnectedBannerText,
+  disconnectedBannerTitle,
+  isServiceDisconnected,
+  RETRY_CONNECTION_LABEL,
+  SNAPSHOT_POLL_MS,
+} from "./state/connection";
 import { restorableEntries, vaultLabel } from "./state/quarantine";
 
 type Tab = "dashboard" | "alerts" | "quarantine" | "settings";
@@ -43,6 +50,10 @@ export default function App() {
 
   useEffect(() => {
     void refresh();
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, SNAPSHOT_POLL_MS);
+    return () => window.clearInterval(timer);
   }, []);
 
   async function run(action: () => Promise<{ detail?: string; snapshot?: DesktopSnapshot } | DesktopSnapshot>) {
@@ -125,6 +136,17 @@ export default function App() {
       ) : null}
       {error ? <p className="error">{error}</p> : null}
       {notice ? <p className="banner">{notice}</p> : null}
+      {isServiceDisconnected(snapshot) ? (
+        <section className="panel disconnected-banner" role="alert">
+          <h2>{disconnectedBannerTitle()}</h2>
+          <p className="meta">{disconnectedBannerText(snapshot)}</p>
+          <div className="actions">
+            <button className="primary" type="button" onClick={() => void refresh()}>
+              {RETRY_CONNECTION_LABEL}
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       {tab === "dashboard" && snapshot ? (
         <Dashboard snapshot={snapshot} onTray={() => run(() => minimizeToTray())} />

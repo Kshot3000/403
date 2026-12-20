@@ -2,7 +2,8 @@
 //! can test it without the Tauri runtime or WebKit2GTK.
 
 pub use desktop_core::{
-    dispatch, DesktopClient, DesktopSnapshot, MockTransport, TrayState, WindowMode, UI_BINARY,
+    dispatch, DesktopBackend, DesktopClient, DesktopLaunchOptions, DesktopSnapshot, MockTransport,
+    TrayState, WindowMode, UI_BINARY,
 };
 
 /// Canonical invoke command names exposed to the React console.
@@ -31,6 +32,17 @@ mod tests {
         assert!(UI_COMMANDS.contains(&"restore_quarantine"));
         assert!(UI_COMMANDS.contains(&"list_containment_actions"));
         assert!(UI_COMMANDS.contains(&"rollback_containment"));
+    }
+
+    #[test]
+    fn live_backend_stays_disconnected_without_mock_opt_in() {
+        let options = DesktopLaunchOptions::parse(["403.exe"], None);
+        let mut backend = DesktopBackend::from_options(&options);
+        let snapshot = backend.snapshot();
+        assert!(!backend.is_mock());
+        assert!(!snapshot.connected);
+        assert_eq!(snapshot.tray_state, TrayState::Disconnected);
+        assert!(snapshot.incidents.is_empty());
     }
 
     #[test]

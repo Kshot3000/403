@@ -118,6 +118,11 @@ button.ghost {
   color: var(--muted);
   font-size: 0.9rem;
 }
+.disconnected-banner {
+  border-color: #5a4630;
+  background: linear-gradient(155deg, #221910, var(--panel) 70%);
+}
+.disconnected-banner h2 { margin-bottom: 8px; }
 .error { color: var(--bad); }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
 

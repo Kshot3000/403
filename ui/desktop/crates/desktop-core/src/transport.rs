@@ -1,10 +1,13 @@
 //! IPC transports: in-memory mock for Linux tests, named pipe on Windows.
 
+#[cfg(windows)]
+use crate::error::is_disconnect_io;
 use crate::error::{DesktopError, Result};
 use crate::mock::MockService;
 use crate::protocol::{DesktopRequest, DesktopResponse, ModelStatus};
 use common::{read_frame, write_frame, IPC_PIPE_NAME};
 use std::io::{Read, Write};
+use std::time::Duration;
 
 /// Request/response transport used by [`crate::client::DesktopClient`].
 pub trait IpcTransport {
@@ -95,10 +98,14 @@ impl NamedPipeTransport {
             .write(true)
             .open(IPC_PIPE_NAME)
             .map_err(|err| {
-                DesktopError::Io(std::io::Error::new(
-                    err.kind(),
-                    format!("failed to open {IPC_PIPE_NAME}: {err}"),
-                ))
+                if is_disconnect_io(&err) {
+                    DesktopError::Disconnected
+                } else {
+                    DesktopError::Io(std::io::Error::new(
+                        err.kind(),
+                        format!("failed to open {IPC_PIPE_NAME}: {err}"),
+                    ))
+                }
             })?;
         Ok(Self { pipe })
     }
@@ -110,11 +117,25 @@ impl IpcTransport for NamedPipeTransport {
         let Some(common_request) = request.as_common() else {
             return desktop_only_response(request);
         };
-        write_frame(&mut self.pipe, &common_request)?;
-        self.pipe.flush()?;
-        let response: common::IpcResponse = read_frame(&mut self.pipe)
-            .map_err(|err| DesktopError::Protocol(format!("named pipe decode failed: {err}")))?;
+        write_frame(&mut self.pipe, &common_request).map_err(map_pipe_io)?;
+        self.pipe.flush().map_err(map_pipe_io)?;
+        let response: common::IpcResponse = read_frame(&mut self.pipe).map_err(|err| {
+            if is_disconnect_io(&err) {
+                DesktopError::Disconnected
+            } else {
+                DesktopError::Protocol(format!("named pipe decode failed: {err}"))
+            }
+        })?;
         Ok(DesktopResponse::from_common(response))
+    }
+}
+
+#[cfg(windows)]
+fn map_pipe_io(err: std::io::Error) -> DesktopError {
+    if is_disconnect_io(&err) {
+        DesktopError::Disconnected
+    } else {
+        DesktopError::Io(err)
     }
 }
 
@@ -140,6 +161,180 @@ impl IpcTransport for NamedPipeTransport {
             "named pipe transport requires Windows 10/11".into(),
         ))
     }
+}
+
+/// Bounded reconnect policy so a UI command cannot hang on a down pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    /// Connect attempts per command, including the first try.
+    pub max_attempts: u32,
+    /// Delay before the second attempt. Later attempts double this, capped.
+    pub initial_backoff: Duration,
+    /// Upper bound on a single backoff sleep.
+    pub max_backoff: Duration,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(40),
+            max_backoff: Duration::from_millis(160),
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// No sleeps. Used by unit tests that drive a fake service.
+    pub fn immediate() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        }
+    }
+
+    fn backoff_for_attempt(self, attempt: u32) -> Duration {
+        if attempt == 0 || self.initial_backoff.is_zero() {
+            return Duration::ZERO;
+        }
+        let shift = attempt.saturating_sub(1).min(8);
+        let millis = self
+            .initial_backoff
+            .as_millis()
+            .saturating_mul(1u128 << shift);
+        let capped = millis.min(self.max_backoff.as_millis());
+        Duration::from_millis(capped as u64)
+    }
+}
+
+/// Lazily opens an IPC session and reconnects after broken-pipe / disconnect.
+///
+/// Each command tries a bounded number of connects. Failure returns
+/// [`DesktopError::Disconnected`] instead of substituting mock alerts.
+pub struct ReconnectingTransport<T, F>
+where
+    T: IpcTransport,
+    F: FnMut() -> Result<T>,
+{
+    connect: F,
+    session: Option<T>,
+    policy: ReconnectPolicy,
+    last_error: Option<String>,
+}
+
+impl<T, F> ReconnectingTransport<T, F>
+where
+    T: IpcTransport,
+    F: FnMut() -> Result<T>,
+{
+    /// Lazy transport: the first command opens the pipe.
+    pub fn new(connect: F) -> Self {
+        Self::with_policy(connect, ReconnectPolicy::default())
+    }
+
+    pub fn with_policy(connect: F, policy: ReconnectPolicy) -> Self {
+        Self {
+            connect,
+            session: None,
+            policy,
+            last_error: None,
+        }
+    }
+
+    /// True after a successful connect that has not since dropped.
+    pub fn is_connected(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Last connect or disconnect message, if any.
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn drop_session(&mut self, reason: impl Into<String>) {
+        self.session = None;
+        self.last_error = Some(reason.into());
+    }
+
+    fn ensure_session(&mut self) -> Result<()> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        let attempts = self.policy.max_attempts.max(1);
+        let mut last = DesktopError::Disconnected;
+        for attempt in 0..attempts {
+            let delay = self.policy.backoff_for_attempt(attempt);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            match (self.connect)() {
+                Ok(session) => {
+                    self.session = Some(session);
+                    self.last_error = None;
+                    return Ok(());
+                }
+                Err(err) => {
+                    last = if err.is_disconnect() {
+                        DesktopError::Disconnected
+                    } else {
+                        err
+                    };
+                    self.last_error = Some(last.to_string());
+                }
+            }
+        }
+        Err(if last.is_disconnect() {
+            DesktopError::Disconnected
+        } else {
+            last
+        })
+    }
+}
+
+impl<T, F> IpcTransport for ReconnectingTransport<T, F>
+where
+    T: IpcTransport,
+    F: FnMut() -> Result<T>,
+{
+    fn roundtrip(&mut self, request: &DesktopRequest) -> Result<DesktopResponse> {
+        self.ensure_session()?;
+        let first = self
+            .session
+            .as_mut()
+            .expect("session established")
+            .roundtrip(request);
+        match first {
+            Ok(response) => Ok(response),
+            Err(err) if err.is_disconnect() => {
+                self.drop_session(err.to_string());
+                self.ensure_session()?;
+                match self
+                    .session
+                    .as_mut()
+                    .expect("session re-established")
+                    .roundtrip(request)
+                {
+                    Ok(response) => Ok(response),
+                    Err(retry_err) if retry_err.is_disconnect() => {
+                        self.drop_session(retry_err.to_string());
+                        Err(DesktopError::Disconnected)
+                    }
+                    Err(retry_err) => Err(retry_err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Live reconnecting client for `\\.\pipe\403Ipc`.
+pub type LivePipeTransport =
+    ReconnectingTransport<NamedPipeTransport, fn() -> Result<NamedPipeTransport>>;
+
+/// Construct the live named-pipe transport used by `403.exe`.
+pub fn live_pipe_transport() -> LivePipeTransport {
+    ReconnectingTransport::new(NamedPipeTransport::connect)
 }
 
 /// Byte-stream helper used by tests that want explicit Read/Write framing.
@@ -241,5 +436,151 @@ mod tests {
                 action_id: "act-suspend-4242".into(),
             }
         );
+    }
+
+    use crate::client::DesktopClient;
+    use crate::tray::TrayState;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    #[derive(Clone)]
+    struct FakePipeControl {
+        up: Arc<AtomicBool>,
+        drop_next: Arc<AtomicBool>,
+    }
+
+    impl FakePipeControl {
+        fn new(up: bool) -> Self {
+            Self {
+                up: Arc::new(AtomicBool::new(up)),
+                drop_next: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn connect(&self) -> Result<FakeSession> {
+            if self.up.load(Ordering::SeqCst) {
+                Ok(FakeSession {
+                    drop_next: self.drop_next.clone(),
+                    inner: MockTransport::new(),
+                })
+            } else {
+                Err(DesktopError::Disconnected)
+            }
+        }
+    }
+
+    struct FakeSession {
+        drop_next: Arc<AtomicBool>,
+        inner: MockTransport,
+    }
+
+    impl IpcTransport for FakeSession {
+        fn roundtrip(&mut self, request: &DesktopRequest) -> Result<DesktopResponse> {
+            if self.drop_next.swap(false, Ordering::SeqCst) {
+                return Err(DesktopError::Io(std::io::Error::from(
+                    std::io::ErrorKind::BrokenPipe,
+                )));
+            }
+            self.inner.roundtrip(request)
+        }
+    }
+
+    fn reconnecting_client(
+        control: FakePipeControl,
+    ) -> DesktopClient<ReconnectingTransport<FakeSession, impl FnMut() -> Result<FakeSession>>>
+    {
+        DesktopClient::new(ReconnectingTransport::with_policy(
+            move || control.connect(),
+            ReconnectPolicy::immediate(),
+        ))
+    }
+
+    #[test]
+    fn initial_connect_failure_is_disconnected_then_reconnects_when_service_returns() {
+        let control = FakePipeControl::new(false);
+        let mut client = reconnecting_client(control.clone());
+
+        let down = client.snapshot();
+        assert!(!down.connected);
+        assert_eq!(down.tray_state, TrayState::Disconnected);
+        assert_eq!(down.protection_label, "Not connected");
+        assert!(down.incidents.is_empty());
+        assert!(down.quarantine.is_empty());
+        assert!(down.containment_actions.is_empty());
+        assert!(!client.transport().is_connected());
+
+        control.up.store(true, Ordering::SeqCst);
+        let up = client.snapshot();
+        assert!(up.connected);
+        assert_ne!(up.tray_state, TrayState::Disconnected);
+        assert!(!up.incidents.is_empty());
+        assert!(client.transport().is_connected());
+        assert_eq!(client.ping().unwrap(), SERVICE_NAME);
+    }
+
+    #[test]
+    fn mid_session_pipe_drop_reconnects_on_next_command() {
+        let control = FakePipeControl::new(true);
+        let mut client = reconnecting_client(control.clone());
+        assert_eq!(client.ping().unwrap(), SERVICE_NAME);
+        assert!(client.transport().is_connected());
+
+        control.drop_next.store(true, Ordering::SeqCst);
+        let snapshot = client.snapshot();
+        assert!(snapshot.connected);
+        assert!(!snapshot.incidents.is_empty());
+        assert!(client.transport().is_connected());
+    }
+
+    #[test]
+    fn mid_session_drop_while_service_stays_down_returns_disconnected() {
+        let control = FakePipeControl::new(true);
+        let mut client = reconnecting_client(control.clone());
+        assert!(client.snapshot().connected);
+
+        control.drop_next.store(true, Ordering::SeqCst);
+        control.up.store(false, Ordering::SeqCst);
+        let snapshot = client.snapshot();
+        assert!(!snapshot.connected);
+        assert_eq!(snapshot.tray_state, TrayState::Disconnected);
+        assert!(snapshot.incidents.is_empty());
+        assert!(!client.transport().is_connected());
+    }
+
+    #[test]
+    fn reconnect_attempts_are_bounded_and_do_not_hang() {
+        let started = Instant::now();
+        let mut transport = ReconnectingTransport::with_policy(
+            || Err::<MockTransport, _>(DesktopError::Disconnected),
+            ReconnectPolicy::default(),
+        );
+        let err = transport.roundtrip(&DesktopRequest::Ping).unwrap_err();
+        assert!(matches!(err, DesktopError::Disconnected));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "reconnect hung for {:?}",
+            started.elapsed()
+        );
+        assert!(!transport.is_connected());
+    }
+
+    #[test]
+    fn live_named_pipe_without_service_does_not_invent_mock_alerts() {
+        let mut client = DesktopClient::new(live_pipe_transport());
+        let snapshot = client.snapshot();
+        assert!(!snapshot.connected);
+        assert_eq!(snapshot.tray_state, TrayState::Disconnected);
+        assert!(snapshot.incidents.is_empty());
+        assert!(snapshot.containment_actions.is_empty());
+        assert_eq!(snapshot.pipe_name, r"\\.\pipe\403Ipc");
+    }
+
+    #[test]
+    fn explicit_mock_transport_still_serves_preview_alerts() {
+        let mut client = DesktopClient::new(MockTransport::new());
+        let snapshot = client.snapshot();
+        assert!(snapshot.connected);
+        assert!(!snapshot.incidents.is_empty());
     }
 }

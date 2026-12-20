@@ -202,6 +202,35 @@ export class MockBridge {
   containmentActions = seedLedger();
 
   snapshot(): DesktopSnapshot {
+    if (!this.connected) {
+      return {
+        product: "403",
+        ui_binary: "403.exe",
+        service_name: "403Service",
+        pipe_name: String.raw`\\.\pipe\403Ipc`,
+        vault_dir: VAULT,
+        connected: false,
+        learning_mode: false,
+        learning_remaining_secs: 0,
+        alert_count: 0,
+        tray_state: "disconnected",
+        protection_label: "Not connected",
+        window_mode: this.windowMode,
+        ram_budget_mb: this.windowMode === "hidden_to_tray" ? 15 : 80,
+        incidents: [],
+        quarantine: [],
+        containment_actions: [],
+        model: {
+          offline: true,
+          cloud_calls: false,
+          tier1_model: "tier1_classifier.onnx",
+          tier1_loaded: false,
+          tier2_model: "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          tier2_loaded: false,
+          models_dir: String.raw`C:\ProgramData\403\models`,
+        },
+      };
+    }
     const tray = trayFrom(this.incidents, this.containmentActions, this.connected);
     return {
       product: "403",

@@ -7,6 +7,7 @@ import { restorableEntries, vaultLabel } from "../state/quarantine";
 describe("quarantine restore state", () => {
   beforeEach(() => {
     const seed = new MockBridge();
+    sharedMock.connected = true;
     sharedMock.incidents = seed.incidents;
     sharedMock.quarantine = seed.quarantine;
     sharedMock.containmentActions = seed.containmentActions;
