@@ -12,8 +12,9 @@ pub mod ipc;
 pub mod pipeline;
 pub mod process_tree;
 pub mod runtime;
+pub mod scm;
 
-pub use baseline::BaselineStore;
+pub use baseline::{BaselineStore, WalCheckpointReport};
 pub use engine::ingest_event;
 pub use etw_collector::start_etw_pipeline;
 pub use guardrails::{evaluate, GuardrailDecision, GuardrailObservation};
@@ -24,3 +25,7 @@ pub use pipeline::{
 };
 pub use process_tree::{ProcessTreeGraph, SharedProcessTreeGraph};
 pub use runtime::{runtime_vault_root, PlatformContainmentEngine, ServiceRuntime, SharedRuntime};
+pub use scm::{
+    parse_cli_args, run_event_loop, run_service_with_shutdown, CliMode, ServiceLifecycleState,
+    ServiceLifecycleTracker, ShutdownSignal, ShutdownWaiter, StopDisposition,
+};

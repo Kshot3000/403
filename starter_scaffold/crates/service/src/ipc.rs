@@ -231,6 +231,32 @@ pub async fn start_ipc_server(runtime: SharedRuntime) -> Result<()> {
     }
 }
 
+/// Serves IPC until [`crate::scm::ShutdownWaiter`] fires.
+///
+/// [`start_ipc_server`] keeps its original signature. Linux builds wait for
+/// shutdown so the service loop can drain the named-pipe task with the same
+/// signal used by SCM stop and console Ctrl+C.
+pub async fn start_ipc_server_with_shutdown(
+    runtime: SharedRuntime,
+    shutdown: crate::scm::ShutdownWaiter,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows_pipe::serve_with_shutdown(runtime, shutdown).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = runtime;
+        tracing::info!(
+            pipe = IPC_PIPE_NAME,
+            "Named pipe transport is Windows-only; IPC framing remains available for local tests"
+        );
+        let mut shutdown = shutdown;
+        shutdown.wait().await;
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod windows_pipe {
     use super::*;
@@ -253,17 +279,49 @@ mod windows_pipe {
         let security = PipeSecurity::from_sddl(IPC_PIPE_SDDL)?;
         loop {
             let server = create_pipe(&security)?;
-            server
-                .connect()
-                .await
-                .context("named pipe client connect failed")?;
-            let runtime = Arc::clone(&runtime);
-            tokio::spawn(async move {
-                if let Err(err) = serve_connected(server, runtime).await {
-                    tracing::warn!("IPC client session ended: {err:?}");
-                }
-            });
+            accept_client(server, &runtime).await?;
         }
+    }
+
+    pub async fn serve_with_shutdown(
+        runtime: SharedRuntime,
+        mut shutdown: crate::scm::ShutdownWaiter,
+    ) -> Result<()> {
+        tracing::info!(
+            pipe = IPC_PIPE_NAME,
+            sddl = IPC_PIPE_SDDL,
+            "Starting 403 Named Pipe server"
+        );
+        let security = PipeSecurity::from_sddl(IPC_PIPE_SDDL)?;
+        loop {
+            let server = create_pipe(&security)?;
+            tokio::select! {
+                _ = shutdown.wait() => {
+                    tracing::info!(pipe = IPC_PIPE_NAME, "Stopping 403 Named Pipe server");
+                    return Ok(());
+                }
+                accepted = accept_client(server, &runtime) => {
+                    accepted?;
+                }
+            }
+        }
+    }
+
+    async fn accept_client(
+        server: tokio::net::windows::named_pipe::NamedPipeServer,
+        runtime: &SharedRuntime,
+    ) -> Result<()> {
+        server
+            .connect()
+            .await
+            .context("named pipe client connect failed")?;
+        let runtime = Arc::clone(runtime);
+        tokio::spawn(async move {
+            if let Err(err) = serve_connected(server, runtime).await {
+                tracing::warn!("IPC client session ended: {err:?}");
+            }
+        });
+        Ok(())
     }
 
     fn create_pipe(security: &PipeSecurity) -> Result<NamedPipeServer> {
