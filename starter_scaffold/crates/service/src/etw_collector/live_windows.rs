@@ -82,6 +82,7 @@ pub async fn run(
     tracing::info!(
         forwarded = report.intake.forwarded,
         dropped_full = report.intake.dropped_full,
+        lifecycle_dropped_full = report.intake.lifecycle_dropped_full,
         unfinished = report.intake.unfinished,
         unknown_provider = report.dispatch.unknown_provider,
         malformed = report.dispatch.malformed,

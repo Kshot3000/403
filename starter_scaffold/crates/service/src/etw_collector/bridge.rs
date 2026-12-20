@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
     Arc,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 /// Default bounded intake depth. Native callbacks drop rather than block
@@ -47,7 +47,10 @@ pub enum Submit {
 pub struct IntakeCounts {
     pub submitted: u64,
     pub queued: u64,
+    /// Includes ordinary traffic refused at its admission limit.
     pub dropped_full: u64,
+    /// Subset of dropped_full with supported process start/stop metadata.
+    pub lifecycle_dropped_full: u64,
     pub dropped_closed: u64,
     pub dropped_oversize: u64,
     pub forwarded: u64,
@@ -67,6 +70,7 @@ struct Totals {
     submitted: AtomicU64,
     queued: AtomicU64,
     dropped_full: AtomicU64,
+    lifecycle_dropped_full: AtomicU64,
     dropped_closed: AtomicU64,
     dropped_oversize: AtomicU64,
     forwarded: AtomicU64,
@@ -80,6 +84,7 @@ impl Totals {
             submitted: self.submitted.load(Relaxed),
             queued: self.queued.load(Relaxed),
             dropped_full: self.dropped_full.load(Relaxed),
+            lifecycle_dropped_full: self.lifecycle_dropped_full.load(Relaxed),
             dropped_closed: self.dropped_closed.load(Relaxed),
             dropped_oversize: self.dropped_oversize.load(Relaxed),
             forwarded: self.forwarded.load(Relaxed),
@@ -101,20 +106,31 @@ impl Stats {
     }
 }
 
+// A single FIFO preserves ordering across providers. Ordinary records
+// hold a permit only while waiting in the queue, including across clones.
+struct Queued {
+    record: RawRecord,
+    ordinary: Option<OwnedSemaphorePermit>,
+}
+
 /// Non-blocking producer handle for native ETW callbacks.
 #[derive(Clone)]
 pub struct Producer {
-    tx: mpsc::Sender<RawRecord>,
+    tx: mpsc::Sender<Queued>,
+    ordinary: Arc<Semaphore>,
     stats: Stats,
 }
 
 /// Serialized consumer that owns the dispatcher state.
 pub struct Worker {
-    rx: mpsc::Receiver<RawRecord>,
+    rx: mpsc::Receiver<Queued>,
     stats: Stats,
 }
 
-/// Create a bounded bridge. Drop every [`Producer`] clone to drain the worker.
+/// Reserve one sixteenth of the existing slots for process lifecycle
+/// records (64 at default depth). Smaller queues below 16 keep all slots
+/// shared. Lifecycle records can use the entire queue.
+/// Drop every [`Producer`] clone to drain the worker.
 pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
     let capacity = capacity.max(1);
     let (tx, rx) = mpsc::channel(capacity);
@@ -122,6 +138,7 @@ pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
     (
         Producer {
             tx,
+            ordinary: Arc::new(Semaphore::new(capacity - capacity / 16)),
             stats: stats.clone(),
         },
         Worker {
@@ -141,12 +158,34 @@ impl Producer {
             self.stats.totals.dropped_oversize.fetch_add(1, Relaxed);
             return Submit::Oversize;
         }
-        match self.tx.try_send(record) {
+        let lifecycle = super::kernel_process::supported_lifecycle(
+            record.provider,
+            record.event_id,
+            record.version,
+        );
+        let ordinary = if lifecycle {
+            None
+        } else if let Ok(permit) = self.ordinary.clone().try_acquire_owned() {
+            Some(permit)
+        } else if self.tx.is_closed() {
+            self.stats.totals.dropped_closed.fetch_add(1, Relaxed);
+            return Submit::Closed;
+        } else {
+            self.stats.totals.dropped_full.fetch_add(1, Relaxed);
+            return Submit::Full;
+        };
+        match self.tx.try_send(Queued { record, ordinary }) {
             Ok(()) => {
                 self.stats.totals.queued.fetch_add(1, Relaxed);
                 Submit::Queued
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
+                if lifecycle {
+                    self.stats
+                        .totals
+                        .lifecycle_dropped_full
+                        .fetch_add(1, Relaxed);
+                }
                 self.stats.totals.dropped_full.fetch_add(1, Relaxed);
                 Submit::Full
             }
@@ -169,7 +208,8 @@ impl Worker {
         tx: &mpsc::Sender<TelemetryEvent>,
     ) -> Result<Report> {
         let mut dispatcher = Router::new();
-        while let Some(record) = self.rx.recv().await {
+        while let Some(Queued { record, ordinary }) = self.rx.recv().await {
+            drop(ordinary);
             if let Ok(decoded) = dispatcher.decode(
                 record.provider,
                 record.event_id,
@@ -194,7 +234,8 @@ impl Worker {
                     Ok(event) => {
                         if tx.send(event).await.is_err() {
                             self.stats.totals.unfinished.fetch_add(1, Relaxed);
-                            while self.rx.try_recv().is_ok() {
+                            self.rx.close();
+                            while self.rx.recv().await.is_some() {
                                 self.stats.totals.unfinished.fetch_add(1, Relaxed);
                             }
                             break;
@@ -687,6 +728,116 @@ mod tests {
         assert_eq!(report.dispatch.malformed, 5);
         assert_eq!(report.dispatch.decoded, 0);
         assert_eq!(report.intake.forwarded, 0);
+    }
+
+    #[tokio::test]
+    async fn mixed_pressure_preserves_fifo_and_capacity_for_start_and_stop() {
+        let (producer, worker, stats) = channel(32);
+        let other = producer.clone();
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(32);
+        let write = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+        for _ in 0..30 {
+            assert_eq!(producer.try_submit(write.clone()), Submit::Queued);
+        }
+        assert_eq!(other.try_submit(write.clone()), Submit::Full);
+        // Neither a different provider nor an unsupported version may
+        // spend the reserve simply by using the start event ID.
+        for (provider, version) in [(GUID_KERNEL_FILE, 0), (GUID_KERNEL_PROCESS, 4)] {
+            assert_eq!(
+                other.try_submit(raw(provider, 1, version, 4, vec![])),
+                Submit::Full
+            );
+        }
+        let start = raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(200, 100, r"C:\Synthetic\demo.exe"),
+        );
+        assert_eq!(other.try_submit(start.clone()), Submit::Queued);
+        let mut stop = 200u32.to_le_bytes().to_vec();
+        stop.extend(TIME.to_le_bytes());
+        stop.extend((TIME + 10).to_le_bytes());
+        stop.extend([0; 29]);
+        assert_eq!(
+            producer.try_submit(raw(GUID_KERNEL_PROCESS, 2, 0, 4, stop)),
+            Submit::Queued
+        );
+        assert_eq!(other.try_submit(start), Submit::Full);
+        drop(other);
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        assert_eq!(report.intake, stats.snapshot());
+        assert_eq!(report.intake.queued, 32);
+        assert_eq!(report.intake.dropped_full, 4);
+        assert_eq!(report.intake.lifecycle_dropped_full, 1);
+        // Earlier writes cannot be attributed to a later queued start.
+        assert_eq!(report.intake.normalize_failed, 30);
+        assert_eq!(report.intake.forwarded, 2);
+        assert_eq!(rx.try_recv().unwrap().event_type, EventType::ProcessStart);
+        assert_eq!(rx.try_recv().unwrap().event_type, EventType::ProcessStop);
+        assert!(tree.with_graph(|g| g.get(200).unwrap().stopped_at.is_some()));
+    }
+
+    #[tokio::test]
+    async fn admission_recovers_on_dequeue_with_slow_output() {
+        let (producer, worker, _) = channel(16);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel::<TelemetryEvent>(1);
+        let start = raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(200, 100, r"C:\Synthetic\demo.exe"),
+        );
+        let write = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+        assert_eq!(producer.try_submit(start), Submit::Queued);
+        for _ in 0..15 {
+            assert_eq!(producer.try_submit(write.clone()), Submit::Queued);
+        }
+        assert_eq!(producer.try_submit(write.clone()), Submit::Full);
+        let sender = async move {
+            assert_eq!(rx.recv().await.unwrap().event_type, EventType::ProcessStart);
+            assert_eq!(
+                rx.recv().await.unwrap().event_type,
+                EventType::FileWriteBurst
+            );
+            assert_eq!(producer.try_submit(write), Submit::Queued);
+            drop(producer);
+            for _ in 0..15 {
+                assert_eq!(
+                    rx.recv().await.unwrap().event_type,
+                    EventType::FileWriteBurst
+                );
+            }
+        };
+        let (report, ()) = tokio::join!(async move { worker.run(&tree, &tx).await }, sender);
+        let counts = report.unwrap().intake;
+        assert_eq!(counts.forwarded, 17);
+        assert_eq!(counts.lifecycle_dropped_full, 0);
+    }
+
+    #[test]
+    fn lifecycle_can_fill_queue_and_rejected_ordinary_records_return_permits() {
+        let (producer, _worker, _) = channel(QUEUE_CAPACITY);
+        let start = raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(200, 100, r"C:\Synthetic\demo.exe"),
+        );
+        for _ in 0..QUEUE_CAPACITY {
+            assert_eq!(producer.try_submit(start.clone()), Submit::Queued);
+        }
+        assert_eq!(
+            producer.try_submit(raw(GUID_KERNEL_FILE, 16, 1, 200, file_write())),
+            Submit::Full
+        );
+        assert_eq!(producer.ordinary.available_permits(), 960);
     }
 
     #[test]
