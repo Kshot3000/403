@@ -1,8 +1,10 @@
-//! Shared service runtime: baseline store, Tier 1 scorer, and containment engine.
+//! Shared service runtime: baseline store, Tier 1 scorer, Authenticode cache,
+//! and containment engine.
 //!
 //! Linux CI uses the recording containment backends. Windows builds wire the
 //! real `#[cfg(windows)]` process, firewall, and vault controllers.
 
+use crate::authenticode::AuthenticodeCache;
 use crate::baseline::BaselineStore;
 use anyhow::{Context, Result};
 use containment::default_vault_root;
@@ -29,6 +31,7 @@ pub struct ServiceRuntime {
     pub store: BaselineStore,
     pub scorer: Tier1Scorer,
     pub engine: PlatformContainmentEngine,
+    pub authenticode: AuthenticodeCache,
 }
 
 /// Shared runtime handle used by the IPC dispatcher and event loop.
@@ -43,6 +46,7 @@ impl ServiceRuntime {
             store,
             scorer: Tier1Scorer::load_default(),
             engine,
+            authenticode: AuthenticodeCache::platform_default(),
         };
         runtime.rehydrate_engine_ledger()?;
         Ok(runtime)
@@ -56,7 +60,14 @@ impl ServiceRuntime {
             store,
             scorer: Tier1Scorer::fallback(),
             engine,
+            authenticode: AuthenticodeCache::platform_default(),
         })
+    }
+
+    /// Replace the Authenticode cache without changing the other runtime handles.
+    pub fn with_authenticode_cache(mut self, authenticode: AuthenticodeCache) -> Self {
+        self.authenticode = authenticode;
+        self
     }
 
     pub fn vault_root(&self) -> &Path {
