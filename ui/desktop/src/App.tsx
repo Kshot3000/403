@@ -277,7 +277,7 @@ function Alerts({
                 <strong>
                   {incident.alert.image_name ?? "unknown"} · PID {incident.alert.pid ?? "—"}
                 </strong>
-                <span>Tier 1 {formatRisk(incident.risk_score)}</span>
+                <span>{formatRisk(incident)}</span>
               </header>
               <p>{incident.alert.summary}</p>
               <p className="meta">{incident.alert.rule_id}</p>

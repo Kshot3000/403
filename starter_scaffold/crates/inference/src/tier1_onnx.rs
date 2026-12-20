@@ -38,6 +38,10 @@ impl std::error::Error for ScorerError {}
 
 /// Shared scoring interface so the service can swap ONNX and fallback backends.
 pub trait RiskScorer {
+    fn score_source(&self) -> common::ipc::ScoreSource {
+        common::ipc::ScoreSource::Other
+    }
+
     fn score(&mut self, features: &[f32; TIER1_FEATURE_COUNT]) -> Result<f32, ScorerError>;
 
     fn score_window(&mut self, window: &FeatureWindow) -> Result<f32, ScorerError> {
@@ -51,6 +55,10 @@ pub trait RiskScorer {
 pub struct HeuristicScorer;
 
 impl RiskScorer for HeuristicScorer {
+    fn score_source(&self) -> common::ipc::ScoreSource {
+        common::ipc::ScoreSource::Heuristic
+    }
+
     fn score(&mut self, features: &[f32; TIER1_FEATURE_COUNT]) -> Result<f32, ScorerError> {
         let mut score: f32 = 0.05;
         let unsigned = features[0] < 0.5;
@@ -213,6 +221,13 @@ impl Tier1Scorer {
 }
 
 impl RiskScorer for Tier1Scorer {
+    fn score_source(&self) -> common::ipc::ScoreSource {
+        match &self.backend {
+            Backend::Onnx { .. } => common::ipc::ScoreSource::Onnx,
+            Backend::Fallback(_) => common::ipc::ScoreSource::Heuristic,
+        }
+    }
+
     fn score(&mut self, features: &[f32; TIER1_FEATURE_COUNT]) -> Result<f32, ScorerError> {
         match &mut self.backend {
             Backend::Fallback(heuristic) => heuristic.score(features),
@@ -580,6 +595,7 @@ mod tests {
 
         let mut scorer = Tier1Scorer::from_model_path(&model_path).expect("load ONNX model");
         assert_eq!(scorer.backend_name(), "onnx");
+        assert_eq!(scorer.score_source(), common::ipc::ScoreSource::Onnx);
 
         let fixtures = load_fixtures();
         for case in &fixtures.cases {

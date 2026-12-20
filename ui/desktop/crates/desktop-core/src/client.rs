@@ -239,13 +239,10 @@ fn overlay_ledger(incidents: &mut [IncidentRecord], actions: &[ContainmentLedger
 
 /// Best-effort incident mapping when the service only returns [`AlertRecord`].
 pub fn incident_from_alert(mut alert: AlertRecord) -> IncidentRecord {
-    let risk_score = match alert.severity.to_ascii_lowercase().as_str() {
-        "critical" => 0.95,
-        "high" => 0.85,
-        "medium" => 0.70,
-        "low" => 0.40,
-        other => other.parse::<f32>().unwrap_or(0.50).clamp(0.0, 1.0),
-    };
+    let risk_score = alert
+        .tier1
+        .map(|score| score.value)
+        .filter(|value| (0.0..=1.0).contains(value));
     let pid = alert.pid;
     let suspended = alert.action_taken == ContainmentAction::SuspendProcessTree;
     let firewall_rule = if alert.action_taken == ContainmentAction::BlockOutboundIp {
@@ -292,13 +289,36 @@ mod advisory_tests {
     use super::*;
 
     #[test]
+    fn risk_is_independent_of_severity_and_current_backend() {
+        let mut alert = crate::mock::MockService::seeded().incidents[0]
+            .alert
+            .clone();
+        alert.severity = "critical".into();
+        alert.action_taken = ContainmentAction::LogOnly;
+        for (value, expected) in [(0.012, Some(0.012)), (1.1, None)] {
+            alert.tier1 = Some(common::ipc::AlertScore {
+                value,
+                source: common::ipc::ScoreSource::Heuristic,
+            });
+            let row = incident_from_alert(alert.clone());
+            assert_eq!(row.risk_score, expected);
+            assert_eq!(
+                crate::tray::derive_tray_state(true, &[row], &[]),
+                crate::tray::TrayState::TriageActive
+            );
+        }
+    }
+
+    #[test]
     fn optional_assessment_preserves_original_alert_and_actions() {
         let mut alert = crate::mock::MockService::seeded().incidents[0]
             .alert
             .clone();
         let legacy = serde_json::to_value(&alert).unwrap();
         assert!(legacy.get("advisory").is_none());
+        assert!(legacy.get("tier1").is_none());
         let before = incident_from_alert(serde_json::from_value(legacy).unwrap());
+        assert_eq!(before.risk_score, None);
         assert!(before.tier2_summary.is_none() && before.tier2_verdict.is_none());
         alert.advisory = Some(common::ipc::AlertAdvisory {
             verdict: common::VerdictLevel::Benign,

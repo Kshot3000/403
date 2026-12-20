@@ -73,7 +73,14 @@ pub fn derive_tray_state(
     if action_required {
         return TrayState::ActionRequired;
     }
-    let triage = incidents.iter().any(|incident| incident.risk_score >= 0.65);
+    // Guardrail severity is independent of score availability.
+    let triage = incidents.iter().any(|incident| {
+        incident.risk_score.is_some_and(|score| score >= 0.65)
+            || matches!(
+                incident.alert.severity.to_ascii_lowercase().as_str(),
+                "critical" | "high" | "medium"
+            )
+    });
     if triage {
         return TrayState::TriageActive;
     }

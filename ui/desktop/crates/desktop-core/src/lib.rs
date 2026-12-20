@@ -62,7 +62,9 @@ mod tests {
         assert_eq!(snapshot.service_name, "403Service");
         assert_eq!(snapshot.pipe_name, r"\\.\pipe\403Ipc");
         assert!(!snapshot.incidents.is_empty());
-        assert!(snapshot.incidents[0].risk_score >= 0.65);
+        assert!(snapshot.incidents[0]
+            .risk_score
+            .is_some_and(|score| score >= 0.65));
         assert_eq!(
             snapshot.incidents[0].tier2_verdict.as_deref(),
             Some("malicious")

@@ -23,7 +23,15 @@ pub fn ingest_event(
         avg_entropy_3s,
         opened_lsass_handle,
     };
-    ingest_observation(store, event, observation, now, ObservationMode::Active)
+    ingest_observation(
+        store,
+        event,
+        observation,
+        now,
+        ObservationMode::Active,
+        None,
+    )
+    .map(|(decision, _)| decision)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,7 +47,8 @@ pub(crate) fn ingest_observation(
     observation: GuardrailObservation,
     now: DateTime<Utc>,
     mode: ObservationMode,
-) -> Result<GuardrailDecision> {
+    score: Option<common::ipc::AlertScore>,
+) -> Result<(GuardrailDecision, Vec<i64>)> {
     // A failed evaluation must not teach the baseline that a new binary
     // or domain is familiar before the next successful score.
     if mode != ObservationMode::ScoringFailed {
@@ -79,23 +88,29 @@ pub(crate) fn ingest_observation(
             }
         }
     }
+    let mut ids = Vec::with_capacity(decision.hits.len());
     if decision.triggered() {
         for hit in &decision.hits {
-            store.insert_alert(NewAlert {
-                event_id: &event.event_id.to_string(),
-                timestamp: event.timestamp_utc,
-                rule_id: hit.rule.id(),
-                severity: hit.rule.severity(),
-                pid: Some(event.process.pid),
-                image_name: Some(event.process.image_name.as_str()),
-                summary: &hit.summary,
-                action_taken: decision.action,
-                learning_mode,
-                fast_path_override: decision.fast_path_override,
-            })?;
+            ids.push(store.insert_scored_alert(
+                NewAlert {
+                    event_id: &event.event_id.to_string(),
+                    timestamp: event.timestamp_utc,
+                    rule_id: hit.rule.id(),
+                    severity: hit.rule.severity(),
+                    pid: Some(event.process.pid),
+                    image_name: Some(event.process.image_name.as_str()),
+                    summary: &hit.summary,
+                    action_taken: decision.action,
+                    learning_mode,
+                    fast_path_override: decision.fast_path_override,
+                },
+                score,
+            )?);
         }
     }
-    Ok(decision)
+    // Preserve newest-first ordering for the containment ledger.
+    ids.reverse();
+    Ok((decision, ids))
 }
 
 #[cfg(test)]
