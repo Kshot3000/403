@@ -30,6 +30,42 @@ impl DesktopError {
             other => other.to_string(),
         }
     }
+
+    /// True when the IPC session is gone and a reconnect should be attempted.
+    pub fn is_disconnect(&self) -> bool {
+        match self {
+            Self::Disconnected => true,
+            Self::Io(err) => is_disconnect_io(err),
+            Self::Protocol(message) => {
+                let lower = message.to_ascii_lowercase();
+                lower.contains("named pipe")
+                    || lower.contains("broken pipe")
+                    || lower.contains("unexpected eof")
+            }
+            Self::Unsupported(message) => {
+                // Linux CI stub: named pipes are unavailable, which is a live-mode
+                // disconnect rather than a cue to invent mock alerts.
+                message.contains("named pipe transport requires Windows")
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Classify I/O failures that mean `\\.\pipe\403Ipc` dropped or never opened.
+pub fn is_disconnect_io(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NotFound
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::AddrNotAvailable
+    )
 }
 
 impl fmt::Display for DesktopError {
@@ -57,3 +93,18 @@ impl From<io::Error> for DesktopError {
 }
 
 pub type Result<T> = std::result::Result<T, DesktopError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_classifier_covers_pipe_drop_kinds() {
+        assert!(DesktopError::Disconnected.is_disconnect());
+        assert!(DesktopError::Io(io::Error::from(io::ErrorKind::BrokenPipe)).is_disconnect());
+        assert!(DesktopError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)).is_disconnect());
+        assert!(DesktopError::Protocol("named pipe decode failed: eof".into()).is_disconnect());
+        assert!(!DesktopError::Service("learning mode".into()).is_disconnect());
+        assert!(!DesktopError::Rejected("unknown command".into()).is_disconnect());
+    }
+}

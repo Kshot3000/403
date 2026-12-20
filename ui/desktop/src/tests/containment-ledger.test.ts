@@ -15,6 +15,7 @@ import {
 describe("containment ledger display and rollback errors", () => {
   beforeEach(() => {
     const seed = new MockBridge();
+    sharedMock.connected = true;
     sharedMock.incidents = seed.incidents;
     sharedMock.quarantine = seed.quarantine;
     sharedMock.containmentActions = seed.containmentActions;

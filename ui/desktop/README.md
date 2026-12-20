@@ -30,3 +30,5 @@ cargo build -p desktop-app --features tauri-runtime --release
 ```
 
 The UI is 100% offline: strict CSP, no CDNs, no remote fonts, no telemetry.
+
+Live `403.exe` talks to `\\.\pipe\403Ipc` and reconnects if `403Service` is still starting or recovers after an SCM restart. If the pipe is down, the console shows an explicit disconnected state instead of mock alerts. Pass `--mock` or set `FOUR03_DESKTOP_MOCK=1` for local UI preview. `--tray` starts minimized to the tray.

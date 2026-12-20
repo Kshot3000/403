@@ -5,22 +5,29 @@
 //! `#[cfg(windows)]`-gated. Canonical identifiers and frame codec come from
 //! `starter_scaffold/crates/common`.
 
+pub mod backend;
 pub mod client;
 pub mod commands;
 pub mod error;
+pub mod launch;
 pub mod mock;
 pub mod protocol;
 pub mod snapshot;
 pub mod transport;
 pub mod tray;
 
+pub use backend::DesktopBackend;
 pub use client::{incident_from_alert, restore_from_vault, DesktopClient};
 pub use commands::dispatch;
-pub use error::{DesktopError, Result};
+pub use error::{is_disconnect_io, DesktopError, Result};
+pub use launch::{DesktopLaunchOptions, MOCK_ENV};
 pub use mock::MockService;
 pub use protocol::{rollback_kind, DesktopRequest, DesktopResponse, IncidentRecord, ModelStatus};
 pub use snapshot::DesktopSnapshot;
-pub use transport::{roundtrip_over_memory, IpcTransport, MockTransport, NamedPipeTransport};
+pub use transport::{
+    live_pipe_transport, roundtrip_over_memory, IpcTransport, LivePipeTransport, MockTransport,
+    NamedPipeTransport, ReconnectPolicy, ReconnectingTransport,
+};
 pub use tray::{
     derive_tray_state, TrayState, WindowMode, ACTIVE_RAM_BUDGET_MB, TRAY_RAM_BUDGET_MB,
 };
