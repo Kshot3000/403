@@ -2,7 +2,7 @@
 //! into the bounded intake bridge; decoding stays on the serialized worker.
 
 use super::bridge::{self, Producer, RawRecord, QUEUE_CAPACITY};
-use super::session::Loss;
+use super::session::{Loss, LossTracker};
 use super::PROVIDERS;
 use crate::SharedProcessTreeGraph;
 use anyhow::{anyhow, Context, Result};
@@ -27,6 +27,8 @@ pub const SESSION_NAME: &str = "403Service-ETW";
 
 const FILETIME_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
 const LOSS_QUERY_BYTES: usize = 1024;
+/// One live session per `run` call; restarts get a fresh tracker.
+const LIVE_GENERATION: u64 = 1;
 
 /// ferrisetw 1.2 wraps the `windows` 0.57 `EVENT_RECORD` in a
 /// `#[repr(transparent)]` newtype. UserData is read through that type, not a
@@ -59,26 +61,61 @@ pub async fn run(
         }
     };
     drop(producer);
-    log_session_loss(query_session_loss());
+    // Feed every loss sample through the shared reconciler (the same rules
+    // the Kernel-Process session accounting uses), not just the log: the
+    // final verdict below distinguishes a proven-clean session from loss,
+    // a failed query, or a counter discontinuity.
+    let mut loss_tracker = LossTracker::new(LIVE_GENERATION);
+    let initial_sample = query_session_loss();
+    loss_tracker.sample(LIVE_GENERATION, initial_sample);
+    log_session_loss(initial_sample);
 
     // `start_and_process` runs ProcessTrace on a background thread. Callbacks
     // keep Producer clones alive, so the worker cannot drain until the trace
-    // stops. Watch the telemetry receiver and stop the session first.
-    let report = tokio::select! {
+    // stops. Watch the telemetry receiver and stop the session first. Each
+    // branch captures its final sample before stopping the trace and hands
+    // it to the reconciler after the select.
+    let (report, final_sample) = tokio::select! {
         result = &mut worker_task => {
-            log_session_loss(query_session_loss());
+            let sample = query_session_loss();
             let _ = trace.stop();
-            result.map_err(|err| anyhow!("ETW intake worker panicked: {err}"))??
+            (
+                result.map_err(|err| anyhow!("ETW intake worker panicked: {err}"))??,
+                sample,
+            )
         }
         _ = output.closed() => {
-            log_session_loss(query_session_loss());
+            let sample = query_session_loss();
             let _ = trace.stop();
             drop(output);
-            worker_task
-                .await
-                .map_err(|err| anyhow!("ETW intake worker panicked: {err}"))??
+            (
+                worker_task
+                    .await
+                    .map_err(|err| anyhow!("ETW intake worker panicked: {err}"))??,
+                sample,
+            )
         }
     };
+    loss_tracker.sample(LIVE_GENERATION, final_sample);
+    log_session_loss(final_sample);
+    let reconciled = loss_tracker.provider().unwrap_or_default();
+    if loss_tracker.is_clean() {
+        tracing::info!(
+            events_lost = reconciled.events,
+            realtime_buffers_lost = reconciled.realtime_buffers,
+            log_buffers_lost = reconciled.log_buffers,
+            "ETW session loss reconciled clean"
+        );
+    } else {
+        tracing::warn!(
+            events_lost = reconciled.events,
+            realtime_buffers_lost = reconciled.realtime_buffers,
+            log_buffers_lost = reconciled.log_buffers,
+            final_sample_present = loss_tracker.provider().is_some(),
+            discontinuity = loss_tracker.discontinuity(),
+            "ETW session loss not clean: provider loss or discontinuity observed"
+        );
+    }
     tracing::info!(
         forwarded = report.intake.forwarded,
         dropped_full = report.intake.dropped_full,

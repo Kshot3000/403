@@ -26,6 +26,62 @@ impl From<&windows_sys::Win32::System::Diagnostics::Etw::EVENT_TRACE_PROPERTIES>
     }
 }
 
+/// Generation-bound reconciliation of cumulative provider loss samples.
+/// Shared by the Kernel-Process [`Session`] accounting and the live
+/// multi-provider adapter, so both apply identical rules: samples are
+/// cumulative since session creation, a missing/failed query, a wrong
+/// generation, or any counter decrease (including wrap) is a sticky
+/// discontinuity, and only a present all-zero sample with no discontinuity
+/// counts as clean. Buffer and event losses are never summed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LossTracker {
+    generation: u64,
+    provider: Option<Loss>,
+    discontinuity: bool,
+}
+
+impl LossTracker {
+    /// Use a fresh generation for every native session, including restarts.
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            provider: None,
+            discontinuity: false,
+        }
+    }
+
+    /// Pass None on failed queries. A reset, wrap, missing query or session
+    /// change invalidates the measurement even if the final sample is zero.
+    pub fn sample(&mut self, generation: u64, sample: Option<Loss>) {
+        if generation != self.generation || sample.is_none() {
+            self.discontinuity = true;
+            self.provider = None;
+            return;
+        }
+        if let (Some(old), Some(new)) = (self.provider, sample) {
+            self.discontinuity |= new.events < old.events
+                || new.realtime_buffers < old.realtime_buffers
+                || new.log_buffers < old.log_buffers;
+        }
+        self.provider = sample;
+    }
+
+    pub fn provider(&self) -> Option<Loss> {
+        self.provider
+    }
+
+    pub fn discontinuity(&self) -> bool {
+        self.discontinuity
+    }
+
+    /// True only when a final all-zero sample was observed for this
+    /// generation with no discontinuity. Says nothing about events outside
+    /// the sampled session.
+    pub fn is_clean(&self) -> bool {
+        self.provider == Some(Loss::default()) && !self.discontinuity
+    }
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Intake {
     pub observed: u64,
@@ -76,7 +132,7 @@ impl Report {
 }
 
 pub struct Session {
-    generation: u64,
+    loss: LossTracker,
     pairs: ProcessPairs,
     pending: Pending,
 }
@@ -103,7 +159,7 @@ impl Session {
         let (input, worker, stats) = ingress::channel();
         (
             Self {
-                generation,
+                loss: LossTracker::new(generation),
                 pairs: ProcessPairs::new(input),
                 pending: Pending {
                     stats,
@@ -125,18 +181,10 @@ impl Session {
     /// Pass None on failed queries. A reset, wrap, missing query or session
     /// change invalidates the measurement even if the final sample is zero.
     pub fn sample(&mut self, generation: u64, sample: Option<Loss>) {
+        self.loss.sample(generation, sample);
         let r = &mut self.pending.report;
-        if generation != self.generation || sample.is_none() {
-            r.discontinuity = true;
-            r.provider = None;
-            return;
-        }
-        if let (Some(old), Some(new)) = (r.provider, sample) {
-            r.discontinuity |= new.events < old.events
-                || new.realtime_buffers < old.realtime_buffers
-                || new.log_buffers < old.log_buffers;
-        }
-        r.provider = sample;
+        r.provider = self.loss.provider();
+        r.discontinuity = self.loss.discontinuity();
     }
 
     /// Serialized worker only. Supply one start admission (e.g. start_pinned)
@@ -263,6 +311,44 @@ mod tests {
             .finish(1, zero)
             .report()
             .all_observed_forwarded());
+    }
+
+    #[test]
+    fn loss_tracker_applies_session_rules_standalone() {
+        let zero = Some(Loss::default());
+        let mut tracker = LossTracker::new(7);
+        assert!(!tracker.is_clean(), "no sample yet cannot be clean");
+        tracker.sample(7, zero);
+        assert!(tracker.is_clean());
+        tracker.sample(7, zero);
+        assert!(tracker.is_clean(), "repeated zero samples stay clean");
+
+        let lossy = Loss {
+            events: 3,
+            ..Default::default()
+        };
+        let mut tracker = LossTracker::new(7);
+        tracker.sample(7, Some(lossy));
+        assert_eq!(tracker.provider(), Some(lossy));
+        assert!(!tracker.discontinuity());
+        assert!(!tracker.is_clean(), "observed loss is not clean");
+        tracker.sample(7, zero);
+        assert!(tracker.discontinuity(), "counter decrease is sticky");
+        assert_eq!(tracker.provider(), zero);
+        assert!(!tracker.is_clean());
+
+        for bad in [None, zero] {
+            let mut tracker = LossTracker::new(7);
+            tracker.sample(7, zero);
+            if bad.is_none() {
+                tracker.sample(7, None);
+            } else {
+                tracker.sample(8, bad);
+            }
+            assert!(tracker.discontinuity());
+            assert_eq!(tracker.provider(), None);
+            assert!(!tracker.is_clean());
+        }
     }
 
     #[tokio::test]
