@@ -72,6 +72,24 @@ where
     P: ProcessController,
     F: FirewallController,
 {
+    // Disconnect is lifecycle bookkeeping. Do not replay stale burst
+    // evidence or trigger a new action while retiring a connection.
+    if event.event_type == common::EventType::NetworkDisconnect {
+        return Ok(PipelineOutcome {
+            decision: GuardrailDecision {
+                hits: Vec::new(),
+                action: ContainmentAction::LogOnly,
+                fast_path_override: false,
+                learning_mode: store.is_learning_mode(observation.now)?,
+            },
+            risk_score: 0.0,
+            tier2_recommended: false,
+            features: [0.0; common::TIER1_FEATURE_COUNT],
+            alert_ids: Vec::new(),
+            containment: None,
+            containment_blocked: None,
+        });
+    }
     let seen_binary = event
         .process
         .sha256
@@ -498,6 +516,29 @@ mod tests {
             image_name: name.to_string(),
             image_path: path.to_string(),
         });
+    }
+
+    #[test]
+    fn disconnect_never_replays_guardrails_or_persists_an_action() {
+        let mut runtime = ServiceRuntime::open_in_memory(temp_vault()).unwrap();
+        let mut event = sample_event(4242, "demo.exe", r"C:\Synthetic\demo.exe", false);
+        seed_process(&mut runtime, 4242, "demo.exe", &event.process.image_path);
+        event.event_type = EventType::NetworkDisconnect;
+        let result = process_event(
+            &mut runtime,
+            &event,
+            observation(80, 7.9, event.timestamp_utc),
+        )
+        .unwrap();
+        assert!(!result.decision.triggered());
+        assert!(!result.tier2_recommended);
+        assert!(runtime.store.list_alerts(10).unwrap().is_empty());
+        assert!(runtime
+            .store
+            .list_containment_actions(10)
+            .unwrap()
+            .is_empty());
+        assert!(!runtime.engine.process().is_suspended(4242));
     }
 
     #[test]

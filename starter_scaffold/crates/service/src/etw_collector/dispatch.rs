@@ -206,7 +206,7 @@ impl Dispatcher {
 
     fn remember_connect(&mut self, tcb: u64, connection: Connection) {
         // One timestamp per retained TCB, including after repeated reuse.
-        // Without a disconnect provider, a full table must still admit new flows.
+        // Missing disconnects must not prevent admission of new flows.
         if self.connections.len() == MAX_TRACKED {
             if let Some((_, oldest)) = self.by_time.pop_first() {
                 self.connections.remove(&oldest);
@@ -384,15 +384,20 @@ impl Dispatcher {
                     return Err(Error::Mismatch);
                 }
                 let started = owner(graph, &process, ctx.timestamp)?;
-                self.remember_connect(
-                    tcb,
-                    Connection {
-                        pid: process.pid,
-                        started,
-                        connected: ctx.timestamp,
-                        endpoint: endpoint.clone(),
-                    },
-                );
+                // A 1002 request still reports an attempted destination and
+                // invalidates a reused TCB, but cannot authorize byte attribution.
+                // Only a successful 1033 completion carries a validated PID.
+                if pid.is_some() {
+                    self.remember_connect(
+                        tcb,
+                        Connection {
+                            pid: process.pid,
+                            started,
+                            connected: ctx.timestamp,
+                            endpoint: endpoint.clone(),
+                        },
+                    );
+                }
                 graph.record_network_connect(
                     process.pid,
                     endpoint.remote_ip.clone(),
@@ -401,6 +406,31 @@ impl Dispatcher {
                 );
                 (
                     EventType::NetworkConnect,
+                    ctx.timestamp,
+                    Some(NetworkDetail {
+                        remote_ip: Some(endpoint.remote_ip),
+                        remote_port: Some(endpoint.remote_port),
+                        protocol: Some(endpoint.protocol),
+                        dns_domain: None,
+                    }),
+                    None,
+                )
+            }
+            Decoded::Tcp(tcpip::Record::Disconnect { tcb, pid, endpoint }) => {
+                let connection = self.connections.get(&tcb).ok_or(Error::Unresolved)?;
+                if pid != process.pid
+                    || connection.pid != pid
+                    || connection.endpoint != endpoint
+                    || ctx.timestamp < connection.connected
+                    || owner(graph, &process, ctx.timestamp)? != connection.started
+                {
+                    return Err(Error::Mismatch);
+                }
+                self.by_time.remove(&(connection.connected, tcb));
+                self.connections.remove(&tcb);
+                // Closing a flow must not extend its metric window or add bytes.
+                (
+                    EventType::NetworkDisconnect,
                     ctx.timestamp,
                     Some(NetworkDetail {
                         remote_ip: Some(endpoint.remote_ip),
@@ -661,6 +691,88 @@ mod tests {
             Error::Unresolved
         );
         assert_eq!(g.metrics(7, context(7, 2).timestamp).unique_external_ips, 0);
+    }
+
+    #[test]
+    fn a_request_invalidates_reused_tcb_without_authorizing_sends() {
+        let mut d = Dispatcher::new();
+        let mut g = ProcessTreeGraph::new();
+        start(&mut g, 7, 0);
+        d.normalize(&mut g, connect(9, 7), context(7, 2)).unwrap();
+        let mut request = connect(9, 7);
+        let Decoded::Tcp(tcpip::Record::Connect { pid, .. }) = &mut request else {
+            unreachable!()
+        };
+        *pid = None;
+        assert_eq!(
+            d.normalize(&mut g, request.clone(), context(7, 1))
+                .unwrap_err(),
+            Error::Mismatch
+        );
+        d.normalize(&mut g, send(9), context(7, 3)).unwrap();
+        d.normalize(&mut g, request, context(7, 4)).unwrap();
+        assert!(d.connections.is_empty() && d.by_time.is_empty());
+        assert_eq!(
+            d.normalize(&mut g, send(9), context(7, 5)).unwrap_err(),
+            Error::Unresolved
+        );
+        assert_eq!(
+            g.metrics(7, context(7, 5).timestamp).outbound_bytes_total,
+            42
+        );
+    }
+
+    #[test]
+    fn disconnect_only_retires_the_matching_flow() {
+        let mut d = Dispatcher::new();
+        let mut g = ProcessTreeGraph::new();
+        start(&mut g, 7, 0);
+        start(&mut g, 8, 0);
+        let close = |pid, remote_port| {
+            Decoded::Tcp(tcpip::Record::Disconnect {
+                tcb: 9,
+                pid,
+                endpoint: tcpip::Endpoint {
+                    remote_ip: "203.0.113.5".into(),
+                    remote_port,
+                    protocol: NetworkProtocol::TCP,
+                },
+            })
+        };
+        d.normalize(&mut g, connect(9, 7), context(7, 2)).unwrap();
+        for (record, ctx) in [
+            (close(7, 443), context(7, 1)),
+            (close(7, 80), context(7, 3)),
+            (close(8, 443), context(7, 3)),
+            (close(8, 443), context(8, 3)),
+        ] {
+            assert_eq!(
+                d.normalize(&mut g, record, ctx).unwrap_err(),
+                Error::Mismatch
+            );
+        }
+        d.normalize(&mut g, send(9), context(7, 3)).unwrap();
+        g.record_process_stop(7, context(7, 4).timestamp);
+        start(&mut g, 7, 5);
+        assert_eq!(
+            d.normalize(&mut g, close(7, 443), context(7, 6))
+                .unwrap_err(),
+            Error::Mismatch
+        );
+        d.normalize(&mut g, connect(9, 7), context(7, 7)).unwrap();
+        assert_eq!(
+            d.normalize(&mut g, close(7, 443), context(7, 6))
+                .unwrap_err(),
+            Error::Mismatch
+        );
+        d.normalize(&mut g, close(7, 443), context(7, 8)).unwrap();
+        assert!(d.connections.is_empty() && d.by_time.is_empty());
+        for record in [close(7, 443), send(9)] {
+            assert_eq!(
+                d.normalize(&mut g, record, context(7, 9)).unwrap_err(),
+                Error::Unresolved
+            );
+        }
     }
 
     #[test]

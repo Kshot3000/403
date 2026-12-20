@@ -58,6 +58,7 @@ pub enum EventType {
     ProcessStop,
     FileWriteBurst,
     NetworkConnect,
+    NetworkDisconnect,
     DnsQuery,
     PowershellScriptBlock,
 }

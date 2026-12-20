@@ -25,6 +25,7 @@
         "process_stop",
         "file_write_burst",
         "network_connect",
+        "network_disconnect",
         "dns_query",
         "powershell_script_block"
       ]
