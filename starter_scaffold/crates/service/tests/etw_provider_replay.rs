@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use common::{EventType, ProcessInfo, TelemetryEvent};
 use jsonschema::options;
 use serde_json::Value;
-use service::etw_collector::dispatch::{Context, Dispatcher};
+use service::etw_collector::dispatch::{Context, Dispatcher, Error};
 use service::etw_collector::{
     GUID_DNS_CLIENT, GUID_KERNEL_FILE, GUID_KERNEL_PROCESS, GUID_POWERSHELL, GUID_TCPIP,
 };
@@ -406,23 +406,49 @@ fn decoded_provider_events_validate_and_trip_guardrails() {
     let send = dispatcher
         .decode(guid(GUID_TCPIP), 1073, 0, &tcp_send(0xABC, 1280))
         .unwrap();
-    let send_event = dispatcher
-        .normalize(
-            &mut graph,
-            send,
-            Context {
-                timestamp: t0 + Duration::seconds(3),
-                process: process(
-                    300,
-                    100,
-                    "powershell.exe",
-                    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-                    Some(ENCODED_PS),
-                ),
-                sample: None,
-            },
-        )
+    let context = || Context {
+        timestamp: connect_event.timestamp_utc,
+        process: connect_event.process.clone(),
+        sample: None,
+    };
+    let completion = |status: u32| {
+        let mut completion = Vec::new();
+        for addr in [ipv4([10, 0, 0, 2], 50000), ipv4([203, 0, 113, 10], 443)] {
+            completion.extend((addr.len() as u32).to_le_bytes());
+            completion.extend(addr);
+        }
+        completion.extend(status.to_le_bytes());
+        completion.extend(300u32.to_le_bytes());
+        completion.extend(0u32.to_le_bytes()); // compartment
+        completion.extend(0xABCu64.to_le_bytes());
+        completion.extend(77u64.to_le_bytes()); // process sequence
+        completion
+    };
+    // Neither a missing completion nor a failed one can attribute bytes.
+    assert_eq!(
+        dispatcher
+            .normalize(&mut graph, send.clone(), context())
+            .unwrap_err(),
+        Error::Unresolved
+    );
+    assert!(dispatcher
+        .decode(guid(GUID_TCPIP), 1033, 1, &completion(1))
+        .is_err());
+    assert_eq!(
+        dispatcher
+            .normalize(&mut graph, send.clone(), context())
+            .unwrap_err(),
+        Error::Unresolved
+    );
+    let confirmed = dispatcher
+        .decode(guid(GUID_TCPIP), 1033, 1, &completion(0))
         .unwrap();
+    let event = dispatcher
+        .normalize(&mut graph, confirmed, context())
+        .unwrap();
+    assert_schema(&event);
+    assert_eq!(event.metrics_window_60s.unwrap().outbound_bytes_total, 0);
+    let send_event = dispatcher.normalize(&mut graph, send, context()).unwrap();
     assert_eq!(
         send_event
             .metrics_window_60s
@@ -432,18 +458,8 @@ fn decoded_provider_events_validate_and_trip_guardrails() {
     );
     assert_schema(&send_event);
 
-    let mut close = Vec::new();
-    for addr in [ipv4([10, 0, 0, 2], 50000), ipv4([203, 0, 113, 10], 443)] {
-        close.extend((addr.len() as u32).to_le_bytes());
-        close.extend(addr);
-    }
-    close.extend(0u32.to_le_bytes()); // successful completion
-    close.extend(300u32.to_le_bytes());
-    close.extend(0u32.to_le_bytes()); // compartment
-    close.extend(0xABCu64.to_le_bytes());
-    close.extend(77u64.to_le_bytes()); // process sequence
     let record = dispatcher
-        .decode(guid(GUID_TCPIP), 1043, 1, &close)
+        .decode(guid(GUID_TCPIP), 1043, 1, &completion(0))
         .unwrap();
     let closed = dispatcher
         .normalize(
