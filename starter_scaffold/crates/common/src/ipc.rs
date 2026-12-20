@@ -57,6 +57,9 @@ pub struct AlertRecord {
     pub fast_path_override: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier1: Option<AlertScore>,
+    /// Observed ancestor names through the alert process. Absent on older services.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory: Option<AlertAdvisory>,
 }

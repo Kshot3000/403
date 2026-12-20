@@ -471,6 +471,7 @@ impl BaselineStore {
             ) = row.context("failed to decode alert row")?;
             alerts.push(AlertRecord {
                 advisory: None,
+                lineage: Vec::new(),
                 tier1: tier1
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<common::ipc::AlertScore>(raw).ok())

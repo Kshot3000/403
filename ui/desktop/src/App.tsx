@@ -10,6 +10,7 @@ import {
 } from "./ipc/bridge";
 import { formatRollbackBanner, RollbackRejectedError } from "./ipc/errors";
 import type {
+  AlertRecord,
   ContainmentLedgerRecord,
   DesktopSnapshot,
   IpcRollbackError,
@@ -225,6 +226,28 @@ function Dashboard({
   );
 }
 
+function ProcessChain({ alert }: { alert: AlertRecord }) {
+  const chain = alert.lineage;
+  if (!chain || chain.length < 2 || chain.length > 20 || chain.at(-1) !== alert.image_name) {
+    return null;
+  }
+  return (
+    <details className="process-chain">
+      <summary>
+        Process chain <span>· {chain.length} observed at alert time</span>
+      </summary>
+      <ol aria-label="Observed processes from ancestor to alert">
+        {chain.map((name, index) => (
+          <li key={index}>
+            <bdi>{name}</bdi>
+            {index === chain.length - 1 && <small>Alert process</small>}
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
+}
+
 function Alerts({
   snapshot,
   onRollback,
@@ -281,6 +304,7 @@ function Alerts({
               </header>
               <p>{incident.alert.summary}</p>
               <p className="meta">{incident.alert.rule_id}</p>
+              <ProcessChain alert={incident.alert} />
               {incident.tier2_verdict && incident.tier2_summary ? (
                 <aside className="advisory" aria-label="Local AI assessment">
                   <strong>Local AI · {incident.tier2_verdict}</strong>

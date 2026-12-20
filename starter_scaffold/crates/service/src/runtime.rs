@@ -48,6 +48,7 @@ pub struct ServiceRuntime {
     pub scorer: Tier1Scorer,
     pub scoring_health: ScoringHealth,
     pub triage: crate::triage::TriageQueue,
+    pub lineages: crate::alert_lineage::AlertLineages,
     pub engine: PlatformContainmentEngine,
 }
 
@@ -63,6 +64,7 @@ impl ServiceRuntime {
             store,
             scoring_health: ScoringHealth::default(),
             triage: Default::default(),
+            lineages: Default::default(),
             scorer: Tier1Scorer::load_default(),
             engine,
         };
@@ -78,6 +80,7 @@ impl ServiceRuntime {
             store,
             scoring_health: ScoringHealth::default(),
             triage: Default::default(),
+            lineages: Default::default(),
             scorer: Tier1Scorer::fallback(),
             engine,
         })

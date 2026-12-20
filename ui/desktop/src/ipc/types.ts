@@ -23,6 +23,7 @@ export interface AlertRecord {
   severity: string;
   pid: number | null;
   image_name: string | null;
+  lineage?: string[];
   summary: string;
   action_taken: string;
   learning_mode: boolean;

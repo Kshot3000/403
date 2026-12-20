@@ -100,7 +100,7 @@ impl TriageQueue {
         let p = &event.process;
         let network = event.network_detail.as_ref();
         // Reject oversized input intact. Truncation can change command meaning.
-        if p.lineage.len() > 20
+        if p.lineage.len() > crate::process_tree::MAX_LINEAGE_DEPTH
             || p.lineage.iter().any(|s| s.len() > 256)
             || p.image_name.len() > 256
             || p.image_path.len() > 1024
