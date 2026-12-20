@@ -187,6 +187,19 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// Prefer an explicit replay/test sample. Live Kernel-File Write events
+    /// carry no payload, so sample the tracked path when the caller has none.
+    fn write_sample_entropy(&self, file_object: u64, file_key: u64, sample: Option<&[u8]>) -> f32 {
+        if let Some(bytes) = sample {
+            return kernel_file::written_entropy(bytes);
+        }
+        self.names
+            .get(&file_object)
+            .or_else(|| self.names.get(&file_key))
+            .and_then(|path| kernel_file::sample_written_entropy(path))
+            .unwrap_or(0.0)
+    }
+
     /// Count capacity evictions separately from raw decoder outcomes.
     pub fn connection_evictions(&self) -> u64 {
         self.evictions
@@ -448,11 +461,16 @@ impl Dispatcher {
                 (EventType::ProcessStop, exit, None, None)
             }
             Decoded::File(kernel_file::Record::Create { .. }) => {
-                graph.record_file_write(process.pid, 0.0, ctx.timestamp);
+                // Create is path bookkeeping only. Counting it as a zero-entropy
+                // write dilutes the 3s ransomware average below the 7.2 gate.
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
             }
-            Decoded::File(kernel_file::Record::Write { .. }) => {
-                let entropy = ctx.sample.map(kernel_file::written_entropy).unwrap_or(0.0);
+            Decoded::File(kernel_file::Record::Write {
+                file_object,
+                file_key,
+                ..
+            }) => {
+                let entropy = self.write_sample_entropy(file_object, file_key, ctx.sample);
                 graph.record_file_write(process.pid, entropy, ctx.timestamp);
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
             }
