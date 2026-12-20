@@ -1,5 +1,5 @@
 //! Decode packed Microsoft-Windows-TCPIP UserData for outbound TCP connect
-//! and send. Addresses are SOCKADDR_IN / SOCKADDR_IN6. Send events carry a
+//! completion, disconnect and send. Addresses are SOCKADDR_IN / SOCKADDR_IN6. Send events carry a
 //! TCB only; the dispatcher resolves remote IP/port from a prior connect.
 //! Layout reference:
 //! https://github.com/repnz/etw-providers-docs/blob/d5f68e8acda5da154ab44e405b610dd8c2ba1164/Manifests-Win10-18990/Microsoft-Windows-TCPIP.xml
@@ -35,6 +35,11 @@ pub enum Record {
     Connect {
         tcb: u64,
         pid: Option<u32>,
+        endpoint: Endpoint,
+    },
+    Disconnect {
+        tcb: u64,
+        pid: u32,
         endpoint: Endpoint,
     },
     Send {
@@ -119,9 +124,9 @@ fn request_connect(fields: &mut Fields<'_>) -> Result<Record, Error> {
     })
 }
 
-fn connect_complete(fields: &mut Fields<'_>, version: u8) -> Result<Record, Error> {
+fn completion(fields: &mut Fields<'_>, id: u16, version: u8) -> Result<Record, Error> {
     let endpoint = address_pair(fields)?;
-    fields.u32()?; // Status
+    let status = fields.u32()?;
     let pid = fields.u32()?;
     fields.u32()?; // Compartment
     let tcb = fields.pointer()?;
@@ -129,6 +134,14 @@ fn connect_complete(fields: &mut Fields<'_>, version: u8) -> Result<Record, Erro
         fields.u64()?; // ProcessStartKey / ProcessSequenceNumber
     }
     fields.finish()?;
+    // TcpConnectTcbComplete and TcpDisconnectTcbComplete share the
+    // same packed layouts. Never treat an unsuccessful completion as success.
+    if status != 0 || tcb == 0 || pid == 0 {
+        return Err(Error::Unsupported);
+    }
+    if id == 1043 {
+        return Ok(Record::Disconnect { tcb, pid, endpoint });
+    }
     Ok(Record::Connect {
         tcb,
         pid: Some(pid),
@@ -161,7 +174,7 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
     let mut fields = Fields::new(data)?;
     match (id, version) {
         (1002, 0) => request_connect(&mut fields),
-        (1033, 0 | 1) => connect_complete(&mut fields, version),
+        (1033 | 1043, 0 | 1) => completion(&mut fields, id, version),
         (1073, 0) => data_send(&mut fields),
         (1159, 0) => posted_send(&mut fields),
         _ => Err(Error::Unsupported),
@@ -274,6 +287,39 @@ mod tests {
         assert_eq!(pid, Some(4242));
         assert_eq!(endpoint.remote_ip, "2001:db8::1");
         assert_eq!(endpoint.remote_port, 8443);
+    }
+
+    #[test]
+    fn disconnect_completions_are_exact_and_require_success() {
+        let remote = ipv4([203, 0, 113, 5], 443);
+        for version in [0, 1] {
+            let mut bytes = complete(version, &remote, 7);
+            assert!(matches!(
+                decode(PROVIDER, 1043, version, &bytes),
+                Ok(Record::Disconnect {
+                    tcb: 0xbb,
+                    pid: 7,
+                    ..
+                })
+            ));
+            for end in 0..bytes.len() {
+                assert!(decode(PROVIDER, 1043, version, &bytes[..end]).is_err());
+            }
+            bytes.push(0);
+            assert_eq!(
+                decode(PROVIDER, 1043, version, &bytes),
+                Err(Error::Trailing)
+            );
+            bytes.pop();
+            bytes[40] = 1; // Status follows two length-prefixed IPv4 addresses.
+            for id in [1033, 1043] {
+                assert_eq!(
+                    decode(PROVIDER, id, version, &bytes),
+                    Err(Error::Unsupported)
+                );
+            }
+        }
+        assert_eq!(decode(PROVIDER, 1043, 2, &[]), Err(Error::Unsupported));
     }
 
     #[test]
