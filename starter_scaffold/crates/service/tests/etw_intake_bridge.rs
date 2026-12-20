@@ -220,3 +220,89 @@ async fn saturated_intake_counts_drops_and_keeps_accepted_order() {
     assert_eq!(stats.snapshot().queued, 2);
     assert!(tree.with_graph(|graph| graph.get(43).is_none()));
 }
+
+fn start_at(pid: u32, created: u64, path: &str) -> RawRecord {
+    let mut bytes = kernel_start(pid, 100, path);
+    bytes[4..12].copy_from_slice(&created.to_le_bytes());
+    raw(GUID_KERNEL_PROCESS, 1, 0, 4, bytes)
+}
+
+fn stop_at(pid: u32, created: u64, exit: u64) -> RawRecord {
+    let mut bytes = pid.to_le_bytes().to_vec();
+    bytes.extend(created.to_le_bytes());
+    bytes.extend(exit.to_le_bytes());
+    bytes.extend([0; 29]);
+    raw(GUID_KERNEL_PROCESS, 2, 0, 4, bytes)
+}
+
+#[tokio::test]
+async fn an_orphan_stop_blocks_delayed_starts_but_allows_new_lifetimes() {
+    let (producer, worker, _) = bridge::channel(16);
+    let tree = SharedProcessTreeGraph::new();
+    let (tx, mut rx) = mpsc::channel(16);
+    let stale = start_at(200, TIME, r"C:\Synthetic\stale.exe");
+    let new = start_at(200, TIME + 20, r"C:\Synthetic\new.exe");
+    let mut write = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+    write.timestamp += chrono::Duration::seconds(1);
+    for record in [
+        stop_at(200, TIME, TIME + 10),
+        stale.clone(),
+        write.clone(),
+        new.clone(),
+        stale,
+        new,
+        stop_at(200, TIME, TIME + 10),
+        write,
+    ] {
+        assert_eq!(producer.try_submit(record), Submit::Queued);
+    }
+    drop(producer);
+    let report = worker.run(&tree, &tx).await.unwrap();
+    assert_eq!(report.intake.normalize_failed, 6);
+    assert_eq!(report.intake.forwarded, 2);
+    for kind in [EventType::ProcessStart, EventType::FileWriteBurst] {
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.event_type, kind);
+        assert_eq!(event.process.image_name, "new.exe");
+    }
+}
+
+#[tokio::test]
+async fn newer_stop_without_start_invalidates_old_owner_and_lineage() {
+    let (producer, worker, _) = bridge::channel(8);
+    let tree = SharedProcessTreeGraph::new();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut write = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+    write.timestamp += chrono::Duration::seconds(1);
+    for record in [
+        start_at(200, TIME, r"C:\Synthetic\old.exe"),
+        raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(201, 200, r"C:\Synthetic\child.exe"),
+        ),
+        stop_at(200, TIME + 10, TIME + 20),
+        write,
+        start_at(200, TIME + 10, r"C:\Synthetic\missing.exe"),
+    ] {
+        assert_eq!(producer.try_submit(record), Submit::Queued);
+    }
+    drop(producer);
+    let report = worker.run(&tree, &tx).await.unwrap();
+    assert_eq!(report.intake.forwarded, 2);
+    assert_eq!(report.intake.normalize_failed, 3);
+    for pid in [200, 201] {
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.event_type, EventType::ProcessStart);
+        assert_eq!(event.process.pid, pid);
+    }
+    tree.with_graph(|graph| {
+        assert!(graph.get(200).is_none());
+        assert!(graph.get(201).is_some());
+        assert!(graph.children_of(100).is_empty());
+        assert!(graph.children_of(200).is_empty());
+        assert_eq!(graph.lineage(201), ["child.exe"]);
+    });
+}
