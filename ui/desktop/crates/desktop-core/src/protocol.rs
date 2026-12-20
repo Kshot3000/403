@@ -18,6 +18,7 @@ pub enum DesktopRequest {
     Ping,
     GetStatus,
     GetScoringHealth,
+    GetAlertTree { alert_id: i64, event_id: String },
     ListAlerts { limit: u32 },
     ListQuarantine,
     ListContainmentActions { limit: u32 },
@@ -33,6 +34,9 @@ impl DesktopRequest {
     /// Convert a locked common request into the desktop envelope.
     pub fn from_common(request: IpcRequest) -> Self {
         match request {
+            IpcRequest::GetAlertTree { alert_id, event_id } => {
+                Self::GetAlertTree { alert_id, event_id }
+            }
             IpcRequest::Ping => Self::Ping,
             IpcRequest::GetScoringHealth => Self::GetScoringHealth,
             IpcRequest::GetStatus => Self::GetStatus,
@@ -51,6 +55,10 @@ impl DesktopRequest {
     /// Common subset understood by live `403Service`.
     pub fn as_common(&self) -> Option<IpcRequest> {
         match self {
+            Self::GetAlertTree { alert_id, event_id } => Some(IpcRequest::GetAlertTree {
+                alert_id: *alert_id,
+                event_id: event_id.clone(),
+            }),
             Self::Ping => Some(IpcRequest::Ping),
             Self::GetScoringHealth => Some(IpcRequest::GetScoringHealth),
             Self::GetStatus => Some(IpcRequest::GetStatus),
@@ -144,6 +152,9 @@ impl ScoringHealth {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DesktopResponse {
+    AlertTree {
+        tree: Option<common::ipc::AlertTree>,
+    },
     ScoringHealth(ScoringHealth),
     Pong {
         service_name: String,
@@ -183,6 +194,7 @@ pub enum DesktopResponse {
 impl DesktopResponse {
     pub fn from_common(response: IpcResponse) -> Self {
         match response {
+            IpcResponse::AlertTree { tree } => Self::AlertTree { tree },
             IpcResponse::Pong { service_name } => Self::Pong { service_name },
             IpcResponse::ScoringHealth {
                 backend,

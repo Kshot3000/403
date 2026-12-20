@@ -116,3 +116,8 @@ export interface RollbackResult {
   action: ContainmentLedgerRecord;
   snapshot: DesktopSnapshot;
 }
+
+export interface AlertTree {
+  nodes: { image_name: string; parent: number | null }[];
+  partial: boolean;
+}

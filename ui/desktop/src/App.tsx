@@ -1,3 +1,4 @@
+import { AlertTreeView } from "./AlertTreeView";
 import { scoringSummary } from "./state/scoring";
 import { useEffect, useState } from "react";
 import {
@@ -232,19 +233,22 @@ function ProcessChain({ alert }: { alert: AlertRecord }) {
     return null;
   }
   return (
-    <details className="process-chain">
-      <summary>
-        Process chain <span>· {chain.length} observed at alert time</span>
-      </summary>
-      <ol aria-label="Observed processes from ancestor to alert">
-        {chain.map((name, index) => (
-          <li key={index}>
-            <bdi>{name}</bdi>
-            {index === chain.length - 1 && <small>Alert process</small>}
-          </li>
-        ))}
-      </ol>
-    </details>
+    <>
+      <details className="process-chain">
+        <summary>
+          Process chain <span>· {chain.length} observed at alert time</span>
+        </summary>
+        <ol aria-label="Observed processes from ancestor to alert">
+          {chain.map((name, index) => (
+            <li key={index}>
+              <bdi>{name}</bdi>
+              {index === chain.length - 1 && <small>Alert process</small>}
+            </li>
+          ))}
+        </ol>
+      </details>
+      <AlertTreeView key={alert.event_id} alert={alert} />
+    </>
   );
 }
 

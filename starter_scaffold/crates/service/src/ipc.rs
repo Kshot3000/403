@@ -30,6 +30,9 @@ pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcR
         IpcRequest::Ping => IpcResponse::Pong {
             service_name: SERVICE_NAME.to_string(),
         },
+        IpcRequest::GetAlertTree { alert_id, event_id } => IpcResponse::AlertTree {
+            tree: runtime.lineages.current_tree(alert_id, &event_id),
+        },
         IpcRequest::GetScoringHealth => {
             use common::ipc::ScoringBackend;
             let health = &runtime.scoring_health;
@@ -831,5 +834,107 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             self.output.flush()
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn tree_request_is_read_only_and_pinned_to_the_alert_lifetime() {
+        let (vault, mut runtime) = runtime_with_learning();
+        let tree = Arc::new(crate::SharedProcessTreeGraph::new());
+        runtime.lineages.bind(&tree);
+        let event = sample_event(42, "fixture.exe", r"C:\Users\Public\fixture.exe");
+        let at = event.timestamp_utc;
+        tree.with_graph_mut(|g| {
+            g.record_process_start(42, 1000, "fixture.exe", &event.process.image_path, None, at);
+        });
+        let result = process_event(
+            &mut runtime,
+            &event,
+            PipelineObservation {
+                parent_image_name: None,
+                mutation_count_3s: 0,
+                avg_entropy_3s: 0.0,
+                opened_lsass_handle: false,
+                now: at,
+            },
+        )
+        .unwrap();
+        let id = result.alert_ids[0];
+        let query = |rt: &mut ServiceRuntime, event_id: Uuid| {
+            let mut request = Vec::new();
+            write_frame(
+                &mut request,
+                &IpcRequest::GetAlertTree {
+                    alert_id: id,
+                    event_id: event_id.to_string(),
+                },
+            )
+            .unwrap();
+            let mut duplex = Duplex::new(request);
+            serve_one(&mut duplex, rt).unwrap();
+            let payload = std::str::from_utf8(&duplex.output[4..]).unwrap();
+            assert!(!payload.contains("private") && !payload.contains("pid"));
+            let IpcResponse::AlertTree { tree } =
+                read_frame(&mut Cursor::new(duplex.output)).unwrap()
+            else {
+                panic!("unexpected reply")
+            };
+            tree
+        };
+        assert!(query(&mut runtime, Uuid::new_v4()).is_none());
+        assert_eq!(query(&mut runtime, event.event_id).unwrap().nodes.len(), 1);
+        tree.with_graph_mut(|g| {
+            assert!(query(&mut runtime, event.event_id).is_none());
+            for (pid, parent, name) in [
+                (43, 42, "a.exe"),
+                (44, 42, "b.exe"),
+                (45, 43, "leaf.exe"),
+                (46, 42, "stopped.exe"),
+            ] {
+                g.record_process_start(
+                    pid,
+                    parent,
+                    name,
+                    r"C:\private\tool.exe",
+                    Some("private args".into()),
+                    at,
+                );
+            }
+            g.record_process_stop(46, at);
+        });
+        let snapshot = query(&mut runtime, event.event_id).unwrap();
+        assert!(!snapshot.partial);
+        assert_eq!(
+            snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.image_name.as_str(), n.parent))
+                .collect::<Vec<_>>(),
+            [
+                ("fixture.exe", None),
+                ("a.exe", Some(0)),
+                ("b.exe", Some(0)),
+                ("leaf.exe", Some(1))
+            ]
+        );
+        tree.with_graph_mut(|g| g.record_process_stop(42, at));
+        assert!(query(&mut runtime, event.event_id).is_none());
+        tree.with_graph_mut(|g| {
+            g.record_process_start(
+                42,
+                1000,
+                "fixture.exe",
+                &event.process.image_path,
+                None,
+                at + chrono::Duration::seconds(1),
+            )
+        });
+        assert!(query(&mut runtime, event.event_id).is_none());
+        assert!(runtime
+            .store
+            .list_containment_actions(10)
+            .unwrap()
+            .is_empty());
+        let _ = fs::remove_dir_all(vault);
     }
 }

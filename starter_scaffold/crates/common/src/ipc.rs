@@ -121,6 +121,10 @@ pub enum IpcRequest {
     GetStatus,
     /// Read-only. Older services may not support this operation.
     GetScoringHealth,
+    GetAlertTree {
+        alert_id: i64,
+        event_id: String,
+    },
     ListAlerts {
         limit: u32,
     },
@@ -152,10 +156,26 @@ pub enum ScoringBackend {
     Unknown,
 }
 
+/// Read-only graph projection. Parent indices refer to earlier entries only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessBranch {
+    pub image_name: String,
+    pub parent: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertTree {
+    pub nodes: Vec<ProcessBranch>,
+    pub partial: bool,
+}
+
 /// Service -> UI response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcResponse {
+    AlertTree {
+        tree: Option<AlertTree>,
+    },
     Pong {
         service_name: String,
     },

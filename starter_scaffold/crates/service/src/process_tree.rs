@@ -498,6 +498,79 @@ impl SharedProcessTreeGraph {
         }
     }
 
+    /// Never wait on the collector while serving the UI or holding the runtime lock.
+    pub(crate) fn pin_alert(&self, event: &common::TelemetryEvent) -> Option<(u32, DateTime<Utc>)> {
+        let graph = self.inner.try_read().ok()?;
+        let process = &event.process;
+        let node = graph.get(process.pid)?;
+        (node.stopped_at.is_none()
+            && node.active_at(event.timestamp_utc)
+            && node.parent_pid == process.ppid
+            && node.image_name == process.image_name
+            && node.image_path == process.image_path)
+            .then_some((node.pid, node.started_at))
+    }
+
+    pub(crate) fn alert_tree(
+        &self,
+        pid: u32,
+        start: DateTime<Utc>,
+        name: &str,
+    ) -> Option<common::ipc::AlertTree> {
+        use crate::alert_lineage::valid_name;
+        use common::ipc::{AlertTree, ProcessBranch};
+        const LIMIT: usize = 64;
+        let graph = self.inner.try_read().ok()?;
+        let root = graph.get(pid)?;
+        if root.started_at != start
+            || root.stopped_at.is_some()
+            || root.image_name != name
+            || !valid_name(name)
+        {
+            return None;
+        }
+        let mut nodes = vec![ProcessBranch {
+            image_name: name.to_owned(),
+            parent: None,
+        }];
+        let mut queue = std::collections::VecDeque::from([(pid, 0, 1)]);
+        let mut seen = HashSet::from([pid]);
+        let mut partial = false;
+        // Count inspected edges as well as emitted nodes, even for exited children.
+        let mut remaining = LIMIT - 1;
+        while let Some((parent, index, depth)) = queue.pop_front() {
+            let Some(children) = graph.children.get(&parent) else {
+                continue;
+            };
+            if depth >= MAX_LINEAGE_DEPTH || remaining == 0 {
+                partial |= !children.is_empty();
+                continue;
+            }
+            partial |= children.len() > remaining;
+            let mut ids: Vec<_> = children.iter().take(remaining).copied().collect();
+            remaining -= ids.len();
+            ids.sort_unstable();
+            for id in ids {
+                let Some(child) = graph.get(id) else { continue };
+                if child.stopped_at.is_some()
+                    || graph.linked_parent(child).map(|p| p.pid) != Some(parent)
+                {
+                    continue;
+                }
+                if !valid_name(&child.image_name) || !seen.insert(id) {
+                    partial = true;
+                    continue;
+                }
+                queue.push_back((id, nodes.len(), depth + 1));
+                nodes.push(ProcessBranch {
+                    image_name: child.image_name.clone(),
+                    parent: Some(index),
+                });
+            }
+        }
+        Some(AlertTree { nodes, partial })
+    }
+
     pub fn with_graph<R>(&self, f: impl FnOnce(&ProcessTreeGraph) -> R) -> R {
         let guard = self.inner.read().expect("process tree lock poisoned");
         f(&guard)
@@ -1013,5 +1086,36 @@ mod tests {
         assert_eq!(m.unique_external_ips, 1);
         assert_eq!(m.outbound_bytes_total, u64::MAX);
         assert_eq!(g.guardrail_context(1, 0, now), (None, 3, 0.0));
+    }
+
+    #[test]
+    fn alert_tree_caps_work_and_does_not_bridge_hidden_nodes() {
+        let tree = SharedProcessTreeGraph::new();
+        let at = t0();
+        tree.with_graph_mut(|g| {
+            g.record_process_start(1, 0, "root", "root", None, at);
+            g.record_process_start(2, 1, "bad/name", "bad", None, at);
+            g.record_process_start(3, 2, "leaf", "leaf", None, at);
+        });
+        let safe = tree.alert_tree(1, at, "root").unwrap();
+        assert!(safe.partial);
+        assert_eq!(safe.nodes.len(), 1);
+        tree.with_graph_mut(|g| {
+            for pid in 4..200 {
+                g.record_process_start(pid, 1, "child", "child", None, at);
+            }
+        });
+        let wide = tree.alert_tree(1, at, "root").unwrap();
+        assert!(wide.partial);
+        assert!(wide.nodes.len() <= 64);
+        let deep = SharedProcessTreeGraph::new();
+        deep.with_graph_mut(|g| {
+            for pid in 1..40 {
+                g.record_process_start(pid, pid - 1, "node", "node", None, at);
+            }
+        });
+        let chain = deep.alert_tree(1, at, "node").unwrap();
+        assert!(chain.partial);
+        assert_eq!(chain.nodes.len(), MAX_LINEAGE_DEPTH);
     }
 }
