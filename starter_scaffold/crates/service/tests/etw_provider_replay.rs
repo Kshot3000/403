@@ -432,6 +432,45 @@ fn decoded_provider_events_validate_and_trip_guardrails() {
     );
     assert_schema(&send_event);
 
+    let mut close = Vec::new();
+    for addr in [ipv4([10, 0, 0, 2], 50000), ipv4([203, 0, 113, 10], 443)] {
+        close.extend((addr.len() as u32).to_le_bytes());
+        close.extend(addr);
+    }
+    close.extend(0u32.to_le_bytes()); // successful completion
+    close.extend(300u32.to_le_bytes());
+    close.extend(0u32.to_le_bytes()); // compartment
+    close.extend(0xABCu64.to_le_bytes());
+    close.extend(77u64.to_le_bytes()); // process sequence
+    let record = dispatcher
+        .decode(guid(GUID_TCPIP), 1043, 1, &close)
+        .unwrap();
+    let closed = dispatcher
+        .normalize(
+            &mut graph,
+            record,
+            Context {
+                timestamp: send_event.timestamp_utc,
+                process: send_event.process.clone(),
+                sample: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(closed.event_type, EventType::NetworkDisconnect);
+    assert_eq!(
+        closed.network_detail.as_ref().unwrap().remote_port,
+        Some(443)
+    );
+    assert_eq!(
+        closed
+            .metrics_window_60s
+            .as_ref()
+            .unwrap()
+            .outbound_bytes_total,
+        1280
+    );
+    assert_schema(&closed);
+
     let dns = dispatcher
         .decode(
             guid(GUID_DNS_CLIENT),
