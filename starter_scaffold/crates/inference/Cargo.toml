@@ -3,17 +3,25 @@ name = "inference"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tier 1 zero-skew feature extraction and ONNX scoring"
+description = "Tier 1 ONNX scoring and Tier 2 offline llama.cpp triage"
 
 [dependencies]
 common = { path = "../common" }
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 ndarray = "0.16"
 # Pin rc.10 (MSRV 1.81). load-dynamic compiles without downloading ONNX Runtime
 # from cdn.pyke.io; set ORT_DYLIB_PATH to a local CPU runtime at score time.
 # MIT OR Apache-2.0.
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic"] }
+# MIT-licensed JSON Schema validator. HTTP resolution stays disabled.
+jsonschema.workspace = true
+# Unicode NFKC so fullwidth / lookalike angle brackets cannot bypass sanitization.
+# Unicode-3.0 license (MIT-compatible).
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
