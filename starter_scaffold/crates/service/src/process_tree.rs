@@ -76,7 +76,7 @@ pub struct ProcessNode {
 }
 
 impl ProcessNode {
-    fn active_at(&self, at: DateTime<Utc>) -> bool {
+    pub(crate) fn active_at(&self, at: DateTime<Utc>) -> bool {
         self.started_at <= at && self.stopped_at.is_none_or(|end| at <= end)
     }
 
