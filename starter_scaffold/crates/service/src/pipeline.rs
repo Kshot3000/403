@@ -1,8 +1,7 @@
 //! End-to-end detection and reversible containment pipeline for `403Service`.
 //!
 //! Flow: TelemetryEvent -> baseline + process context -> guardrails (ransomware
-//! fast-path override) -> 20-feature Tier 1 score (`tier2_recommended` at
-//! `risk_score >= 0.65` or a high-signal heuristic) -> ContainmentEngine
+//! fast-path override) -> 20-feature Tier 1 score -> ContainmentEngine
 //! (protected OS allowlist + 7-day learning mode) -> persist alert + ledger.
 
 use crate::baseline::{BaselineStore, NewAlert, NewContainmentAction};
@@ -32,6 +31,8 @@ pub struct PipelineOutcome {
     /// This event used a local heuristic after an error or invalid score.
     /// Deliberate heuristic-only operation does not set this flag.
     pub scoring_failed: bool,
+    pub seen_in_7day_baseline: bool,
+    /// Eligible for optional local triage, independent of worker availability.
     pub tier2_recommended: bool,
     pub features: [f32; common::TIER1_FEATURE_COUNT],
     pub alert_ids: Vec<i64>,
@@ -106,6 +107,9 @@ fn process_runtime_event(
     )?;
     if !is_bookkeeping(event) {
         runtime.scoring_health.record(outcome.scoring_failed);
+        if outcome.tier2_recommended {
+            runtime.triage.offer(event, &outcome);
+        }
     }
     Ok(outcome)
 }
@@ -138,6 +142,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
             risk_score: 0.0,
             scoring_failed: false,
             tier2_recommended: false,
+            seen_in_7day_baseline: false,
             features: [0.0; common::TIER1_FEATURE_COUNT],
             alert_ids: Vec::new(),
             containment: None,
@@ -194,7 +199,14 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
     )?;
 
     let high_signal = decision.triggered();
-    let tier2_recommended = risk_score >= ALERT_THRESHOLD || high_signal;
+    let alert_required = risk_score >= ALERT_THRESHOLD || high_signal;
+    // Protected targets may clear the override flag but still match the rule.
+    let tier2_recommended = alert_required
+        && mode == ObservationMode::Active
+        && !decision
+            .hits
+            .iter()
+            .any(|hit| hit.rule == crate::guardrails::GuardrailRule::RansomwareFastPath);
 
     let alert_ids = if decision.triggered() {
         store
@@ -203,7 +215,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
             .filter(|alert| alert.event_id == event.event_id.to_string())
             .map(|alert| alert.id)
             .collect()
-    } else if tier2_recommended {
+    } else if alert_required {
         let source = if scoring_failed {
             "Tier 1 fallback heuristic"
         } else {
@@ -260,6 +272,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
         risk_score,
         scoring_failed,
         tier2_recommended,
+        seen_in_7day_baseline: seen_binary,
         features,
         alert_ids,
         containment,
@@ -604,7 +617,7 @@ mod tests {
                 observation(80, 7.9, event.timestamp_utc),
             )
             .unwrap();
-            assert!(outcome.scoring_failed && outcome.tier2_recommended);
+            assert!(outcome.scoring_failed && !outcome.tier2_recommended);
             assert!(outcome.risk_score.is_finite());
             assert!(outcome.decision.triggered());
             assert_eq!(outcome.decision.action, ContainmentAction::LogOnly);
@@ -681,7 +694,8 @@ mod tests {
                 runtime.store.domain_seen("offline.example").unwrap(),
                 !failed
             );
-            assert_eq!(outcome.tier2_recommended, failed);
+            assert!(!outcome.tier2_recommended);
+            assert_eq!(!outcome.alert_ids.is_empty(), failed);
             assert_eq!(
                 runtime
                     .store
@@ -743,7 +757,8 @@ mod tests {
         .unwrap();
         assert!(outcome.decision.learning_mode);
         assert!(outcome.decision.fast_path_override);
-        assert!(outcome.tier2_recommended);
+        assert!(!outcome.tier2_recommended);
+        assert!(!outcome.alert_ids.is_empty());
         assert!(runtime.engine.process().is_suspended(4242));
         let record = outcome.containment.expect("ledger row");
         assert_eq!(record.action_kind, ContainmentAction::SuspendProcessTree);
@@ -773,6 +788,7 @@ mod tests {
             assert!(outcome.decision.triggered());
             assert_eq!(outcome.decision.action, ContainmentAction::LogOnly);
             assert!(!outcome.decision.fast_path_override);
+            assert!(!outcome.tier2_recommended);
             assert!(outcome.containment.is_none());
             assert!(outcome.containment_blocked.is_some());
             assert!(!runtime.engine.process().is_suspended(pid));
@@ -793,7 +809,7 @@ mod tests {
             .store
             .ensure_learning_mode_started(Utc.with_ymd_and_hms(2026, 12, 19, 4, 0, 0).unwrap())
             .unwrap();
-        let event = sample_event(4343, "dropper.exe", r"C:\Users\Public\dropper.exe", false);
+        let event = sample_event(4343, "tool.exe", r"C:\Apps\tool.exe", true);
         let mut scorer = FixedScorer(0.65);
         let outcome = process_event_with(
             &runtime.store,
@@ -804,6 +820,8 @@ mod tests {
         )
         .unwrap();
         assert!(outcome.risk_score >= ALERT_THRESHOLD);
+        assert!(!outcome.decision.triggered());
+        assert_eq!(outcome.alert_ids.len(), 1);
         assert!(outcome.tier2_recommended);
         assert_eq!(outcome.decision.action, ContainmentAction::LogOnly);
         assert!(!runtime.engine.process().is_suspended(4343));
@@ -834,6 +852,74 @@ mod tests {
         )
         .unwrap();
         assert!(outcome.risk_score >= ALERT_THRESHOLD);
+        assert!(outcome.tier2_recommended);
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn local_triage_is_bounded_and_drops_do_not_lose_alerts() {
+        let vault = temp_vault();
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        let mut rx = runtime.triage.subscribe().unwrap();
+        assert!(runtime.triage.subscribe().is_none());
+        let mut event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
+        event.script_detail = Some(common::ScriptDetail {
+            script_snippet_truncated: Some("private fixture".into()),
+            obfuscation_score: None,
+        });
+        let obs = || observation(0, 0.0, event.timestamp_utc);
+        let historical = process_historical_event(&mut runtime, &event, obs()).unwrap();
+        assert!(!historical.tier2_recommended);
+        assert!(!historical.alert_ids.is_empty());
+        assert!(rx.try_recv().is_err());
+        // Exited evidence still trains the baseline. Use a distinct active binary.
+        event.process.sha256 = Some("d".repeat(64));
+        for i in 1..=5 {
+            event.event_id = Uuid::from_u128(i);
+            let result = process_event(&mut runtime, &event, obs()).unwrap();
+            assert!(!result.alert_ids.is_empty());
+            assert!(result.tier2_recommended);
+        }
+        assert_eq!(runtime.triage.dropped(), 1);
+        for i in 1..=4 {
+            let item = rx.try_recv().unwrap();
+            assert_eq!(item.event.event_id, Uuid::from_u128(i));
+            assert!(item.event.script_detail.is_none());
+            assert!(item.event.process.sha256.is_none());
+            assert_eq!(item.triggered_rules, ["unsigned_user_writable_path"]);
+            assert_eq!(item.seen_in_7day_baseline, i > 1);
+        }
+        event.process.command_line = Some("a".repeat(4097));
+        assert!(!process_event(&mut runtime, &event, obs())
+            .unwrap()
+            .alert_ids
+            .is_empty());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(runtime.triage.dropped(), 2);
+        drop(rx);
+        event.process.command_line = None;
+        process_event(&mut runtime, &event, obs()).unwrap();
+        assert_eq!(runtime.triage.dropped(), 3);
+        let mut replacement = runtime.triage.subscribe().unwrap();
+        process_event(&mut runtime, &event, obs()).unwrap();
+        assert!(replacement.try_recv().is_ok());
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn low_score_rule_hit_remains_eligible() {
+        let vault = temp_vault();
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        let event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
+        let outcome = process_event_with(
+            &runtime.store,
+            &mut FixedScorer(0.01),
+            &mut runtime.engine,
+            &event,
+            observation(0, 0.0, event.timestamp_utc),
+        )
+        .unwrap();
+        assert!(outcome.decision.triggered());
         assert!(outcome.tier2_recommended);
         let _ = fs::remove_dir_all(vault);
     }

@@ -47,6 +47,7 @@ pub struct ServiceRuntime {
     pub store: BaselineStore,
     pub scorer: Tier1Scorer,
     pub scoring_health: ScoringHealth,
+    pub triage: crate::triage::TriageQueue,
     pub engine: PlatformContainmentEngine,
 }
 
@@ -61,6 +62,7 @@ impl ServiceRuntime {
         let mut runtime = Self {
             store,
             scoring_health: ScoringHealth::default(),
+            triage: Default::default(),
             scorer: Tier1Scorer::load_default(),
             engine,
         };
@@ -75,6 +77,7 @@ impl ServiceRuntime {
         Ok(Self {
             store,
             scoring_health: ScoringHealth::default(),
+            triage: Default::default(),
             scorer: Tier1Scorer::fallback(),
             engine,
         })
