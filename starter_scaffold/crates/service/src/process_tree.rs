@@ -124,6 +124,8 @@ impl ProcessNode {
     }
 }
 
+pub(crate) const MAX_LINEAGE_DEPTH: usize = 20;
+
 /// In-memory process tree with a sliding metrics window (default 60 seconds).
 #[derive(Debug)]
 pub struct ProcessTreeGraph {
@@ -237,7 +239,7 @@ impl ProcessTreeGraph {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         let mut current = pid;
-        for _ in 0..20 {
+        for _ in 0..MAX_LINEAGE_DEPTH {
             if !seen.insert(current) {
                 break;
             }

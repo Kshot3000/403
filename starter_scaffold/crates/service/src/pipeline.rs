@@ -107,6 +107,7 @@ fn process_runtime_event(
     )?;
     if !is_bookkeeping(event) {
         runtime.scoring_health.record(outcome.scoring_failed);
+        runtime.lineages.record(event, &outcome.alert_ids);
         if outcome.tier2_recommended {
             runtime.triage.offer(event, &outcome);
         }

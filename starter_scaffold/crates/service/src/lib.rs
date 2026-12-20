@@ -5,6 +5,7 @@
 //! them. Live `ferrisetw` / Win32 / Named Pipe collection is compiled only
 //! for Windows targets.
 
+pub mod alert_lineage;
 pub mod baseline;
 pub mod engine;
 pub mod etw_collector;

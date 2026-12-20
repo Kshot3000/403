@@ -58,6 +58,7 @@ impl Lab {
             scorer: Tier1Scorer::fallback(),
             scoring_health: Default::default(),
             triage: Default::default(),
+            lineages: Default::default(),
             engine,
         };
         let started = t0();

@@ -144,3 +144,50 @@ button.ghost {
 .advisory strong { color: var(--focus); }
 .advisory p { margin-block: 0.35rem; }
 .advisory small { color: var(--muted); }
+
+.process-chain {
+  border-block: 1px solid var(--line);
+  margin-block: 0.7rem;
+}
+.process-chain summary {
+  cursor: pointer;
+  padding: 0.65rem 0;
+  font-weight: 600;
+}
+.process-chain summary::marker { color: var(--accent); }
+.process-chain summary span { color: var(--muted); font-weight: 400; font-size: 0.9rem; }
+.process-chain summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.process-chain ol { list-style: none; margin: 0 0 0.9rem 0.45rem; padding: 0; }
+.process-chain li {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem 0.75rem;
+  flex-wrap: wrap;
+  position: relative;
+  padding: 0.4rem 0 0.4rem 1.4rem;
+  color: var(--muted);
+}
+.process-chain li:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  height: 100%;
+  border-left: 1px solid var(--muted);
+}
+.process-chain li::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translate(-45%, -50%);
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--panel);
+  border: 2px solid currentColor;
+}
+.process-chain bdi { font-family: Consolas, monospace; overflow-wrap: anywhere; }
+.process-chain li:last-child { color: var(--focus); }
+.process-chain li:last-child::after { background: var(--accent); }
+.process-chain small { font-weight: 600; }
