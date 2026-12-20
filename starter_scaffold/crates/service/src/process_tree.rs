@@ -403,10 +403,15 @@ impl ProcessTreeGraph {
         }
 
         for pid in expired_pids {
-            if let Some(node) = self.nodes.remove(&pid) {
-                self.unlink_child(node.parent_pid, pid);
-                self.children.remove(&pid);
-            }
+            self.forget_process(pid);
+        }
+    }
+
+    /// Discard an obsolete lifetime without inventing an exit timestamp.
+    pub(crate) fn forget_process(&mut self, pid: u32) {
+        if let Some(node) = self.nodes.remove(&pid) {
+            self.unlink_child(node.parent_pid, pid);
+            self.children.remove(&pid);
         }
     }
 
