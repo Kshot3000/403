@@ -14,6 +14,7 @@ pub mod pipeline;
 pub mod process_tree;
 pub mod runtime;
 pub mod scm;
+pub mod triage;
 
 pub use baseline::{BaselinePruneReport, BaselineStore, WalCheckpointReport};
 pub use engine::ingest_event;
