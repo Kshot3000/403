@@ -1,6 +1,6 @@
 //! Decode packed Microsoft-Windows-Kernel-File UserData for create, write and
-//! rename. No native session or filesystem lookup. Entropy is computed only
-//! from a caller-supplied sample buffer.
+//! rename. Entropy is computed from a caller-supplied sample, or from a bounded
+//! read of the written file when Kernel-File Write events carry no payload.
 //! Layout reference:
 //! https://github.com/repnz/etw-providers-docs/blob/d5f68e8acda5da154ab44e405b610dd8c2ba1164/Manifests-Win10-18990/Microsoft-Windows-Kernel-File.xml
 
@@ -9,6 +9,9 @@ use super::{
     GUID_KERNEL_FILE,
 };
 use common::shannon_entropy;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const PROVIDER: Uuid = match Uuid::try_parse(GUID_KERNEL_FILE) {
@@ -19,6 +22,10 @@ const PROVIDER: Uuid = match Uuid::try_parse(GUID_KERNEL_FILE) {
 /// Maximum sample measured for Shannon entropy. Extra bytes are ignored so a
 /// huge write cannot inflate RAM while still scoring the leading payload.
 pub const MAX_SAMPLE_BYTES: usize = 64 * 1024;
+
+/// Kernel-File paths longer than this are refused so a malformed ETW name
+/// cannot force an unbounded allocation or filesystem walk.
+pub const MAX_SAMPLE_PATH_CHARS: usize = 32_768;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
@@ -62,6 +69,125 @@ impl From<FieldError> for Error {
 /// Empty samples score 0.0. Measurement is bounded to [`MAX_SAMPLE_BYTES`].
 pub fn written_entropy(sample: &[u8]) -> f32 {
     shannon_entropy(&sample[..sample.len().min(MAX_SAMPLE_BYTES)])
+}
+
+/// Resolve an ETW Kernel-File path to a filesystem path the sampler can open.
+///
+/// Accepts DOS paths (`C:\...`), NT prefixes (`\??\C:\...`, `\\?\C:\...`), and
+/// Linux absolute paths used by offline tests. `\Device\HarddiskVolumeN\...`
+/// names are mapped to a drive letter on Windows. Unrecognized or oversized
+/// paths return `None` so entropy stays fail-closed at 0.0.
+pub fn resolve_sample_path(etw_path: &str) -> Option<PathBuf> {
+    let trimmed = etw_path.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SAMPLE_PATH_CHARS
+        || trimmed.contains('\0')
+        || trimmed.split(['\\', '/']).any(|segment| segment == "..")
+    {
+        return None;
+    }
+    let stripped = strip_nt_prefix(trimmed);
+    if is_dos_path(stripped) {
+        return Some(PathBuf::from(stripped.replace('/', "\\")));
+    }
+    if stripped.starts_with('/') {
+        return Some(PathBuf::from(stripped));
+    }
+    #[cfg(windows)]
+    {
+        if stripped.starts_with(r"\Device\") {
+            return map_nt_device_path(stripped).map(PathBuf::from);
+        }
+    }
+    None
+}
+
+/// Read up to [`MAX_SAMPLE_BYTES`] from `etw_path` and return Shannon entropy.
+///
+/// Missing, unreadable, or non-file targets return `None`. Empty files score
+/// 0.0. Callers record 0.0 when sampling fails so a failed read cannot trip
+/// the ransomware fast-path (`average entropy > 7.2`).
+pub fn sample_written_entropy(etw_path: &str) -> Option<f32> {
+    let path = resolve_sample_path(etw_path)?;
+    let metadata = fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut file = open_sample_file(&path).ok()?;
+    let mut buf = [0u8; MAX_SAMPLE_BYTES];
+    let mut filled = 0usize;
+    while filled < MAX_SAMPLE_BYTES {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    Some(written_entropy(&buf[..filled]))
+}
+
+fn strip_nt_prefix(path: &str) -> &str {
+    path.strip_prefix(r"\??\")
+        .or_else(|| path.strip_prefix(r"\\?\"))
+        .unwrap_or(path)
+}
+
+fn is_dos_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn open_sample_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Share read/write/delete so a still-open writer cannot stall sampling.
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    options.open(path)
+}
+
+#[cfg(windows)]
+fn map_nt_device_path(nt_path: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    let rest = nt_path.strip_prefix(r"\Device\")?;
+    let (volume, suffix) = rest.split_once('\\').unwrap_or((rest, ""));
+    if volume.is_empty() {
+        return None;
+    }
+    let device = format!(r"\Device\{volume}");
+    for letter in b'A'..=b'Z' {
+        let drive = format!("{}:", letter as char);
+        let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut target = [0u16; 512];
+        let written =
+            unsafe { QueryDosDeviceW(wide.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        if written == 0 {
+            continue;
+        }
+        let end = target
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(target.len());
+        let mapped = String::from_utf16_lossy(&target[..end]);
+        if mapped.eq_ignore_ascii_case(&device) {
+            return Some(if suffix.is_empty() {
+                format!(r"{drive}\")
+            } else {
+                format!(r"{drive}\{suffix}")
+            });
+        }
+    }
+    None
 }
 
 fn name(fields: &mut Fields<'_>) -> Result<String, Error> {
@@ -164,6 +290,7 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn wide(data: &mut Vec<u8>, text: &str) {
         data.extend(text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
@@ -281,6 +408,66 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn resolve_sample_path_accepts_dos_nt_and_unix_forms() {
+        assert_eq!(
+            resolve_sample_path(r"C:\Users\Public\doc.locked").as_deref(),
+            Some(Path::new(r"C:\Users\Public\doc.locked"))
+        );
+        assert_eq!(
+            resolve_sample_path(r"\??\C:\Users\Public\doc.locked").as_deref(),
+            Some(Path::new(r"C:\Users\Public\doc.locked"))
+        );
+        assert_eq!(
+            resolve_sample_path(r"\\?\D:\Temp\locker.bin").as_deref(),
+            Some(Path::new(r"D:\Temp\locker.bin"))
+        );
+        assert_eq!(
+            resolve_sample_path("/tmp/403-sample.bin").as_deref(),
+            Some(Path::new("/tmp/403-sample.bin"))
+        );
+        assert!(resolve_sample_path("").is_none());
+        assert!(resolve_sample_path(r"C:\Users\..\Windows\notepad.exe").is_none());
+        assert!(resolve_sample_path(&"A".repeat(MAX_SAMPLE_PATH_CHARS + 1)).is_none());
+        #[cfg(not(windows))]
+        assert!(resolve_sample_path(r"\Device\HarddiskVolume1\Users\Public\a.bin").is_none());
+    }
+
+    #[test]
+    fn sample_written_entropy_reads_a_bounded_file_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "403-entropy-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let high_path = dir.join("high.bin");
+        let low_path = dir.join("low.bin");
+        let huge_path = dir.join("huge.bin");
+        let high: Vec<u8> = (0..=255).cycle().take(4096).collect();
+        fs::write(&high_path, &high).unwrap();
+        fs::write(&low_path, [0x41u8; 512]).unwrap();
+        let mut huge = high.clone();
+        huge.extend(std::iter::repeat_n(0x7f, MAX_SAMPLE_BYTES));
+        fs::write(&huge_path, &huge).unwrap();
+
+        let high_entropy = sample_written_entropy(high_path.to_str().unwrap()).unwrap();
+        let low_entropy = sample_written_entropy(low_path.to_str().unwrap()).unwrap();
+        let huge_entropy = sample_written_entropy(huge_path.to_str().unwrap()).unwrap();
+        assert!(high_entropy > 7.2, "high_entropy={high_entropy}");
+        assert_eq!(low_entropy, 0.0);
+        assert!(
+            (huge_entropy - written_entropy(&huge[..MAX_SAMPLE_BYTES])).abs() < 1e-5,
+            "huge_entropy={huge_entropy}"
+        );
+        assert!(sample_written_entropy(dir.join("missing.bin").to_str().unwrap()).is_none());
+        assert!(sample_written_entropy(dir.to_str().unwrap()).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
