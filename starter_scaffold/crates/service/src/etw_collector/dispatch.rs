@@ -381,15 +381,20 @@ impl Dispatcher {
                     return Err(Error::Mismatch);
                 }
                 let started = owner(graph, &process, ctx.timestamp)?;
-                self.remember_connect(
-                    tcb,
-                    Connection {
-                        pid: process.pid,
-                        started,
-                        connected: ctx.timestamp,
-                        endpoint: endpoint.clone(),
-                    },
-                );
+                // A 1002 request still reports an attempted destination and
+                // invalidates a reused TCB, but cannot authorize byte attribution.
+                // Only a successful 1033 completion carries a validated PID.
+                if pid.is_some() {
+                    self.remember_connect(
+                        tcb,
+                        Connection {
+                            pid: process.pid,
+                            started,
+                            connected: ctx.timestamp,
+                            endpoint: endpoint.clone(),
+                        },
+                    );
+                }
                 graph.record_network_connect(
                     process.pid,
                     endpoint.remote_ip.clone(),
@@ -683,6 +688,35 @@ mod tests {
             Error::Unresolved
         );
         assert_eq!(g.metrics(7, context(7, 2).timestamp).unique_external_ips, 0);
+    }
+
+    #[test]
+    fn a_request_invalidates_reused_tcb_without_authorizing_sends() {
+        let mut d = Dispatcher::new();
+        let mut g = ProcessTreeGraph::new();
+        start(&mut g, 7, 0);
+        d.normalize(&mut g, connect(9, 7), context(7, 2)).unwrap();
+        let mut request = connect(9, 7);
+        let Decoded::Tcp(tcpip::Record::Connect { pid, .. }) = &mut request else {
+            unreachable!()
+        };
+        *pid = None;
+        assert_eq!(
+            d.normalize(&mut g, request.clone(), context(7, 1))
+                .unwrap_err(),
+            Error::Mismatch
+        );
+        d.normalize(&mut g, send(9), context(7, 3)).unwrap();
+        d.normalize(&mut g, request, context(7, 4)).unwrap();
+        assert!(d.connections.is_empty() && d.by_time.is_empty());
+        assert_eq!(
+            d.normalize(&mut g, send(9), context(7, 5)).unwrap_err(),
+            Error::Unresolved
+        );
+        assert_eq!(
+            g.metrics(7, context(7, 5).timestamp).outbound_bytes_total,
+            42
+        );
     }
 
     #[test]
