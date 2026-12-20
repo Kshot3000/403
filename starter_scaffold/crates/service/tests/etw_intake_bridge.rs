@@ -306,3 +306,83 @@ async fn newer_stop_without_start_invalidates_old_owner_and_lineage() {
         assert_eq!(graph.lineage(201), ["child.exe"]);
     });
 }
+
+#[tokio::test]
+async fn overflow_stop_retires_the_owner_without_forwarding_an_event() {
+    let (producer, worker, stats) = bridge::channel(1);
+    let tree = SharedProcessTreeGraph::new();
+    let (tx, mut rx) = mpsc::channel::<common::TelemetryEvent>(4);
+    assert_eq!(
+        producer.try_submit(start_at(200, TIME, r"C:\Synthetic\demo.exe")),
+        Submit::Queued
+    );
+    assert_eq!(
+        producer.clone().try_submit(stop_at(200, TIME, TIME + 10)),
+        Submit::Full
+    );
+    let sender = async move {
+        assert_eq!(rx.recv().await.unwrap().event_type, EventType::ProcessStart);
+        let mut write = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+        write.timestamp += chrono::Duration::seconds(1);
+        assert_eq!(producer.try_submit(write), Submit::Queued);
+        drop(producer);
+        assert!(rx.recv().await.is_none());
+    };
+    let shared = &tree;
+    let (report, ()) = tokio::join!(async move { worker.run(shared, &tx).await }, sender);
+    let counts = report.unwrap().intake;
+    assert_eq!(counts, stats.snapshot());
+    assert_eq!(counts.queued, 2);
+    assert_eq!(counts.forwarded, 1);
+    assert_eq!(counts.lifecycle_dropped_full, 1);
+    assert_eq!(counts.stop_hints_processed, 1);
+    assert_eq!(counts.normalize_failed, 1);
+    assert!(tree.with_graph(|g| g.get(200).unwrap().stopped_at.is_some()));
+}
+
+#[tokio::test]
+async fn stale_or_malformed_overflow_stops_cannot_retire_a_replacement() {
+    let (producer, worker, _) = bridge::channel(1);
+    let tree = SharedProcessTreeGraph::new();
+    let (tx, _rx) = mpsc::channel(2);
+    assert_eq!(
+        producer.try_submit(start_at(200, TIME + 20, r"C:\Synthetic\new.exe")),
+        Submit::Queued
+    );
+    let mut corrupt = stop_at(200, TIME + 20, TIME + 30);
+    corrupt.user_data.pop();
+    assert_eq!(producer.try_submit(corrupt), Submit::Full);
+    for _ in 0..40 {
+        assert_eq!(
+            producer.try_submit(stop_at(200, TIME, TIME + 10)),
+            Submit::Full
+        );
+    }
+    drop(producer);
+    let counts = worker.run(&tree, &tx).await.unwrap().intake;
+    assert_eq!(counts.lifecycle_dropped_full, 41);
+    assert_eq!(counts.stop_hints_processed, 16);
+    assert_eq!(counts.forwarded, 1);
+    assert!(tree.with_graph(|g| g.get(200).unwrap().stopped_at.is_none()));
+}
+
+#[tokio::test]
+async fn closed_output_does_not_double_count_overflow_stop_as_unfinished() {
+    let (producer, worker, _) = bridge::channel(1);
+    let tree = SharedProcessTreeGraph::new();
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    assert_eq!(
+        producer.try_submit(start_at(200, TIME, r"C:\Synthetic\demo.exe")),
+        Submit::Queued
+    );
+    assert_eq!(
+        producer.try_submit(stop_at(200, TIME, TIME + 10)),
+        Submit::Full
+    );
+    drop(producer);
+    let counts = worker.run(&tree, &tx).await.unwrap().intake;
+    assert_eq!(counts.unfinished, 1);
+    assert_eq!(counts.stop_hints_processed, 0);
+    assert_eq!(counts.dropped_full, 1);
+}
