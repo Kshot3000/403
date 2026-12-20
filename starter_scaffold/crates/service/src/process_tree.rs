@@ -69,6 +69,8 @@ pub struct ProcessNode {
     pub command_line: Option<String>,
     pub started_at: DateTime<Utc>,
     pub stopped_at: Option<DateTime<Utc>>,
+    // Reset on every PID replacement. No publisher or path-based cache.
+    pub(crate) pinned_signature: bool,
     file_writes: Samples<f32>,
     file_renames: Samples<()>,
     child_spawns: Samples<()>,
@@ -96,6 +98,7 @@ impl ProcessNode {
             command_line,
             started_at,
             stopped_at: None,
+            pinned_signature: false,
             file_writes: Samples::default(),
             file_renames: Samples::default(),
             child_spawns: Samples::default(),
@@ -145,6 +148,14 @@ impl ProcessTreeGraph {
 
     pub fn get(&self, pid: u32) -> Option<&ProcessNode> {
         self.nodes.get(&pid)
+    }
+
+    pub(crate) fn mark_pinned_start(&mut self, pid: u32, created: DateTime<Utc>) {
+        if let Some(node) = self.nodes.get_mut(&pid) {
+            if node.started_at == created && node.stopped_at.is_none() {
+                node.pinned_signature = true;
+            }
+        }
     }
 
     /// Raw reported PPID, even if the original parent has since left the graph.
