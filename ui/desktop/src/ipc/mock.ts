@@ -196,7 +196,7 @@ function trayFrom(
       protection_label: "At Risk",
     };
   }
-  return { tray_state: "protected" as const, protection_label: "Protected" };
+  return { tray_state: "awaiting_score" as const, protection_label: "Waiting for first score" };
 }
 
 export class MockBridge {
@@ -255,7 +255,7 @@ export class MockBridge {
       incidents: this.incidents.map((incident) => ({ ...incident })),
       quarantine: this.quarantine.map((entry) => ({ ...entry })),
       containment_actions: this.containmentActions.map((action) => ({ ...action })),
-      scoring_health: { backend: "heuristic", evaluations: 0, scoring_failures: 0, last_score_failed: null },
+      scoring_health: { backend: "heuristic", heuristic_reason: "heuristic_only", evaluations: 0, scoring_failures: 0, last_score_failed: null },
       model: {
         offline: true,
         cloud_calls: false,

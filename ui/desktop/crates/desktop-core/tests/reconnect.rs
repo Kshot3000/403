@@ -107,6 +107,7 @@ fn optional_health_never_reuses_stale_data_or_replaces_service_status() {
                         return Ok(DesktopResponse::ScoringHealth(
                             desktop_core::protocol::ScoringHealth {
                                 backend: common::ipc::ScoringBackend::Onnx,
+                                heuristic_reason: None,
                                 evaluations: 1,
                                 scoring_failures: 2,
                                 last_score_failed: Some(true),
@@ -167,4 +168,95 @@ fn review_status_is_optional_on_legacy_services_and_preserves_live_counts() {
     };
     assert_eq!(health.state, common::ipc::ReviewState::Reviewing);
     assert_eq!((health.queued, health.admission_drops), (2, 1));
+}
+
+#[test]
+fn tray_reports_current_evidence_across_failure_recovery_and_disconnect() {
+    use common::ipc::ScoringBackend;
+    use desktop_core::protocol::ScoringHealth;
+    let mut transport = MockTransport::new();
+    transport.service_mut().incidents.clear();
+    transport.service_mut().containment_actions.clear();
+    let mut snapshot = DesktopClient::new(transport).snapshot();
+    assert!(snapshot.connected);
+    let health = |backend, evaluations, scoring_failures, last_score_failed| {
+        Some(ScoringHealth {
+            backend,
+            heuristic_reason: None,
+            evaluations,
+            scoring_failures,
+            last_score_failed,
+        })
+    };
+    use ScoringBackend::{Heuristic, Onnx, Unknown};
+    use TrayState::{AwaitingScore, ScoreFailed, ScoreSucceeded, ScoringUnavailable};
+    for (sample, expected, wire) in [
+        (None, ScoringUnavailable, "scoring_unavailable"),
+        (
+            health(Heuristic, 0, 0, None),
+            AwaitingScore,
+            "awaiting_score",
+        ),
+        (health(Onnx, 1, 1, Some(true)), ScoreFailed, "score_failed"),
+        (
+            health(Onnx, 2, 1, Some(false)),
+            ScoreSucceeded,
+            "score_succeeded",
+        ),
+        (
+            health(Onnx, 1, 1, Some(false)),
+            ScoringUnavailable,
+            "scoring_unavailable",
+        ),
+        (
+            health(Unknown, 1, 0, Some(false)),
+            ScoringUnavailable,
+            "scoring_unavailable",
+        ),
+        (
+            health(Onnx, 1 << 53, 0, Some(false)),
+            ScoringUnavailable,
+            "scoring_unavailable",
+        ),
+        (
+            health(Heuristic, 1, 0, Some(false)),
+            ScoreSucceeded,
+            "score_succeeded",
+        ),
+    ] {
+        snapshot.scoring_health = sample;
+        snapshot.refresh_tray();
+        assert_eq!(snapshot.tray_state, expected);
+        assert_eq!(serde_json::to_value(snapshot.tray_state).unwrap(), wire);
+        assert_eq!(snapshot.protection_label, expected.protection_label());
+        assert!(!snapshot.tray_state.tooltip().contains("Protected"));
+    }
+    snapshot.connected = false;
+    snapshot.refresh_tray();
+    assert_eq!(snapshot.tray_state, TrayState::Disconnected);
+}
+
+#[test]
+fn active_containment_keeps_priority_over_failed_scoring() {
+    let mut snapshot = DesktopClient::new(MockTransport::new()).snapshot();
+    snapshot.scoring_health = Some(desktop_core::protocol::ScoringHealth {
+        backend: common::ipc::ScoringBackend::Onnx,
+        heuristic_reason: None,
+        evaluations: 1,
+        scoring_failures: 1,
+        last_score_failed: Some(true),
+    });
+    snapshot.refresh_tray();
+    assert_eq!(snapshot.tray_state, TrayState::ActionRequired);
+    snapshot.containment_actions.clear();
+    for row in &mut snapshot.incidents {
+        row.suspended = false;
+        row.firewall_rule = None;
+        row.quarantine_id = None;
+    }
+    snapshot.refresh_tray();
+    assert_eq!(snapshot.tray_state, TrayState::ScoreFailed);
+    snapshot.scoring_health = None;
+    snapshot.refresh_tray();
+    assert_eq!(snapshot.tray_state, TrayState::TriageActive);
 }

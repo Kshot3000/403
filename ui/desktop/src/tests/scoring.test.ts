@@ -36,3 +36,17 @@ it("distinguishes local review activity from model residency and stale status", 
     expect(result).toContain("unavailable");
   }
 });
+
+it("keeps startup selection separate from the latest event outcome", () => {
+  const heuristic = { backend: "heuristic", last_score_failed: false, scoring_failures: 0 } as const;
+  const missing = display({ ...heuristic, heuristic_reason: "model_missing" });
+  expect(missing).toContain("No ONNX model was found at startup");
+  expect(missing).toContain("Last evaluation succeeded");
+  const unavailable = display({ ...heuristic, heuristic_reason: "model_unavailable",
+    last_score_failed: true, scoring_failures: 1 });
+  expect(unavailable).toContain("could not be loaded");
+  expect(unavailable).toContain("log-only");
+  expect(display({ ...heuristic, heuristic_reason: "heuristic_only" })).toContain("loading was skipped");
+  expect(display({ ...heuristic, heuristic_reason: "unknown" })).toBe(display(heuristic));
+  expect(display({ heuristic_reason: "model_missing" })).toBe("Scoring status unavailable.");
+});

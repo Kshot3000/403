@@ -146,7 +146,7 @@ impl<T: IpcTransport> DesktopClient<T> {
             learning_mode,
             learning_remaining_secs,
             alert_count,
-            tray_state: crate::tray::TrayState::Protected,
+            tray_state: crate::tray::TrayState::ScoringUnavailable,
             protection_label: String::new(),
             window_mode: self.window_mode,
             ram_budget_mb: self.window_mode.ram_budget_mb(),

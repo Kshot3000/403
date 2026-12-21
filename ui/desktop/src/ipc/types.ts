@@ -1,6 +1,9 @@
 export type TrayState =
   | "disconnected"
-  | "protected"
+  | "scoring_unavailable"
+  | "awaiting_score"
+  | "score_failed"
+  | "score_succeeded"
   | "triage_active"
   | "action_required";
 
@@ -84,6 +87,7 @@ export interface ModelStatus {
 }
 
 export interface ScoringHealth {
+  heuristic_reason?: "heuristic_only" | "model_missing" | "model_unavailable" | "unknown" | null;
   backend: "onnx" | "heuristic" | "unknown";
   evaluations: number;
   scoring_failures: number;

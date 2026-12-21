@@ -39,7 +39,9 @@ header.app-header {
   color: #ffb18c;
   font: 650 0.72rem/1.4 ui-monospace, monospace;
 }
-.pill.protected { color: var(--ok); border-color: #2f5d45; }
+.pill.score_succeeded { color: var(--ok); border-color: #2f5d45; }
+.pill.scoring_unavailable, .pill.score_failed { color: var(--warn); border-color: #705932; }
+.pill.awaiting_score { color: var(--muted); }
 .pill.action_required { color: var(--bad); border-color: #6b3030; }
 .pill.disconnected { color: var(--muted); }
 
