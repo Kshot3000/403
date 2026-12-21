@@ -58,9 +58,24 @@ fn percentile_us(sorted: &[u128], pct: f64) -> u128 {
 
 #[test]
 fn extract_and_tier1_score_stay_inside_latency_budget() {
+    measure(Tier1Scorer::fallback());
+}
+
+/// Require explicit assets so a fallback can never pass as an ONNX benchmark.
+#[test]
+#[ignore = "requires local TIER1_ONNX_PATH and ORT_DYLIB_PATH"]
+fn extract_and_onnx_score_stay_inside_latency_budget() {
+    let model = std::env::var_os("TIER1_ONNX_PATH").expect("set TIER1_ONNX_PATH");
+    let runtime = std::env::var_os("ORT_DYLIB_PATH").expect("set ORT_DYLIB_PATH");
+    assert!(std::path::Path::new(&runtime).is_file());
+    let scorer = Tier1Scorer::from_classifier_path(model).expect("load classifier");
+    assert_eq!(scorer.backend_name(), "onnx");
+    measure(scorer);
+}
+
+fn measure(mut tier1: Tier1Scorer) {
     let window = attack_window();
     let mut heuristic = HeuristicScorer;
-    let mut tier1 = Tier1Scorer::fallback();
 
     for _ in 0..WARMUP {
         let features = extract_features(&window);
@@ -91,7 +106,7 @@ fn extract_and_tier1_score_stay_inside_latency_budget() {
     let p95 = percentile_us(&samples, 95.0);
     let p99 = percentile_us(&samples, 99.0);
     eprintln!(
-        "403 Tier 1 extract+score latency over {ITERATIONS} iterations: p50={p50} us p95={p95} us p99={p99} us"
+        "403 Tier 1 {} extract+score latency over {ITERATIONS} iterations: p50={p50} us p95={p95} us p99={p99} us", tier1.backend_name()
     );
 
     let budget = if cfg!(debug_assertions) {
@@ -110,4 +125,21 @@ fn extract_and_tier1_score_stay_inside_latency_budget() {
             "release Tier 1 p99 {p99} us must stay < 1.0 ms"
         );
     }
+}
+
+#[test]
+#[ignore = "requires a synthetic classifier with adjacent Isolation Forest and local ORT"]
+fn service_omits_diagnostics_without_changing_classifier_scores() {
+    let model = std::env::var_os("TIER1_ONNX_PATH").expect("set TIER1_ONNX_PATH");
+    let mut service = Tier1Scorer::load_default();
+    assert_eq!(service.backend_name(), "onnx");
+    let mut diagnostic = Tier1Scorer::from_model_path(model).unwrap();
+    let features = extract_features(&attack_window());
+    assert_eq!(service.anomaly_score(&features).unwrap(), None);
+    let anomaly = diagnostic.anomaly_score(&features).unwrap().unwrap();
+    assert!((0.0..=1.0).contains(&anomaly));
+    assert_eq!(
+        service.score(&features).unwrap(),
+        diagnostic.score(&features).unwrap()
+    );
 }

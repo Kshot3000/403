@@ -58,3 +58,33 @@ python3 train_tier1_onnx.py --dataset /path/to/mordor-jsonl --samples 8000
 
 Labeled rows (`label` / `is_malicious`) are extracted with the same 20-feature contract and mixed
 with synthetic windows. Unlabeled JSONL is ignored.
+
+## Verify the service classifier with synthetic inputs
+
+The default service scorer loads only the LightGBM classifier. The explicit
+`Tier1Scorer::from_model_path` diagnostic API also tries the sibling Isolation
+Forest. Both use sequential CPU sessions with one intra-op and one inter-op
+thread. The scorer requests telemetry off before opening any session. If another
+component already owns the runtime environment, default selection falls back to
+heuristics because the service cannot confirm that policy.
+
+From `starter_scaffold`, use a clean test directory outside the checkout and
+a local CPU ONNX Runtime 1.22.x library. The example assumes Python dependencies
+and Rust crates are already available. Keep the generated test models separate
+from installed application files.
+
+```bash
+fixture_dir=$(mktemp -d)
+python3 ml_pipeline/train_tier1_onnx.py --samples 8000 --output-dir "$fixture_dir"
+export TIER1_ONNX_PATH="$fixture_dir/tier1_classifier.onnx"
+export ORT_DYLIB_PATH=/absolute/path/to/libonnxruntime.so.1.22.1
+cargo test --locked --offline -p inference --test tier1_runtime_policy -- --ignored
+cargo test --locked --offline -p inference --release --test tier1_latency_budget -- --include-ignored --test-threads=1 --nocapture
+cargo test --locked --offline -p service --test pipeline_containment onnx_score_survives_restart_on_heuristic_backend -- --ignored
+```
+
+On Windows set the two environment variables in the test shell and point
+`ORT_DYLIB_PATH` at the local `onnxruntime.dll`. The ONNX latency check requires
+a classifier and fails if unavailable. It measures warm feature extraction and
+scoring of one repeated synthetic window. Startup, native Windows resource use
+and detection quality need separate measurements.
