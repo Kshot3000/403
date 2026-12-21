@@ -89,7 +89,8 @@ def _lgbm_positive_proba(session, matrix: np.ndarray) -> np.ndarray:
     probabilities = np.asarray(output)
     if (
         probabilities.shape != (len(matrix), 2)
-        or probabilities.dtype.kind != "f"
+        or probabilities.dtype != np.float32
+        or np.any(np.abs(probabilities.sum(axis=1) - 1.0) > np.float32(1e-5))
         or not np.all(np.isfinite(probabilities))
         or np.any((probabilities < 0.0) | (probabilities > 1.0))
     ):
@@ -97,10 +98,15 @@ def _lgbm_positive_proba(session, matrix: np.ndarray) -> np.ndarray:
     return probabilities[:, 1].astype(np.float64)
 
 
+def service_alerts(scores):
+    """Match the Rust f32 comparison, including exactly 0.65f32."""
+    return np.asarray(scores, dtype=np.float32) >= np.float32(ALERT_THRESHOLD)
+
+
 def verify_classifier_export(python_probs: np.ndarray, onnx_probs: np.ndarray) -> None:
     np.testing.assert_allclose(onnx_probs, python_probs, rtol=1e-5, atol=1e-6)
     np.testing.assert_array_equal(
-        onnx_probs >= ALERT_THRESHOLD,
+        service_alerts(onnx_probs),
         python_probs >= ALERT_THRESHOLD,
         err_msg="Export changed the Tier 1 alert decision",
     )
@@ -122,6 +128,7 @@ def _isolation_raw_scores(session, matrix: np.ndarray) -> np.ndarray:
 
 
 def export_lightgbm(model, path: Path) -> None:
+    import onnx
     import onnxmltools
     from onnxmltools.convert.common.data_types import FloatTensorType
 
@@ -132,6 +139,28 @@ def export_lightgbm(model, path: Path) -> None:
         target_opset=15,
         zipmap=False,
     )
+    # Some onnxmltools versions declare a singleton label for a dynamic
+    # classifier. Bind all batch axes together without changing graph nodes.
+    graph = onnx_model.graph
+    outputs = {out.name: out for out in graph.output}
+    if len(graph.input) != 1 or set(outputs) != {"label", "probabilities"}:
+        raise RuntimeError("Unexpected classifier input or output names")
+    for value, dtype, trailing in (
+        (graph.input[0], onnx.TensorProto.FLOAT, [NUM_FEATURES]),
+        (outputs["probabilities"], onnx.TensorProto.FLOAT, [2]),
+        (outputs["label"], onnx.TensorProto.INT64, []),
+    ):
+        tensor = value.type.tensor_type
+        dims = tensor.shape.dim
+        if (tensor.elem_type != dtype or len(dims) != 1 + len(trailing)
+                or [d.dim_value for d in dims[1:]] != trailing):
+            raise RuntimeError(f"Unexpected classifier tensor: {value.name}")
+        if dims[0].HasField("dim_value") and not (
+            value.name == "label" and dims[0].dim_value == 1
+        ):
+            raise RuntimeError(f"Unexpected fixed batch: {value.name}")
+        dims[0].dim_param = "batch"
+    onnx.checker.check_model(onnx_model)
     onnxmltools.utils.save_model(onnx_model, str(path))
 
 
@@ -269,6 +298,9 @@ def main() -> None:
 
     ort.disable_telemetry_events()
     sess_options = ort.SessionOptions()
+    sess_options.intra_op_num_threads = 1
+    sess_options.inter_op_num_threads = 1
+    sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     classifier_session = ort.InferenceSession(
         str(classifier_path), sess_options=sess_options, providers=["CPUExecutionProvider"]
     )
@@ -284,7 +316,7 @@ def main() -> None:
     onnx_lgbm = _lgbm_positive_proba(classifier_session, x_test)
     verify_classifier_export(lgbm_probs, onnx_lgbm)
     print(f"LightGBM/ONNX classifier parity verified for {len(x_test)} rows")
-    preds = (onnx_lgbm >= ALERT_THRESHOLD).astype(int)
+    preds = service_alerts(onnx_lgbm).astype(int)
     fpr = _false_positive_rate(y_test, preds)
     recall = _recall(y_test, preds)
     print("ONNX FPR@0.65:", round(fpr, 5))
@@ -313,7 +345,7 @@ def main() -> None:
             raise SystemExit(
                 f"{row['id']} risk_score {row['risk_score']:.4f} < {HIGH_RISK_THRESHOLD}"
             )
-        if row["label"] == "benign" and row["risk_score"] >= ALERT_THRESHOLD:
+        if row["label"] == "benign" and service_alerts(row["risk_score"]):
             raise SystemExit(
                 f"{row['id']} benign fixture scored {row['risk_score']:.4f} "
                 f">= alert threshold {ALERT_THRESHOLD}"
