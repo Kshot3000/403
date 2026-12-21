@@ -48,6 +48,24 @@ impl<T: IpcTransport> DesktopClient<T> {
 
     pub fn request(&mut self, request: DesktopRequest) -> Result<DesktopResponse> {
         let response = self.transport.roundtrip(&request)?;
+        if let Some((action_id, expected)) = request.rollback_target() {
+            match &response {
+                DesktopResponse::ContainmentRolledBack { action }
+                    if action.action_id == action_id
+                        && action.status == ContainmentLedgerStatus::RolledBack
+                        && action.rollback_error.is_none()
+                        && matches!(
+                            action.action_kind,
+                            ContainmentAction::SuspendProcessTree
+                                | ContainmentAction::BlockOutboundIp
+                                | ContainmentAction::QuarantineFile
+                        )
+                        && expected.is_none_or(|kind| kind == action.action_kind) => {}
+                DesktopResponse::RollbackRejected { error }
+                    if error.action_id.as_deref() == Some(action_id) => {}
+                _ => return Err(DesktopError::rollback_unconfirmed(action_id)),
+            }
+        }
         match &response {
             DesktopResponse::Error { message } => Err(DesktopError::Service(message.clone())),
             DesktopResponse::RollbackRejected { error } => {
@@ -225,9 +243,9 @@ impl<T: IpcTransport> DesktopClient<T> {
 fn rolled_back(response: DesktopResponse) -> Result<ContainmentLedgerRecord> {
     match response {
         DesktopResponse::ContainmentRolledBack { action } => Ok(action),
-        other => Err(DesktopError::Protocol(format!(
-            "unexpected rollback {other:?}"
-        ))),
+        _ => Err(DesktopError::Protocol(
+            "unexpected rollback response".into(),
+        )),
     }
 }
 
