@@ -16,3 +16,34 @@ export function scoringSummary(snapshot: Pick<DesktopSnapshot, "connected" | "sc
     : failures > 0 ? "Scoring recovered on the latest evaluation." : "Last evaluation succeeded.";
   return `${name} selected. ${result} Since service start, ${failures} of ${evaluations} evaluations failed.`;
 }
+
+export function reviewSummary(snapshot: Pick<DesktopSnapshot, "connected" | "review_health">): string {
+  const health = snapshot.review_health;
+  const unavailable = "Local AI review status unavailable.";
+  if (!snapshot.connected || !health) return unavailable;
+  const { state, queued, admission_drops: drops } = health;
+  if (!Number.isSafeInteger(queued) || queued < 0 || queued > 4 ||
+      !Number.isSafeInteger(drops) || drops < 0) return unavailable;
+  let message: string;
+  switch (state) {
+    case "off":
+      if (queued) return unavailable;
+      message = "Local AI review is off.";
+      break;
+    case "stopped":
+      if (queued) return unavailable;
+      message = "The local AI review worker stopped.";
+      break;
+    case "waiting":
+      message = queued ? "Waiting to review alerts." : "Waiting for an eligible alert.";
+      break;
+    case "reviewing":
+      message = "Reviewing an alert locally.";
+      break;
+    default:
+      return unavailable;
+  }
+  if (queued) message += " " + queued + " queued.";
+  if (drops) message += " " + drops + " skipped before review since service start.";
+  return message;
+}

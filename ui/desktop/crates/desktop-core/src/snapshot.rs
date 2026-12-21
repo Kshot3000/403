@@ -20,6 +20,8 @@ pub struct DesktopSnapshot {
     pub learning_mode: bool,
     pub learning_remaining_secs: u64,
     pub alert_count: u64,
+    #[serde(default)]
+    pub review_health: Option<common::ipc::ReviewHealth>,
     pub tray_state: TrayState,
     pub protection_label: String,
     pub window_mode: WindowMode,
@@ -44,6 +46,7 @@ impl DesktopSnapshot {
             learning_mode: false,
             learning_remaining_secs: 0,
             alert_count: 0,
+            review_health: None,
             tray_state: TrayState::Disconnected,
             protection_label: TrayState::Disconnected.protection_label().into(),
             window_mode: WindowMode::Visible,

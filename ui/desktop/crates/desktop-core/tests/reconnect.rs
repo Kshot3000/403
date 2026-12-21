@@ -41,11 +41,16 @@ fn service_startup_race_shows_disconnected_then_live_snapshot() {
     assert!(!waiting.connected);
     assert_eq!(waiting.tray_state, TrayState::Disconnected);
     assert!(waiting.incidents.is_empty());
+    assert!(waiting.review_health.is_none());
 
     service.up.store(true, Ordering::SeqCst);
     let live = client.snapshot();
     assert!(live.connected);
     assert_eq!(live.service_name, SERVICE_NAME);
+    assert_eq!(
+        live.review_health.unwrap().state,
+        common::ipc::ReviewState::Off
+    );
     assert!(!live.incidents.is_empty());
     assert_ne!(live.tray_state, TrayState::Disconnected);
 }
@@ -135,4 +140,31 @@ fn optional_health_never_reuses_stale_data_or_replaces_service_status() {
     client.transport_mut().1 = 5;
     assert!(!client.snapshot().connected);
     assert!(client.snapshot().scoring_health.is_none());
+}
+
+#[test]
+fn review_status_is_optional_on_legacy_services_and_preserves_live_counts() {
+    use desktop_core::DesktopResponse;
+    let mut wire = serde_json::json!({
+        "op":"status", "service_name":SERVICE_NAME, "learning_mode":false,
+        "learning_remaining_secs":0, "alert_count":3
+    });
+    let decode = |value| DesktopResponse::from_common(serde_json::from_value(value).unwrap());
+    assert!(matches!(
+        decode(wire.clone()),
+        DesktopResponse::Status {
+            review_health: None,
+            ..
+        }
+    ));
+    wire["review_health"] = serde_json::json!({"state":"reviewing","queued":2,"admission_drops":1});
+    let DesktopResponse::Status {
+        review_health: Some(health),
+        ..
+    } = decode(wire)
+    else {
+        panic!("expected service review counts");
+    };
+    assert_eq!(health.state, common::ipc::ReviewState::Reviewing);
+    assert_eq!((health.queued, health.admission_drops), (2, 1));
 }

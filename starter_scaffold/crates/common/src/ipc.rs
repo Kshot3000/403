@@ -169,6 +169,25 @@ pub struct AlertTree {
     pub partial: bool,
 }
 
+/// Aggregate review activity only. This says nothing about model residency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    Off,
+    Waiting,
+    Reviewing,
+    Stopped,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewHealth {
+    pub state: ReviewState,
+    pub queued: usize,
+    pub admission_drops: u64,
+}
+
 /// Service -> UI response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -184,6 +203,8 @@ pub enum IpcResponse {
         learning_mode: bool,
         learning_remaining_secs: u64,
         alert_count: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_health: Option<ReviewHealth>,
     },
     /// Runtime-local totals for completed evaluations. A null last result
     /// means no events have been scored since startup.

@@ -164,6 +164,8 @@ pub enum DesktopResponse {
         learning_mode: bool,
         learning_remaining_secs: u64,
         alert_count: u64,
+        #[serde(default)]
+        review_health: Option<common::ipc::ReviewHealth>,
     },
     Alerts {
         alerts: Vec<AlertRecord>,
@@ -212,11 +214,13 @@ impl DesktopResponse {
                 learning_mode,
                 learning_remaining_secs,
                 alert_count,
+                review_health,
             } => Self::Status {
                 service_name,
                 learning_mode,
                 learning_remaining_secs,
                 alert_count,
+                review_health,
             },
             IpcResponse::Alerts { alerts } => Self::Alerts { alerts },
             IpcResponse::Quarantine { entries } => Self::Quarantine { entries },

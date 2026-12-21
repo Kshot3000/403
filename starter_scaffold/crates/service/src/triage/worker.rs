@@ -1,6 +1,10 @@
 //! Opt-in, single-flight local triage. No runtime lock, IPC, disk or action handle.
 use super::{TriageCandidate, CAPACITY};
 use common::{MitreTactic, Tier2TriageVerdict, VerdictLevel};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::{future::Future, time::Duration};
 use tokio::{sync::mpsc, time::Instant};
 use uuid::Uuid;
@@ -42,6 +46,17 @@ pub struct WorkerStats {
 /// the service lock. Dropping the advisory receiver cancels pending evaluation.
 /// The factory must be cheap. Actual loading belongs in async evaluation.
 pub fn worker<M: LocalModel, F: FnMut() -> M + Send>(
+    input: mpsc::Receiver<TriageCandidate>,
+    create: F,
+) -> (
+    impl Future<Output = WorkerStats> + Send,
+    mpsc::Receiver<Advisory>,
+) {
+    observed_worker(Arc::default(), input, create)
+}
+
+pub(super) fn observed_worker<M: LocalModel, F: FnMut() -> M + Send>(
+    active: Arc<AtomicBool>,
     mut input: mpsc::Receiver<TriageCandidate>,
     mut create: F,
 ) -> (
@@ -79,12 +94,14 @@ pub fn worker<M: LocalModel, F: FnMut() -> M + Send>(
             let event_id = item.event.event_id;
             let alert_ids = item.alert_ids.clone();
             let backend = model.get_or_insert_with(&mut create);
+            active.store(true, Ordering::Relaxed);
             let result = tokio::select! {
                 biased;
                 _ = output.closed() => break,
                 _ = tokio::time::sleep_until(deadline) => None,
                 value = backend.evaluate(item) => Some(value),
             };
+            active.store(false, Ordering::Relaxed);
             let now = Instant::now();
             let Some(value) = result.filter(|_| now < deadline) else {
                 // A cancelled request may leave the local stream out of sync.
@@ -321,5 +338,34 @@ mod tests {
             engine.backend_mut().set_response(response.to_string());
             assert!(engine.evaluate(candidate(6)).await.is_none());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_counts_only_pending_work_and_resets_on_cancellation() {
+        use common::ipc::ReviewState;
+        let mut queue = crate::triage::TriageQueue::default();
+        assert_eq!(queue.health().state, ReviewState::Off);
+        let task = queue.review_worker(|| Fake(Arc::default())).unwrap();
+        let tx = queue.sender.as_ref().unwrap();
+        tx.try_send(candidate(3)).unwrap(); // synthetic stalled model
+        tx.try_send(candidate(4)).unwrap();
+        assert_eq!(queue.health().queued, 2);
+        let running = tokio::spawn(task);
+        tokio::task::yield_now().await;
+        assert_eq!(queue.health().state, ReviewState::Reviewing);
+        assert_eq!(queue.health().queued, 1);
+        advance(BUDGET).await;
+        tokio::task::yield_now().await;
+        assert_eq!(queue.health().state, ReviewState::Waiting);
+        assert_eq!(queue.health().queued, 0);
+        tx.try_send(candidate(3)).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(queue.health().state, ReviewState::Reviewing);
+        running.abort();
+        assert!(running.await.is_err());
+        assert_eq!(queue.health().state, ReviewState::Stopped);
+        let next = queue.review_worker(|| Fake(Arc::default())).unwrap();
+        assert_eq!(queue.health().state, ReviewState::Waiting);
+        drop(next);
     }
 }

@@ -1,5 +1,5 @@
 import { AlertTreeView } from "./AlertTreeView";
-import { scoringSummary } from "./state/scoring";
+import { reviewSummary, scoringSummary } from "./state/scoring";
 import { useEffect, useState } from "react";
 import {
   getSnapshot,
@@ -206,6 +206,10 @@ function Dashboard({
         <p className={snapshot.scoring_health?.last_score_failed ? "banner" : "meta"} role="status">
           {scoringSummary(snapshot)}
         </p>
+        <h2>Local AI review</h2>
+        <p className={snapshot.review_health?.state === "stopped" ? "banner" : "meta"}>
+          {reviewSummary(snapshot)}
+        </p>
       </section>
       <section className="panel">
         <h2>Live shield</h2>
@@ -411,7 +415,7 @@ function Settings({ snapshot }: { snapshot: DesktopSnapshot }) {
         <div>
           <dt>TIER 2</dt>
           <dd>
-            {snapshot.model.tier2_model} · {snapshot.model.tier2_loaded ? "loaded" : "unloaded"}
+            {reviewSummary(snapshot)}
           </dd>
         </div>
       </dl>

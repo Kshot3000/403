@@ -238,6 +238,11 @@ impl MockService {
                 learning_mode: self.learning_mode,
                 learning_remaining_secs: self.learning_remaining_secs,
                 alert_count: self.incidents.len() as u64,
+                review_health: Some(common::ipc::ReviewHealth {
+                    state: common::ipc::ReviewState::Off,
+                    queued: 0,
+                    admission_drops: 0,
+                }),
             },
             DesktopRequest::ListAlerts { limit } => DesktopResponse::Alerts {
                 alerts: self
