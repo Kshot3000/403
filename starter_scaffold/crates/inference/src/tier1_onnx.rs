@@ -12,23 +12,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-static LOCAL_ORT_POLICY: OnceLock<Result<(), String>> = OnceLock::new();
-
-/// Establish the process-wide 403 policy before opening a classifier or anomaly session.
-fn ensure_local_ort() -> Result<(), ScorerError> {
-    LOCAL_ORT_POLICY
-        .get_or_init(|| match ort::init().with_telemetry(false).commit() {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(
-                "ONNX Runtime already initialized outside the 403 local-runtime policy".into(),
-            ),
-            Err(err) => Err(format!("Could not initialize local ONNX Runtime: {err}")),
-        })
-        .as_ref()
-        .map(|_| ())
-        .map_err(|err| ScorerError::ModelLoad(err.clone()))
-}
-
 /// Alert threshold used by the architecture (`risk_score >= 0.65`).
 pub const ALERT_THRESHOLD: f32 = 0.65;
 /// High-confidence threshold used by ransomware / encoded PowerShell tests.
@@ -141,10 +124,7 @@ enum Backend {
         anomaly_low: f32,
         anomaly_high: f32,
     },
-    Fallback {
-        scorer: HeuristicScorer,
-        status: Tier1BackendStatus,
-    },
+    Fallback(Tier1BackendStatus),
 }
 
 /// Production Tier 1 scorer. Loads `tier1_classifier.onnx` when present.
@@ -167,10 +147,7 @@ impl Tier1Scorer {
 
     fn fallback_with_status(status: Tier1BackendStatus) -> Self {
         Self {
-            backend: Backend::Fallback {
-                scorer: HeuristicScorer,
-                status,
-            },
+            backend: Backend::Fallback(status),
         }
     }
 
@@ -178,47 +155,54 @@ impl Tier1Scorer {
     pub fn backend_status(&self) -> Tier1BackendStatus {
         match self.backend {
             Backend::Onnx { .. } => Tier1BackendStatus::OnnxLoaded,
-            Backend::Fallback { status, .. } => status,
+            Backend::Fallback(status) => status,
         }
     }
 
     pub fn backend_name(&self) -> &'static str {
         match self.backend {
             Backend::Onnx { .. } => "onnx",
-            Backend::Fallback { .. } => "heuristic_fallback",
+            Backend::Fallback(_) => "heuristic_fallback",
         }
     }
 
+    /// Explicit diagnostics load. Keep the optional Isolation Forest out of
+    /// the always-on service, which only uses the classifier probability.
     pub fn from_model_path(path: impl AsRef<Path>) -> Result<Self, ScorerError> {
-        ensure_local_ort()?;
         let path = path.as_ref();
-        let classifier = Session::builder()
-            .map_err(|err| ScorerError::ModelLoad(err.to_string()))?
-            .commit_from_file(path)
-            .map_err(|err| ScorerError::ModelLoad(format!("{}: {err}", path.display())))?;
-
-        let anomaly_path = sibling_anomaly_path(path);
-        let sidecar_path = sibling_sidecar_path(path);
-        let (anomaly_low, anomaly_high) = load_sidecar(&sidecar_path);
-        let anomaly = if anomaly_path.exists() {
-            Session::builder()
-                .ok()
-                .and_then(|builder| builder.commit_from_file(&anomaly_path).ok())
-        } else {
-            None
-        };
-
-        Ok(Self {
-            backend: Backend::Onnx {
-                classifier,
+        let mut scorer = Self::from_classifier_path(path)?;
+        let diagnostic = sibling_anomaly_path(path);
+        if diagnostic.is_file() {
+            if let Backend::Onnx {
                 anomaly,
                 anomaly_low,
                 anomaly_high,
+                ..
+            } = &mut scorer.backend
+            {
+                *anomaly = cpu_session(&diagnostic).ok();
+                (*anomaly_low, *anomaly_high) = load_sidecar(&sibling_sidecar_path(path));
+            }
+        }
+        Ok(scorer)
+    }
+
+    /// Load only the risk classifier. Never inspect sibling files here.
+    pub fn from_classifier_path(path: impl AsRef<Path>) -> Result<Self, ScorerError> {
+        ensure_runtime()?;
+        let classifier = cpu_session(path.as_ref())?;
+        validate_classifier(&classifier.inputs, &classifier.outputs)?;
+        Ok(Self {
+            backend: Backend::Onnx {
+                classifier,
+                anomaly: None,
+                anomaly_low: 0.0,
+                anomaly_high: 1.0,
             },
         })
     }
 
-    /// Load the default model if it exists; otherwise use the heuristic fallback.
+    /// Select a classifier for the service, falling back to local heuristics.
     pub fn load_default() -> Self {
         Self::load_from_candidates(default_model_candidates())
     }
@@ -227,14 +211,13 @@ impl Tier1Scorer {
     pub fn load_from_candidates(candidates: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut unavailable = false;
         for candidate in candidates {
-            match candidate.try_exists() {
-                Ok(false) => {}
-                Ok(true) => match Self::from_model_path(&candidate) {
-                    Ok(scorer) => return scorer,
-                    Err(_) => unavailable = true,
-                },
-                Err(_) => unavailable = true,
+            if matches!(candidate.try_exists(), Ok(false)) {
+                continue;
             }
+            if let Ok(scorer) = Self::from_classifier_path(&candidate) {
+                return scorer;
+            }
+            unavailable = true;
         }
         Self::fallback_with_status(if unavailable {
             Tier1BackendStatus::FallbackModelUnavailable
@@ -250,7 +233,7 @@ impl Tier1Scorer {
         features: &[f32; TIER1_FEATURE_COUNT],
     ) -> Result<Option<f32>, ScorerError> {
         match &mut self.backend {
-            Backend::Fallback { .. } => Ok(None),
+            Backend::Fallback(_) => Ok(None),
             Backend::Onnx {
                 anomaly,
                 anomaly_low,
@@ -270,7 +253,7 @@ impl Tier1Scorer {
 impl RiskScorer for Tier1Scorer {
     fn score(&mut self, features: &[f32; TIER1_FEATURE_COUNT]) -> Result<f32, ScorerError> {
         match &mut self.backend {
-            Backend::Fallback { scorer, .. } => scorer.score(features),
+            Backend::Fallback(_) => HeuristicScorer.score(features),
             Backend::Onnx { classifier, .. } => {
                 // Architecture contract: LightGBM ONNX is the Tier 1 risk_score.
                 // Isolation Forest remains available through `anomaly_score`.
@@ -285,11 +268,56 @@ fn anomaly_to_unit(raw: f32, low: f32, high: f32) -> f32 {
     ((raw - low) / span).clamp(0.0, 1.0)
 }
 
-fn feature_tensor(
-    features: &[f32; TIER1_FEATURE_COUNT],
-) -> Result<Array2<f32>, ScorerError> {
+fn feature_tensor(features: &[f32; TIER1_FEATURE_COUNT]) -> Result<Array2<f32>, ScorerError> {
     Array2::from_shape_vec((1, TIER1_FEATURE_COUNT), features.to_vec())
         .map_err(|err| ScorerError::Inference(err.to_string()))
+}
+
+const PROBABILITIES: &str = "probabilities";
+
+/// The exporter disables ZipMap and uses a dynamic batch. Reject incompatible
+/// sessions during selection so load_default can try the next local candidate.
+fn validate_classifier(
+    inputs: &[ort::session::Input],
+    outputs: &[ort::session::Output],
+) -> Result<(), ScorerError> {
+    fn matrix(value: &ort::value::ValueType, width: i64) -> bool {
+        value.tensor_type() == Some(ort::tensor::TensorElementType::Float32)
+            && value
+                .tensor_shape()
+                .is_some_and(|shape| matches!(&shape[..], [1 | -1, n] if *n == width))
+    }
+    if inputs.len() != 1 || !matrix(&inputs[0].input_type, TIER1_FEATURE_COUNT as i64) {
+        return Err(ScorerError::ModelLoad(
+            "expected one float32 Tier 1 feature matrix".into(),
+        ));
+    }
+    let mut named = outputs.iter().filter(|output| output.name == PROBABILITIES);
+    if !named
+        .next()
+        .is_some_and(|output| matrix(&output.output_type, 2))
+        || named.next().is_some()
+    {
+        return Err(ScorerError::ModelLoad(
+            "expected one binary float32 probabilities matrix".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn positive_probability(shape: &[i64], values: &[f32]) -> Result<f32, ScorerError> {
+    // Each service call scores exactly one row. Allow float32 rounding in
+    // complementary class probabilities without modifying the decision score.
+    if shape != [1, 2]
+        || values.len() != 2
+        || !values.iter().all(|v| (0.0..=1.0).contains(v))
+        || (values[0] + values[1] - 1.0).abs() > 1e-5
+    {
+        return Err(ScorerError::InvalidOutput(
+            "invalid binary probabilities".into(),
+        ));
+    }
+    Ok(values[1])
 }
 
 fn run_classifier(
@@ -303,29 +331,12 @@ fn run_classifier(
         .run(ort::inputs![tensor])
         .map_err(|err| ScorerError::Inference(err.to_string()))?;
 
-    if let Ok((_shape, slice)) = outputs["probabilities"].try_extract_tensor::<f32>() {
-        if slice.len() >= 2 {
-            return Ok(slice[1]);
-        }
-        if slice.len() == 1 {
-            return Ok(slice[0]);
-        }
-    }
-
-    // Fallback: some exports emit a single probability tensor as the last output.
-    let last = outputs.len().saturating_sub(1);
-    let (_shape, slice) = outputs[last]
+    let (shape, values) = outputs
+        .get(PROBABILITIES)
+        .ok_or_else(|| ScorerError::InvalidOutput("missing probabilities".into()))?
         .try_extract_tensor::<f32>()
-        .map_err(|err| ScorerError::InvalidOutput(err.to_string()))?;
-    if slice.len() >= 2 {
-        Ok(slice[1])
-    } else if slice.len() == 1 {
-        Ok(slice[0])
-    } else {
-        Err(ScorerError::InvalidOutput(
-            "classifier produced an empty probability tensor".into(),
-        ))
-    }
+        .map_err(|_| ScorerError::InvalidOutput("expected float32 probabilities".into()))?;
+    positive_probability(shape, values)
 }
 
 fn run_anomaly(
@@ -393,6 +404,80 @@ pub fn default_model_path() -> Option<PathBuf> {
     default_model_candidates()
         .into_iter()
         .find(|path| path.exists())
+}
+
+fn default_runtime_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "onnxruntime.dll"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "libonnxruntime.dylib"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "libonnxruntime.so"
+    }
+}
+
+/// Candidate ONNX Runtime shared libraries. Compile does not download a runtime.
+pub fn runtime_library_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(explicit) = std::env::var("ORT_DYLIB_PATH") {
+        if !explicit.is_empty() {
+            paths.push(PathBuf::from(explicit));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join(default_runtime_name()));
+        }
+    }
+    paths.push(PathBuf::from(default_runtime_name()));
+    paths
+}
+
+pub fn runtime_library_path() -> Option<PathBuf> {
+    runtime_library_candidates()
+        .into_iter()
+        .find(|path| path.exists())
+}
+
+// Single-row tree inference does not need a pool per CPU core.
+fn cpu_session(path: &Path) -> Result<Session, ScorerError> {
+    Session::builder()
+        .and_then(|builder| builder.with_parallel_execution(false))
+        .and_then(|builder| builder.with_intra_threads(1))
+        .and_then(|builder| builder.with_inter_threads(1))
+        .and_then(|builder| builder.commit_from_file(path))
+        .map_err(|err| ScorerError::ModelLoad(format!("{}: {err}", path.display())))
+}
+
+fn ensure_runtime() -> Result<(), ScorerError> {
+    static INIT: OnceLock<bool> = OnceLock::new();
+    let Some(path) = runtime_library_path() else {
+        return Err(ScorerError::ModelLoad(
+            "ONNX Runtime library not found; set ORT_DYLIB_PATH to libonnxruntime.so / onnxruntime.dll"
+                .into(),
+        ));
+    };
+    // A pre-existing environment cannot be assumed to have disabled telemetry.
+    // Cache the policy result so subsequent sessions reuse our own environment.
+    let configured = INIT.get_or_init(|| {
+        matches!(
+            ort::init_from(path.to_string_lossy().as_ref())
+                .with_telemetry(false)
+                .commit(),
+            Ok(true)
+        )
+    });
+    if !configured {
+        return Err(ScorerError::ModelLoad(
+            "offline ONNX initialization unavailable".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
