@@ -46,6 +46,10 @@ async function dispatch(
         partial: false,
       };
     }
+    case "set_assessments_hidden":
+      if (typeof payload.hidden !== "boolean") throw new Error("Invalid visibility preference");
+      sharedMock.assessmentsHidden = payload.hidden;
+      return sharedMock.snapshot();
     case "get_snapshot":
       return sharedMock.snapshot();
     case "list_containment_actions":
@@ -67,6 +71,12 @@ async function dispatch(
     default:
       throw new Error(`unknown command ${command}`);
   }
+}
+
+export async function setAssessmentsHidden(hidden: boolean): Promise<DesktopSnapshot> {
+  const snapshot = await dispatch("set_assessments_hidden", { hidden }) as DesktopSnapshot;
+  if (snapshot.assessments_hidden !== hidden) throw new Error("Visibility change unconfirmed");
+  return snapshot;
 }
 
 export async function getSnapshot(): Promise<DesktopSnapshot> {

@@ -201,6 +201,7 @@ function trayFrom(
 
 export class MockBridge {
   connected = true;
+  assessmentsHidden = false;
   windowMode: DesktopSnapshot["window_mode"] = "visible";
   incidents = seedIncidents();
   quarantine = seedQuarantine();
@@ -215,6 +216,7 @@ export class MockBridge {
         pipe_name: String.raw`\\.\pipe\403Ipc`,
         vault_dir: VAULT,
         connected: false,
+        assessments_hidden: this.assessmentsHidden,
         learning_mode: false,
         learning_remaining_secs: 0,
         alert_count: 0,
@@ -244,6 +246,7 @@ export class MockBridge {
       pipe_name: String.raw`\\.\pipe\403Ipc`,
       vault_dir: VAULT,
       connected: this.connected,
+      assessments_hidden: this.assessmentsHidden,
       learning_mode: true,
       learning_remaining_secs: 86400,
       alert_count: this.incidents.length,
@@ -252,7 +255,9 @@ export class MockBridge {
       protection_label: tray.protection_label,
       window_mode: this.windowMode,
       ram_budget_mb: this.windowMode === "hidden_to_tray" ? 15 : 80,
-      incidents: this.incidents.map((incident) => ({ ...incident })),
+      incidents: this.incidents.map((incident) => this.assessmentsHidden
+        ? { ...incident, tier2_summary: null, tier2_verdict: null }
+        : { ...incident }),
       quarantine: this.quarantine.map((entry) => ({ ...entry })),
       containment_actions: this.containmentActions.map((action) => ({ ...action })),
       scoring_health: { backend: "heuristic", heuristic_reason: "heuristic_only", evaluations: 0, scoring_failures: 0, last_score_failed: null },

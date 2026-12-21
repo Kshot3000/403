@@ -229,3 +229,9 @@ button.ghost {
 .review-outcomes dl div { display: flex; justify-content: space-between; gap: 16px; }
 .review-outcomes dt { color: var(--muted); }
 .review-outcomes dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.assessment-preference { margin: 16px 0; border-block: 1px solid var(--line); padding: 14px 0; }
+.assessment-preference label { display: flex; align-items: center; gap: 10px; font-weight: 600; cursor: pointer; }
+.assessment-preference input { accent-color: var(--accent); width: 18px; height: 18px; margin: 0; }
+.assessment-preference input:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.assessment-preference p { margin: 6px 0 0 28px; line-height: 1.5; }

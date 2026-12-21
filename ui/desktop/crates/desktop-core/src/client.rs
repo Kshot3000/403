@@ -14,6 +14,7 @@ use common::{
 pub struct DesktopClient<T: IpcTransport> {
     transport: T,
     window_mode: WindowMode,
+    assessments_hidden: bool,
 }
 
 impl<T: IpcTransport> DesktopClient<T> {
@@ -21,6 +22,7 @@ impl<T: IpcTransport> DesktopClient<T> {
         Self {
             transport,
             window_mode: WindowMode::Visible,
+            assessments_hidden: false,
         }
     }
 
@@ -34,6 +36,10 @@ impl<T: IpcTransport> DesktopClient<T> {
 
     pub fn set_window_mode(&mut self, mode: WindowMode) {
         self.window_mode = mode;
+    }
+
+    pub(crate) fn set_assessments_hidden(&mut self, hidden: bool) {
+        self.assessments_hidden = hidden;
     }
 
     pub fn window_mode(&self) -> WindowMode {
@@ -64,6 +70,7 @@ impl<T: IpcTransport> DesktopClient<T> {
             Err(_) => {
                 let mut snapshot = DesktopSnapshot::disconnected();
                 snapshot.window_mode = self.window_mode;
+                snapshot.assessments_hidden = self.assessments_hidden;
                 snapshot.refresh_tray();
                 snapshot
             }
@@ -134,7 +141,17 @@ impl<T: IpcTransport> DesktopClient<T> {
             }
             _ => None,
         };
+        // Both ListIncidents and the older ListAlerts projection pass here.
+        // Strip both representations before any snapshot reaches the WebView.
+        if self.assessments_hidden {
+            for incident in &mut incidents {
+                incident.alert.advisory = None;
+                incident.tier2_verdict = None;
+                incident.tier2_summary = None;
+            }
+        }
         let mut snapshot = DesktopSnapshot {
+            assessments_hidden: self.assessments_hidden,
             scoring_health,
             review_health,
             product: "403".into(),
