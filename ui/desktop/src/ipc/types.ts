@@ -87,6 +87,7 @@ export interface ModelStatus {
 }
 
 export interface ScoringHealth {
+  heuristic_reason?: "heuristic_only" | "model_missing" | "model_unavailable" | "unknown" | null;
   backend: "onnx" | "heuristic" | "unknown";
   evaluations: number;
   scoring_failures: number;

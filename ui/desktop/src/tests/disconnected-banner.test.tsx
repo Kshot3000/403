@@ -57,7 +57,7 @@ describe("disconnected banner UX", () => {
     expect(container.textContent).not.toContain("403Service unavailable");
     expect(container.textContent).toContain("403Service");
     expect(container.textContent).toContain("Action Required");
-    expect(container.textContent).toContain("Local heuristic selected. Waiting");
+    expect(container.textContent).toContain("Local heuristic selected. ONNX loading was skipped. Waiting for the first evaluation.");
 
     await act(async () => {
       root.unmount();

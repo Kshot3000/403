@@ -156,6 +156,17 @@ pub enum ScoringBackend {
     Unknown,
 }
 
+/// Why the service selected the heuristic at startup. No paths or error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeuristicReason {
+    HeuristicOnly,
+    ModelMissing,
+    ModelUnavailable,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Read-only graph projection. Parent indices refer to earlier entries only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessBranch {
@@ -210,6 +221,8 @@ pub enum IpcResponse {
     /// means no events have been scored since startup.
     ScoringHealth {
         backend: ScoringBackend,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heuristic_reason: Option<HeuristicReason>,
         evaluations: u64,
         scoring_failures: u64,
         last_score_failed: Option<bool>,

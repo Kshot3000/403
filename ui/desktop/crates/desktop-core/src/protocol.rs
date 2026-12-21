@@ -132,6 +132,8 @@ impl ModelStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScoringHealth {
     pub backend: common::ipc::ScoringBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heuristic_reason: Option<common::ipc::HeuristicReason>,
     pub evaluations: u64,
     pub scoring_failures: u64,
     pub last_score_failed: Option<bool>,
@@ -139,7 +141,8 @@ pub struct ScoringHealth {
 
 impl ScoringHealth {
     pub(crate) fn consistent(&self) -> bool {
-        self.scoring_failures <= self.evaluations
+        (self.heuristic_reason.is_none() || self.backend == common::ipc::ScoringBackend::Heuristic)
+            && self.scoring_failures <= self.evaluations
             && match self.last_score_failed {
                 None => self.evaluations == 0,
                 Some(true) => self.scoring_failures > 0,
@@ -200,11 +203,13 @@ impl DesktopResponse {
             IpcResponse::Pong { service_name } => Self::Pong { service_name },
             IpcResponse::ScoringHealth {
                 backend,
+                heuristic_reason,
                 evaluations,
                 scoring_failures,
                 last_score_failed,
             } => Self::ScoringHealth(ScoringHealth {
                 backend,
+                heuristic_reason,
                 evaluations,
                 scoring_failures,
                 last_score_failed,
@@ -429,6 +434,7 @@ fn scoring_response_preserves_common_wire_shape() {
     {
         let response = IpcResponse::ScoringHealth {
             backend: common::ipc::ScoringBackend::Onnx,
+            heuristic_reason: None,
             evaluations,
             scoring_failures,
             last_score_failed,
@@ -441,4 +447,37 @@ fn scoring_response_preserves_common_wire_shape() {
             mapped
         );
     }
+}
+
+#[test]
+fn heuristic_reason_is_optional_and_cannot_contradict_onnx() {
+    use common::ipc::HeuristicReason;
+    let mut wire = serde_json::json!({
+        "op":"scoring_health","backend":"heuristic","evaluations":0,
+        "scoring_failures":0,"last_score_failed":null
+    });
+    let decode = |value: &serde_json::Value| {
+        let response: IpcResponse = serde_json::from_value(value.clone()).unwrap();
+        let DesktopResponse::ScoringHealth(health) = DesktopResponse::from_common(response) else {
+            panic!("expected scoring health");
+        };
+        health
+    };
+    assert_eq!(decode(&wire).heuristic_reason, None);
+    for (name, expected) in [
+        ("heuristic_only", HeuristicReason::HeuristicOnly),
+        ("model_missing", HeuristicReason::ModelMissing),
+        ("model_unavailable", HeuristicReason::ModelUnavailable),
+        ("future_private_detail", HeuristicReason::Unknown),
+    ] {
+        wire["heuristic_reason"] = serde_json::json!(name);
+        let health = decode(&wire);
+        assert!(health.consistent());
+        assert_eq!(health.heuristic_reason, Some(expected));
+        assert!(!serde_json::to_string(&health)
+            .unwrap()
+            .contains("future_private_detail"));
+    }
+    wire["backend"] = serde_json::json!("onnx");
+    assert!(!decode(&wire).consistent());
 }

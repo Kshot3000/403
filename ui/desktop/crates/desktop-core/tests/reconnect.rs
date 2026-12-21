@@ -107,6 +107,7 @@ fn optional_health_never_reuses_stale_data_or_replaces_service_status() {
                         return Ok(DesktopResponse::ScoringHealth(
                             desktop_core::protocol::ScoringHealth {
                                 backend: common::ipc::ScoringBackend::Onnx,
+                                heuristic_reason: None,
                                 evaluations: 1,
                                 scoring_failures: 2,
                                 last_score_failed: Some(true),
@@ -181,6 +182,7 @@ fn tray_reports_current_evidence_across_failure_recovery_and_disconnect() {
     let health = |backend, evaluations, scoring_failures, last_score_failed| {
         Some(ScoringHealth {
             backend,
+            heuristic_reason: None,
             evaluations,
             scoring_failures,
             last_score_failed,
@@ -239,6 +241,7 @@ fn active_containment_keeps_priority_over_failed_scoring() {
     let mut snapshot = DesktopClient::new(MockTransport::new()).snapshot();
     snapshot.scoring_health = Some(desktop_core::protocol::ScoringHealth {
         backend: common::ipc::ScoringBackend::Onnx,
+        heuristic_reason: None,
         evaluations: 1,
         scoring_failures: 1,
         last_score_failed: Some(true),

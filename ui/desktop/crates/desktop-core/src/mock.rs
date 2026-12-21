@@ -228,6 +228,7 @@ impl MockService {
             DesktopRequest::GetScoringHealth => {
                 DesktopResponse::ScoringHealth(crate::protocol::ScoringHealth {
                     backend: common::ipc::ScoringBackend::Heuristic,
+                    heuristic_reason: Some(common::ipc::HeuristicReason::HeuristicOnly),
                     evaluations: 0,
                     scoring_failures: 0,
                     last_score_failed: None,

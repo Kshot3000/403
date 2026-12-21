@@ -255,7 +255,7 @@ export class MockBridge {
       incidents: this.incidents.map((incident) => ({ ...incident })),
       quarantine: this.quarantine.map((entry) => ({ ...entry })),
       containment_actions: this.containmentActions.map((action) => ({ ...action })),
-      scoring_health: { backend: "heuristic", evaluations: 0, scoring_failures: 0, last_score_failed: null },
+      scoring_health: { backend: "heuristic", heuristic_reason: "heuristic_only", evaluations: 0, scoring_failures: 0, last_score_failed: null },
       model: {
         offline: true,
         cloud_calls: false,

@@ -34,14 +34,27 @@ pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcR
             tree: runtime.lineages.current_tree(alert_id, &event_id),
         },
         IpcRequest::GetScoringHealth => {
-            use common::ipc::ScoringBackend;
+            use common::ipc::{HeuristicReason, ScoringBackend};
+            use inference::Tier1BackendStatus;
             let health = &runtime.scoring_health;
+            let (backend, heuristic_reason) = match runtime.scorer.backend_status() {
+                Tier1BackendStatus::OnnxLoaded => (ScoringBackend::Onnx, None),
+                Tier1BackendStatus::HeuristicOnly => (
+                    ScoringBackend::Heuristic,
+                    Some(HeuristicReason::HeuristicOnly),
+                ),
+                Tier1BackendStatus::FallbackModelMissing => (
+                    ScoringBackend::Heuristic,
+                    Some(HeuristicReason::ModelMissing),
+                ),
+                Tier1BackendStatus::FallbackModelUnavailable => (
+                    ScoringBackend::Heuristic,
+                    Some(HeuristicReason::ModelUnavailable),
+                ),
+            };
             IpcResponse::ScoringHealth {
-                backend: match runtime.scorer.backend_name() {
-                    "onnx" => ScoringBackend::Onnx,
-                    "heuristic_fallback" => ScoringBackend::Heuristic,
-                    _ => ScoringBackend::Unknown,
-                },
+                backend,
+                heuristic_reason,
                 evaluations: health.evaluations,
                 scoring_failures: health.scoring_failures,
                 last_score_failed: health.last_score_failed,
@@ -537,6 +550,22 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires approved local ORT_DYLIB_PATH and synthetic TIER1_ONNX_PATH"]
+    fn loaded_classifier_omits_heuristic_reason_before_first_score() {
+        let (vault, mut runtime) = runtime_with_learning();
+        let path = std::env::var_os("TIER1_ONNX_PATH").expect("synthetic classifier");
+        runtime.scorer = inference::Tier1Scorer::from_classifier_path(path).unwrap();
+        let response = handle_request(&mut runtime, IpcRequest::GetScoringHealth);
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({"op":"scoring_health","backend":"onnx",
+                "evaluations":0,"scoring_failures":0,"last_score_failed":null})
+        );
+        drop(runtime);
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
     fn scoring_health_wire_is_read_only_and_runtime_local() {
         let (vault, mut runtime) = runtime_with_learning();
         let query = |runtime: &mut ServiceRuntime| {
@@ -548,16 +577,34 @@ mod tests {
             read_frame::<_, serde_json::Value>(&mut Cursor::new(duplex.output)).unwrap()
         };
         let initial = serde_json::json!({"op":"scoring_health","backend":"heuristic",
+            "heuristic_reason":"heuristic_only",
             "evaluations":0,"scoring_failures":0,"last_score_failed":null});
         assert_eq!(query(&mut runtime), initial);
         runtime.scoring_health.record(true);
         let failed = serde_json::json!({"op":"scoring_health","backend":"heuristic",
+            "heuristic_reason":"heuristic_only",
             "evaluations":1,"scoring_failures":1,"last_score_failed":true});
         assert_eq!(query(&mut runtime), failed);
         assert_eq!(query(&mut runtime), failed);
         assert_eq!(runtime.store.alert_count().unwrap(), 0);
         let (other_vault, mut other) = runtime_with_learning();
         assert_eq!(query(&mut other), initial);
+
+        // Compare the entire response so neither the path nor loader errors can leak.
+        let path = other_vault.join("private-fixture.onnx");
+        let mut expected = initial.clone();
+        for reason in ["model_missing", "model_unavailable"] {
+            if reason == "model_unavailable" {
+                fs::write(&path, b"ordinary text").unwrap();
+            }
+            other.scorer = inference::Tier1Scorer::load_from_candidates([path.clone()]);
+            expected["heuristic_reason"] = serde_json::json!(reason);
+            assert_eq!(query(&mut other), expected);
+            other.scoring_health.record(false);
+            expected["evaluations"] = serde_json::json!(other.scoring_health.evaluations);
+            expected["last_score_failed"] = serde_json::json!(false);
+            assert_eq!(query(&mut other), expected);
+        }
         let _ = fs::remove_dir_all(vault);
         let _ = fs::remove_dir_all(other_vault);
     }
@@ -587,6 +634,7 @@ mod tests {
             handle_request(&mut runtime, IpcRequest::GetScoringHealth),
             IpcResponse::ScoringHealth {
                 backend: common::ipc::ScoringBackend::Heuristic,
+                heuristic_reason: Some(common::ipc::HeuristicReason::HeuristicOnly),
                 evaluations: 3,
                 scoring_failures: 1,
                 last_score_failed: Some(false)
