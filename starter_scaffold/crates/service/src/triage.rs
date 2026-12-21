@@ -24,6 +24,9 @@ pub struct TriageCandidate {
 #[derive(Default)]
 pub struct TriageQueue {
     sender: Option<mpsc::Sender<TriageCandidate>>,
+    // Keep the previous input channel only as a restart barrier. Closing the
+    // output cancels evaluation, but the task may not have run again yet.
+    retiring: Option<mpsc::Sender<TriageCandidate>>,
     dropped: u64,
     progress: Option<Arc<worker::Progress>>,
     reviews: Option<mpsc::Receiver<worker::Advisory>>,
@@ -33,9 +36,12 @@ pub struct TriageQueue {
 impl TriageQueue {
     /// One consumer at a time. No channel or telemetry copies until subscribed.
     pub fn subscribe(&mut self) -> Option<mpsc::Receiver<TriageCandidate>> {
-        if self.sender.as_ref().is_some_and(|tx| !tx.is_closed()) {
+        if self.retiring.as_ref().is_some_and(|tx| !tx.is_closed())
+            || self.sender.as_ref().is_some_and(|tx| !tx.is_closed())
+        {
             return None;
         }
+        self.retiring = None;
         let (tx, rx) = mpsc::channel(CAPACITY);
         self.progress = None;
         self.reviews = None;
@@ -56,6 +62,20 @@ impl TriageQueue {
         self.progress = Some(progress);
         self.reviews = Some(reviews);
         Some(task)
+    }
+
+    /// Withdraw a review_worker subscription without waiting under the runtime lock.
+    /// Stop admission immediately, discard cached and pending advisories, and
+    /// wake the worker via output.closed(). Await its task outside the lock for
+    /// completion. A separate raw subscribe() consumer owns its own lifecycle.
+    pub fn stop_reviews(&mut self) {
+        if self.reviews.is_none() {
+            return;
+        }
+        self.retiring = self.sender.take();
+        self.progress = None;
+        self.recent.clear();
+        self.reviews = None;
     }
 
     /// Attach only to the original SQLite rows. A PID or replayed event UUID
