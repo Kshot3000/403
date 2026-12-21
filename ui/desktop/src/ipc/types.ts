@@ -114,6 +114,7 @@ export interface DesktopSnapshot {
   pipe_name: string;
   vault_dir: string;
   connected: boolean;
+  assessments_hidden?: boolean;
   learning_mode: boolean;
   learning_remaining_secs: number;
   alert_count: number;

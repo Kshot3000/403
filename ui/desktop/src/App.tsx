@@ -1,9 +1,10 @@
 import { ReviewOutcomes } from "./ReviewOutcomes";
 import { AlertTreeView } from "./AlertTreeView";
 import { reviewSummary, scoringSummary } from "./state/scoring";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   getSnapshot,
+  setAssessmentsHidden,
   minimizeToTray,
   removeFirewallRule,
   restoreQuarantine,
@@ -43,11 +44,38 @@ export default function App() {
   const [rollbackError, setRollbackError] = useState<IpcRollbackError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  async function refresh() {
+  // Older polls and rollback replies can arrive after a privacy change.
+  // Only snapshots from the current visibility setting may replace it.
+  // Odd versions mean the native preference change is still pending.
+  const visibilityVersion = useRef(0);
+  const [visibilityError, setVisibilityError] = useState(false);
+  const [savingVisibility, setSavingVisibility] = useState(false);
+
+  async function changeVisibility(hidden: boolean) {
+    if (visibilityVersion.current % 2) return;
+    visibilityVersion.current++;
+    setSavingVisibility(true);
     try {
-      setSnapshot(await getSnapshot());
+      setSnapshot(await setAssessmentsHidden(hidden));
+      setVisibilityError(false);
+    } catch {
+      setVisibilityError(true);
+    } finally {
+      visibilityVersion.current++;
+      setSavingVisibility(false);
+    }
+  }
+
+  async function refresh() {
+    const version = visibilityVersion.current;
+    if (version % 2) return;
+    try {
+      const next = await getSnapshot();
+      if (version !== visibilityVersion.current) return;
+      setSnapshot(next);
       setError(null);
     } catch {
+      if (version !== visibilityVersion.current) return;
       setSnapshot(null);
       setError("Unable to refresh local service status.");
     }
@@ -62,13 +90,15 @@ export default function App() {
   }, []);
 
   async function run(action: () => Promise<{ detail?: string; snapshot?: DesktopSnapshot } | DesktopSnapshot>) {
+    const version = visibilityVersion.current;
     try {
       const result = await action();
+      const current = version === visibilityVersion.current && version % 2 === 0;
       if ("snapshot" in result && result.snapshot) {
-        setSnapshot(result.snapshot);
+        if (current) setSnapshot(result.snapshot);
         setNotice(result.detail ?? null);
       } else {
-        setSnapshot(result as DesktopSnapshot);
+        if (current) setSnapshot(result as DesktopSnapshot);
       }
       setError(null);
       setRollbackError(null);
@@ -139,6 +169,11 @@ export default function App() {
           {formatRollbackBanner(rollbackError)}
         </p>
       ) : null}
+      {visibilityError && (
+        <p className="error" role="alert">
+          Could not confirm assessment visibility. Retry in Offline / Models before sharing your screen.
+        </p>
+      )}
       {error ? <p className="error">{error}</p> : null}
       {notice ? <p className="banner">{notice}</p> : null}
       {isServiceDisconnected(snapshot) ? (
@@ -157,7 +192,7 @@ export default function App() {
         <Dashboard snapshot={snapshot} onTray={() => run(() => minimizeToTray())} />
       ) : null}
       {tab === "alerts" && snapshot ? (
-        <Alerts snapshot={snapshot} onRollback={(action) => void rollbackAction(action)} />
+        <Alerts snapshot={snapshot} hideAssessments={savingVisibility || !!snapshot.assessments_hidden} onRollback={(action) => void rollbackAction(action)} />
       ) : null}
       {tab === "quarantine" && snapshot ? (
         <Quarantine
@@ -165,7 +200,8 @@ export default function App() {
           onRestore={(actionId) => run(() => restoreQuarantine(actionId))}
         />
       ) : null}
-      {tab === "settings" && snapshot ? <Settings snapshot={snapshot} /> : null}
+      {tab === "settings" && snapshot ? <Settings snapshot={snapshot} saving={savingVisibility}
+          onHide={(hidden) => void changeVisibility(hidden)} /> : null}
     </div>
   );
 }
@@ -259,9 +295,11 @@ function ProcessChain({ alert }: { alert: AlertRecord }) {
 }
 
 function Alerts({
+  hideAssessments,
   snapshot,
   onRollback,
 }: {
+  hideAssessments: boolean;
   snapshot: DesktopSnapshot;
   onRollback: (action: ContainmentLedgerRecord) => void;
 }) {
@@ -301,6 +339,9 @@ function Alerts({
       </section>
       <section className="panel">
         <h2>Alerts and 1-click rollback</h2>
+        {hideAssessments && (
+          <p className="meta">AI assessments are hidden. Change visibility in Offline / Models.</p>
+        )}
         {snapshot.incidents.map((incident) => {
           const pending = pendingLedgerRollback(incident, snapshot.containment_actions);
           const related = actionsForAlert(snapshot.containment_actions, incident.alert.id);
@@ -315,7 +356,7 @@ function Alerts({
               <p>{incident.alert.summary}</p>
               <p className="meta">{incident.alert.rule_id}</p>
               <ProcessChain alert={incident.alert} />
-              {incident.tier2_verdict && incident.tier2_summary ? (
+              {hideAssessments ? null : incident.tier2_verdict && incident.tier2_summary ? (
                 <aside className="advisory" aria-label="Local AI assessment">
                   <strong>Local AI · {incident.tier2_verdict}</strong>
                   <p><bdi>{incident.tier2_summary}</bdi></p>
@@ -395,10 +436,25 @@ function Quarantine({
   );
 }
 
-function Settings({ snapshot }: { snapshot: DesktopSnapshot }) {
+function Settings({ snapshot, saving, onHide }: {
+  snapshot: DesktopSnapshot;
+  saving: boolean;
+  onHide: (hidden: boolean) => void;
+}) {
   return (
     <section className="panel">
       <h2>Offline and local models</h2>
+      <div className="assessment-preference">
+        <label>
+          <input type="checkbox" checked={!!snapshot.assessments_hidden} disabled={saving}
+            aria-describedby="assessment-help" onChange={(event) => onHide(event.currentTarget.checked)} />
+          Hide AI assessments for this session
+        </label>
+        <p className="meta" id="assessment-help">
+          Hides AI verdicts and summaries until you uncheck this box or restart the app.
+          Original alerts and rollback controls stay visible. Local review continues if enabled.
+        </p>
+      </div>
       <dl className="status-grid">
         <div>
           <dt>OFFLINE</dt>

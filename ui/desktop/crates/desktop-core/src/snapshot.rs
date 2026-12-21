@@ -17,6 +17,9 @@ pub struct DesktopSnapshot {
     pub pipe_name: String,
     pub vault_dir: String,
     pub connected: bool,
+    /// Desktop session preference only. Never forwarded to the service.
+    #[serde(default)]
+    pub assessments_hidden: bool,
     pub learning_mode: bool,
     pub learning_remaining_secs: u64,
     pub alert_count: u64,
@@ -43,6 +46,7 @@ impl DesktopSnapshot {
             pipe_name: IPC_PIPE_NAME.into(),
             vault_dir: QUARANTINE_VAULT_DIR.into(),
             connected: false,
+            assessments_hidden: false,
             learning_mode: false,
             learning_remaining_secs: 0,
             alert_count: 0,
