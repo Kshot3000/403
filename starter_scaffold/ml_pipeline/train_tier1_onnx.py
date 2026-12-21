@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from dataset import discover_jsonl, load_jsonl_dataset
-from features import FEATURE_NAMES, NUM_FEATURES, extract_features
+from features import FEATURE_NAMES, NUM_FEATURES
 from synthetic_windows import synthesize_labeled_windows, windows_to_matrix
 
 os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
@@ -41,23 +41,8 @@ FIXTURE_PATH = SCRIPT_DIR.parents[1] / "schemas" / "tier1_feature_fixtures.json"
 def generate_synthetic_bootstrap_data(n_samples: int = 20000, seed: int = 42):
     """Extract features from realistic synthetic windows (zero train/serve skew)."""
     windows, labels = synthesize_labeled_windows(n_samples=n_samples, seed=seed)
-    matrix = windows_to_matrix(windows)
-
-    if FIXTURE_PATH.exists():
-        fixtures = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-        extra_rows = []
-        extra_labels = []
-        for case in fixtures.get("cases", []):
-            row = np.asarray(case["expected_features"], dtype=np.float32)
-            label = 1 if case.get("label") == "malicious" else 0
-            repeats = 80 if label == 1 else 40
-            for _ in range(repeats):
-                extra_rows.append(row)
-                extra_labels.append(label)
-        if extra_rows:
-            matrix = np.vstack([matrix, np.asarray(extra_rows, dtype=np.float32)])
-            labels = np.concatenate([labels, np.asarray(extra_labels, dtype=np.int32)])
-    return matrix, labels
+    # Keep contract fixtures out of both training and the random holdout.
+    return windows_to_matrix(windows), labels
 
 
 def load_training_matrix(dataset: Path | None, n_samples: int, seed: int):
@@ -98,24 +83,33 @@ def anomaly_to_unit_interval(raw_scores: np.ndarray, low: float, high: float) ->
     return np.clip((raw_scores - low) / span, 0.0, 1.0)
 
 
-def combine_risk(lgbm_prob: np.ndarray, anomaly_unit: np.ndarray) -> np.ndarray:
-    blended = 0.80 * lgbm_prob + 0.20 * anomaly_unit
-    return np.clip(np.maximum(lgbm_prob, blended), 0.0, 1.0)
-
-
 def _lgbm_positive_proba(session, matrix: np.ndarray) -> np.ndarray:
     input_name = session.get_inputs()[0].name
-    outputs = session.run(None, {input_name: matrix.astype(np.float32)})
-    # LightGBM ONNX typically emits [label, probabilities]
-    for output in outputs:
-        array = np.asarray(output)
-        if array.ndim == 2 and array.shape[1] >= 2:
-            return array[:, 1].astype(np.float64)
-        if array.ndim == 1 and array.dtype.kind == "f":
-            return array.astype(np.float64)
-        if isinstance(output, list) and output and isinstance(output[0], dict):
-            return np.asarray([row.get(1, row.get("1", 0.0)) for row in output], dtype=np.float64)
-    raise RuntimeError(f"Unrecognized LightGBM ONNX outputs: {[type(o) for o in outputs]}")
+    [output] = session.run(["probabilities"], {input_name: matrix.astype(np.float32)})
+    probabilities = np.asarray(output)
+    if (
+        probabilities.shape != (len(matrix), 2)
+        or probabilities.dtype != np.float32
+        or np.any(np.abs(probabilities.sum(axis=1) - 1.0) > np.float32(1e-5))
+        or not np.all(np.isfinite(probabilities))
+        or np.any((probabilities < 0.0) | (probabilities > 1.0))
+    ):
+        raise RuntimeError("Invalid LightGBM output: expected two finite probabilities per row")
+    return probabilities[:, 1].astype(np.float64)
+
+
+def service_alerts(scores):
+    """Match the Rust f32 comparison, including exactly 0.65f32."""
+    return np.asarray(scores, dtype=np.float32) >= np.float32(ALERT_THRESHOLD)
+
+
+def verify_classifier_export(python_probs: np.ndarray, onnx_probs: np.ndarray) -> None:
+    np.testing.assert_allclose(onnx_probs, python_probs, rtol=1e-5, atol=1e-6)
+    np.testing.assert_array_equal(
+        service_alerts(onnx_probs),
+        python_probs >= ALERT_THRESHOLD,
+        err_msg="Export changed the Tier 1 alert decision",
+    )
 
 
 def _isolation_raw_scores(session, matrix: np.ndarray) -> np.ndarray:
@@ -134,6 +128,7 @@ def _isolation_raw_scores(session, matrix: np.ndarray) -> np.ndarray:
 
 
 def export_lightgbm(model, path: Path) -> None:
+    import onnx
     import onnxmltools
     from onnxmltools.convert.common.data_types import FloatTensorType
 
@@ -144,6 +139,28 @@ def export_lightgbm(model, path: Path) -> None:
         target_opset=15,
         zipmap=False,
     )
+    # Some onnxmltools versions declare a singleton label for a dynamic
+    # classifier. Bind all batch axes together without changing graph nodes.
+    graph = onnx_model.graph
+    outputs = {out.name: out for out in graph.output}
+    if len(graph.input) != 1 or set(outputs) != {"label", "probabilities"}:
+        raise RuntimeError("Unexpected classifier input or output names")
+    for value, dtype, trailing in (
+        (graph.input[0], onnx.TensorProto.FLOAT, [NUM_FEATURES]),
+        (outputs["probabilities"], onnx.TensorProto.FLOAT, [2]),
+        (outputs["label"], onnx.TensorProto.INT64, []),
+    ):
+        tensor = value.type.tensor_type
+        dims = tensor.shape.dim
+        if (tensor.elem_type != dtype or len(dims) != 1 + len(trailing)
+                or [d.dim_value for d in dims[1:]] != trailing):
+            raise RuntimeError(f"Unexpected classifier tensor: {value.name}")
+        if dims[0].HasField("dim_value") and not (
+            value.name == "label" and dims[0].dim_value == 1
+        ):
+            raise RuntimeError(f"Unexpected fixed batch: {value.name}")
+        dims[0].dim_param = "batch"
+    onnx.checker.check_model(onnx_model)
     onnxmltools.utils.save_model(onnx_model, str(path))
 
 
@@ -193,14 +210,13 @@ def score_fixture_cases(classifier_session, anomaly_session, anomaly_low: float,
         lgbm = float(_lgbm_positive_proba(classifier_session, vector)[0])
         raw = float(_isolation_raw_scores(anomaly_session, vector)[0])
         anomaly = float(anomaly_to_unit_interval(np.asarray([raw]), anomaly_low, anomaly_high)[0])
-        risk = float(combine_risk(np.asarray([lgbm]), np.asarray([anomaly]))[0])
         rows.append(
             {
                 "id": case["id"],
                 "label": case["label"],
                 "lgbm": lgbm,
                 "anomaly": anomaly,
-                "risk_score": risk,
+                "risk_score": lgbm,
             }
         )
     return rows
@@ -260,19 +276,9 @@ def main() -> None:
     iso.fit(x_train[y_train == 0])
 
     lgbm_probs = classifier.predict_proba(x_test)[:, 1]
-    raw_scores = -iso.score_samples(x_test)
-    train_raw = -iso.score_samples(x_train)
-    anomaly_low = float(np.min(train_raw))
-    anomaly_high = float(np.max(train_raw))
-    anomaly_unit = anomaly_to_unit_interval(raw_scores, anomaly_low, anomaly_high)
-    risk = combine_risk(lgbm_probs, anomaly_unit)
-    preds = (risk >= ALERT_THRESHOLD).astype(int)
-
-    fpr = _false_positive_rate(y_test, preds)
-    recall = _recall(y_test, preds)
-    print("ROC-AUC:", round(float(roc_auc_score(y_test, risk)), 5))
-    print("FPR@0.65:", round(fpr, 5))
-    print("Recall@0.65:", round(recall, 5))
+    preds = (lgbm_probs >= ALERT_THRESHOLD).astype(int)
+    print(f"Development holdout ({source}); not Windows validation")
+    print("LightGBM ROC-AUC:", round(float(roc_auc_score(y_test, lgbm_probs)), 5))
     print(classification_report(y_test, preds, target_names=["benign", "malicious"]))
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -290,7 +296,11 @@ def main() -> None:
             f"{OUTPUT_CLASSIFIER} is {classifier_size} bytes; limit is {MAX_ONNX_BYTES}"
         )
 
+    ort.disable_telemetry_events()
     sess_options = ort.SessionOptions()
+    sess_options.intra_op_num_threads = 1
+    sess_options.inter_op_num_threads = 1
+    sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     classifier_session = ort.InferenceSession(
         str(classifier_path), sess_options=sess_options, providers=["CPUExecutionProvider"]
     )
@@ -303,11 +313,10 @@ def main() -> None:
     onnx_train_raw = _isolation_raw_scores(anomaly_session, x_train)
     anomaly_low = float(np.min(onnx_train_raw))
     anomaly_high = float(np.max(onnx_train_raw))
-    onnx_test_raw = _isolation_raw_scores(anomaly_session, x_test)
-    anomaly_unit = anomaly_to_unit_interval(onnx_test_raw, anomaly_low, anomaly_high)
     onnx_lgbm = _lgbm_positive_proba(classifier_session, x_test)
-    risk = combine_risk(onnx_lgbm, anomaly_unit)
-    preds = (risk >= ALERT_THRESHOLD).astype(int)
+    verify_classifier_export(lgbm_probs, onnx_lgbm)
+    print(f"LightGBM/ONNX classifier parity verified for {len(x_test)} rows")
+    preds = service_alerts(onnx_lgbm).astype(int)
     fpr = _false_positive_rate(y_test, preds)
     recall = _recall(y_test, preds)
     print("ONNX FPR@0.65:", round(fpr, 5))
@@ -336,7 +345,7 @@ def main() -> None:
             raise SystemExit(
                 f"{row['id']} risk_score {row['risk_score']:.4f} < {HIGH_RISK_THRESHOLD}"
             )
-        if row["label"] == "benign" and row["risk_score"] >= ALERT_THRESHOLD:
+        if row["label"] == "benign" and service_alerts(row["risk_score"]):
             raise SystemExit(
                 f"{row['id']} benign fixture scored {row['risk_score']:.4f} "
                 f">= alert threshold {ALERT_THRESHOLD}"
@@ -355,6 +364,9 @@ def main() -> None:
         "latency": bench,
         "fixture_scores": fixture_scores,
         "training_source": source,
+        "metrics_scope": "development_holdout_only",
+        "risk_score_source": "lightgbm_positive_class_probability",
+        "export_parity_rows": len(x_test),
     }
     sidecar_path = args.output_dir / "tier1_model_sidecar.json"
     sidecar_path.write_text(json.dumps(sidecar, indent=2) + "\n", encoding="utf-8")

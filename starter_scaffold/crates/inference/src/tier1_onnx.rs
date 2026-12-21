@@ -6,7 +6,7 @@ use common::TIER1_FEATURE_COUNT;
 use ndarray::Array2;
 use ort::session::Session;
 use ort::value::TensorRef;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -115,6 +115,16 @@ fn default_anomaly_high() -> f32 {
     1.0
 }
 
+/// Tier 1's selected backend at load time. This does not mean protection is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier1BackendStatus {
+    OnnxLoaded,
+    HeuristicOnly,
+    FallbackModelMissing,
+    FallbackModelUnavailable,
+}
+
 enum Backend {
     Onnx {
         classifier: Session,
@@ -122,7 +132,7 @@ enum Backend {
         anomaly_low: f32,
         anomaly_high: f32,
     },
-    Fallback(HeuristicScorer),
+    Fallback(Tier1BackendStatus),
 }
 
 /// Production Tier 1 scorer. Loads `tier1_classifier.onnx` when present.
@@ -133,15 +143,27 @@ pub struct Tier1Scorer {
 impl fmt::Debug for Tier1Scorer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tier1Scorer")
-            .field("backend", &self.backend_name())
+            .field("backend", &self.backend_status())
             .finish()
     }
 }
 
 impl Tier1Scorer {
     pub fn fallback() -> Self {
+        Self::fallback_with_status(Tier1BackendStatus::HeuristicOnly)
+    }
+
+    fn fallback_with_status(status: Tier1BackendStatus) -> Self {
         Self {
-            backend: Backend::Fallback(HeuristicScorer),
+            backend: Backend::Fallback(status),
+        }
+    }
+
+    /// Status for a future service/UI response, without file paths or runtime error details.
+    pub fn backend_status(&self) -> Tier1BackendStatus {
+        match self.backend {
+            Backend::Onnx { .. } => Tier1BackendStatus::OnnxLoaded,
+            Backend::Fallback(status) => status,
         }
     }
 
@@ -190,15 +212,26 @@ impl Tier1Scorer {
 
     /// Select a classifier for the service, falling back to local heuristics.
     pub fn load_default() -> Self {
-        for candidate in default_model_candidates() {
-            if !candidate.exists() {
+        Self::load_from_candidates(default_model_candidates())
+    }
+
+    /// Try paths in order; report when fallback is due to absence or a load error.
+    pub fn load_from_candidates(candidates: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut unavailable = false;
+        for candidate in candidates {
+            if matches!(candidate.try_exists(), Ok(false)) {
                 continue;
             }
             if let Ok(scorer) = Self::from_classifier_path(&candidate) {
                 return scorer;
             }
+            unavailable = true;
         }
-        Self::fallback()
+        Self::fallback_with_status(if unavailable {
+            Tier1BackendStatus::FallbackModelUnavailable
+        } else {
+            Tier1BackendStatus::FallbackModelMissing
+        })
     }
 
     /// Isolation Forest anomaly score in 0..1 (higher = more anomalous).
@@ -235,7 +268,7 @@ impl RiskScorer for Tier1Scorer {
 
     fn score(&mut self, features: &[f32; TIER1_FEATURE_COUNT]) -> Result<f32, ScorerError> {
         match &mut self.backend {
-            Backend::Fallback(heuristic) => heuristic.score(features),
+            Backend::Fallback(_) => HeuristicScorer.score(features),
             Backend::Onnx { classifier, .. } => {
                 // Architecture contract: LightGBM ONNX is the Tier 1 risk_score.
                 // Isolation Forest remains available through `anomaly_score`.

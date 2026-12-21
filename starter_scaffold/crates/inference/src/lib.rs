@@ -4,6 +4,8 @@
 //! `schemas/tier1_feature_fixtures.json` so the 20-float vector cannot drift.
 //! Tier 2 stays unloaded until a Tier 1 alert and never leaves the machine.
 
+pub use tier1_onnx::Tier1BackendStatus;
+
 pub mod features;
 pub mod tier1_onnx;
 pub mod tier2_slm;
