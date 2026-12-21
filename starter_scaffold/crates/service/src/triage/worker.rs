@@ -246,4 +246,80 @@ mod tests {
         assert_eq!(out.len(), CAPACITY);
         assert_eq!(counts.calls.load(SeqCst), CAPACITY);
     }
+
+    #[tokio::test]
+    async fn constrained_prompt_uses_names_and_counts_without_private_fields() {
+        let mut engine = inference::Tier2Engine::new(inference::MockTier2Backend::default());
+        let mut item = candidate(41);
+        item.risk_score = 0.01;
+        item.triggered_rules.push("unsigned_user_writable_path");
+        item.seen_in_7day_baseline = true;
+        let p = &mut item.event.process;
+        p.image_path = r"C:\private-fixture\demo.exe".into();
+        p.command_line = Some("private-fixture-args".into());
+        p.signer_name = Some("private-fixture-signer".into());
+        p.lineage.insert(0, "parent.exe".into());
+        item.event.network_detail = Some(common::NetworkDetail {
+            remote_ip: Some("192.0.2.55".into()),
+            remote_port: Some(42424),
+            protocol: None,
+            dns_domain: Some("private-fixture.invalid".into()),
+        });
+        item.event.metrics_window_60s = Some(common::WindowMetrics60s {
+            files_modified_count: 17,
+            unique_external_ips: 2,
+            ..Default::default()
+        });
+        assert!(engine.evaluate(item).await.is_some());
+        let prompt = engine.backend().last_prompt.as_ref().unwrap();
+        for expected in [
+            "parent.exe / demo.exe",
+            "Files Modified: 17",
+            "Unique External IPs: 2",
+            "unsigned_user_writable_path",
+            "7-Day User Baseline: true",
+            "Tier 1 Risk Score: 0.0100",
+        ] {
+            assert!(prompt.contains(expected));
+        }
+        for secret in ["private-fixture", "192.0.2.55", "42424"] {
+            assert!(!prompt.contains(secret));
+        }
+        let mut item = candidate(42);
+        item.event
+            .process
+            .lineage
+            .insert(0, r"C:\private-fixture\parent.exe".into());
+        assert!(engine.evaluate(item).await.is_some());
+        let prompt = engine.backend().last_prompt.as_ref().unwrap();
+        assert!(prompt.contains("Process Lineage: demo.exe"));
+        assert!(!prompt.contains("private-fixture"));
+    }
+
+    #[tokio::test]
+    async fn constrained_engine_gates_before_loading_and_rejects_unsafe_summaries() {
+        let mut engine = inference::Tier2Engine::new(inference::MockTier2Backend::default());
+        let mut low = candidate(1);
+        low.risk_score = 0.1;
+        let mut fast = candidate(2);
+        fast.triggered_rules.push("ransomware_fast_path");
+        let mut invalid = candidate(3);
+        invalid.risk_score = f32::NAN;
+        let mut orphan = candidate(4);
+        orphan.alert_ids.clear();
+        for item in [low, fast, invalid, orphan] {
+            assert!(engine.evaluate(item).await.is_none());
+        }
+        assert_eq!(engine.backend().load_count, 0);
+        engine.backend_mut().set_response("invalid");
+        assert!(engine.evaluate(candidate(5)).await.is_none());
+        for summary in ["  ", "first\nsecond", "direction\u{202e}change"] {
+            let mut response: serde_json::Value =
+                serde_json::from_str(&inference::tier2_slm::valid_malicious_verdict_json())
+                    .unwrap();
+            response["plain_english_summary"] = summary.into();
+            engine.backend_mut().set_response(response.to_string());
+            assert!(engine.evaluate(candidate(6)).await.is_none());
+        }
+    }
 }

@@ -653,7 +653,7 @@ pub fn build_tier2_prompt(request: &Tier2Request) -> String {
     let user = format!(
         "Analyze the following flagged Windows endpoint event.\n\
 \n\
-Tier 1 ONNX Risk Score: {risk:.4}\n\
+Tier 1 Risk Score: {risk:.4}\n\
 Triggered Heuristic Rules: {rules}\n\
 \n\
 {open}\n\
