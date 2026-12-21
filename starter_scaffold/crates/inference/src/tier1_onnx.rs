@@ -10,7 +10,7 @@ use serde::Deserialize;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::OnceLock;
 
 /// Alert threshold used by the architecture (`risk_score >= 0.65`).
 pub const ALERT_THRESHOLD: f32 = 0.65;
@@ -152,44 +152,49 @@ impl Tier1Scorer {
         }
     }
 
+    /// Explicit diagnostics load. Keep the optional Isolation Forest out of
+    /// the always-on service, which only uses the classifier probability.
     pub fn from_model_path(path: impl AsRef<Path>) -> Result<Self, ScorerError> {
-        ensure_runtime()?;
         let path = path.as_ref();
-        let classifier = Session::builder()
-            .map_err(|err| ScorerError::ModelLoad(err.to_string()))?
-            .commit_from_file(path)
-            .map_err(|err| ScorerError::ModelLoad(format!("{}: {err}", path.display())))?;
-
-        validate_classifier(&classifier.inputs, &classifier.outputs)?;
-
-        let anomaly_path = sibling_anomaly_path(path);
-        let sidecar_path = sibling_sidecar_path(path);
-        let (anomaly_low, anomaly_high) = load_sidecar(&sidecar_path);
-        let anomaly = if anomaly_path.exists() {
-            Session::builder()
-                .ok()
-                .and_then(|builder| builder.commit_from_file(&anomaly_path).ok())
-        } else {
-            None
-        };
-
-        Ok(Self {
-            backend: Backend::Onnx {
-                classifier,
+        let mut scorer = Self::from_classifier_path(path)?;
+        let diagnostic = sibling_anomaly_path(path);
+        if diagnostic.is_file() {
+            if let Backend::Onnx {
                 anomaly,
                 anomaly_low,
                 anomaly_high,
+                ..
+            } = &mut scorer.backend
+            {
+                *anomaly = cpu_session(&diagnostic).ok();
+                (*anomaly_low, *anomaly_high) = load_sidecar(&sibling_sidecar_path(path));
+            }
+        }
+        Ok(scorer)
+    }
+
+    /// Load only the risk classifier. Never inspect sibling files here.
+    pub fn from_classifier_path(path: impl AsRef<Path>) -> Result<Self, ScorerError> {
+        ensure_runtime()?;
+        let classifier = cpu_session(path.as_ref())?;
+        validate_classifier(&classifier.inputs, &classifier.outputs)?;
+        Ok(Self {
+            backend: Backend::Onnx {
+                classifier,
+                anomaly: None,
+                anomaly_low: 0.0,
+                anomaly_high: 1.0,
             },
         })
     }
 
-    /// Load the default model if it exists; otherwise use the heuristic fallback.
+    /// Select a classifier for the service, falling back to local heuristics.
     pub fn load_default() -> Self {
         for candidate in default_model_candidates() {
             if !candidate.exists() {
                 continue;
             }
-            if let Ok(scorer) = Self::from_model_path(&candidate) {
+            if let Ok(scorer) = Self::from_classifier_path(&candidate) {
                 return scorer;
             }
         }
@@ -421,17 +426,39 @@ pub fn runtime_library_path() -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
+// Single-row tree inference does not need a pool per CPU core.
+fn cpu_session(path: &Path) -> Result<Session, ScorerError> {
+    Session::builder()
+        .and_then(|builder| builder.with_parallel_execution(false))
+        .and_then(|builder| builder.with_intra_threads(1))
+        .and_then(|builder| builder.with_inter_threads(1))
+        .and_then(|builder| builder.commit_from_file(path))
+        .map_err(|err| ScorerError::ModelLoad(format!("{}: {err}", path.display())))
+}
+
 fn ensure_runtime() -> Result<(), ScorerError> {
-    static INIT: Once = Once::new();
+    static INIT: OnceLock<bool> = OnceLock::new();
     let Some(path) = runtime_library_path() else {
         return Err(ScorerError::ModelLoad(
             "ONNX Runtime library not found; set ORT_DYLIB_PATH to libonnxruntime.so / onnxruntime.dll"
                 .into(),
         ));
     };
-    INIT.call_once(|| {
-        let _ = ort::init_from(path.to_string_lossy().as_ref()).commit();
+    // A pre-existing environment cannot be assumed to have disabled telemetry.
+    // Cache the policy result so subsequent sessions reuse our own environment.
+    let configured = INIT.get_or_init(|| {
+        matches!(
+            ort::init_from(path.to_string_lossy().as_ref())
+                .with_telemetry(false)
+                .commit(),
+            Ok(true)
+        )
     });
+    if !configured {
+        return Err(ScorerError::ModelLoad(
+            "offline ONNX initialization unavailable".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -593,7 +620,11 @@ mod tests {
             return;
         }
 
-        let mut scorer = Tier1Scorer::from_model_path(&model_path).expect("load ONNX model");
+        let mut scorer = Tier1Scorer::from_classifier_path(&model_path).expect("load ONNX model");
+        assert_eq!(
+            scorer.anomaly_score(&[0.0; TIER1_FEATURE_COUNT]).unwrap(),
+            None
+        );
         assert_eq!(scorer.backend_name(), "onnx");
         assert_eq!(scorer.score_source(), common::ipc::ScoreSource::Onnx);
 

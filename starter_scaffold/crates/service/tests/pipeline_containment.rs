@@ -316,7 +316,7 @@ fn onnx_score_survives_restart_on_heuristic_backend() {
         std::path::Path::new(&library).is_file(),
         "expected local ONNX Runtime library"
     );
-    let scorer = inference::Tier1Scorer::from_model_path(std::path::Path::new(&model))
+    let scorer = inference::Tier1Scorer::from_classifier_path(std::path::Path::new(&model))
         .expect("load the local Tier 1 classifier");
     verify_recorded_score(scorer, common::ipc::ScoreSource::Onnx);
 }
