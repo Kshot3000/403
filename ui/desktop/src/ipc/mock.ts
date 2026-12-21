@@ -196,7 +196,7 @@ function trayFrom(
       protection_label: "At Risk",
     };
   }
-  return { tray_state: "protected" as const, protection_label: "Protected" };
+  return { tray_state: "awaiting_score" as const, protection_label: "Waiting for first score" };
 }
 
 export class MockBridge {

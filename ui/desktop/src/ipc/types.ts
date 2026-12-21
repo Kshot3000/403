@@ -1,6 +1,9 @@
 export type TrayState =
   | "disconnected"
-  | "protected"
+  | "scoring_unavailable"
+  | "awaiting_score"
+  | "score_failed"
+  | "score_succeeded"
   | "triage_active"
   | "action_required";
 

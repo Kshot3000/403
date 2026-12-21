@@ -9,12 +9,15 @@ pub const ACTIVE_RAM_BUDGET_MB: u32 = 80;
 /// Minimized-to-tray budget from the master spec.
 pub const TRAY_RAM_BUDGET_MB: u32 = 15;
 
-/// Tray icon / tooltip state. Green / amber / red match the handoff spec.
+/// Report observed activity only. Neither connectivity nor scoring proves protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrayState {
     Disconnected,
-    Protected,
+    ScoringUnavailable,
+    AwaitingScore,
+    ScoreFailed,
+    ScoreSucceeded,
     TriageActive,
     ActionRequired,
 }
@@ -23,7 +26,10 @@ impl TrayState {
     pub fn tooltip(self) -> &'static str {
         match self {
             Self::Disconnected => "403 — Not connected",
-            Self::Protected => "403 — Protected",
+            Self::ScoringUnavailable => "403 — Scoring status unavailable",
+            Self::AwaitingScore => "403 — Waiting for first score",
+            Self::ScoreFailed => "403 — Last score failed (log-only fallback)",
+            Self::ScoreSucceeded => "403 — Last score succeeded",
             Self::TriageActive => "403 — Triage active",
             Self::ActionRequired => "403 — Action required",
         }
@@ -32,7 +38,10 @@ impl TrayState {
     pub fn protection_label(self) -> &'static str {
         match self {
             Self::Disconnected => "Not connected",
-            Self::Protected => "Protected",
+            Self::ScoringUnavailable => "Scoring status unavailable",
+            Self::AwaitingScore => "Waiting for first score",
+            Self::ScoreFailed => "Last score failed",
+            Self::ScoreSucceeded => "Last score succeeded",
             Self::TriageActive => "At Risk",
             Self::ActionRequired => "Action Required",
         }
@@ -84,7 +93,7 @@ pub fn derive_tray_state(
     if triage {
         return TrayState::TriageActive;
     }
-    TrayState::Protected
+    TrayState::ScoringUnavailable
 }
 
 #[cfg(test)]
@@ -112,7 +121,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_connected_feed_is_protected() {
-        assert_eq!(derive_tray_state(true, &[], &[]), TrayState::Protected);
+    fn empty_feed_alone_cannot_confirm_scoring() {
+        assert_eq!(
+            derive_tray_state(true, &[], &[]),
+            TrayState::ScoringUnavailable
+        );
     }
 }
