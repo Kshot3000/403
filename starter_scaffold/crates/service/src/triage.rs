@@ -1,8 +1,9 @@
-//! Optional in-process handoff. No prompt building, inference or action authority.
+//! Optional advisory handoff. The service never delegates containment to a model.
 use crate::pipeline::PipelineOutcome;
 use common::{ProcessInfo, TelemetryEvent};
 use tokio::sync::mpsc;
 
+mod constrained;
 pub mod worker;
 
 const CAPACITY: usize = 4;

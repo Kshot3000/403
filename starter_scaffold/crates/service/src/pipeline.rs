@@ -944,21 +944,17 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn review_is_ephemeral_and_scoped_to_the_original_alert() {
-        use crate::triage::{worker::LocalModel, TriageCandidate};
-        use common::{IpcRequest, IpcResponse, Tier2TriageVerdict};
-        struct Synthetic;
-        impl LocalModel for Synthetic {
-            async fn evaluate(&mut self, _: TriageCandidate) -> Option<Tier2TriageVerdict> {
-                Some(Tier2TriageVerdict {
-                    verdict: common::VerdictLevel::Suspicious,
-                    confidence: 0.8,
-                    mitre_tactic: common::MitreTactic::Execution,
-                    recommended_action: ContainmentAction::QuarantineFile,
-                    plain_english_summary: "Synthetic explanation".into(),
-                    key_indicators: vec!["private indicator".into()],
-                })
-            }
-        }
+        use common::{IpcRequest, IpcResponse};
+        use inference::{MockTier2Backend, Tier2Engine};
+        let response = serde_json::json!({
+            "verdict": "suspicious",
+            "confidence": 0.8,
+            "mitre_tactic": "execution",
+            "recommended_action": "quarantine_file",
+            "plain_english_summary": "Synthetic explanation",
+            "key_indicators": ["private indicator"]
+        })
+        .to_string();
         fn list(runtime: &mut ServiceRuntime) -> Vec<common::AlertRecord> {
             let response = crate::handle_request(runtime, IpcRequest::ListAlerts { limit: 50 });
             let mut frame = Vec::new();
@@ -974,7 +970,10 @@ mod tests {
         }
         let vault = temp_vault();
         let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
-        let task = runtime.triage.review_worker(|| Synthetic).unwrap();
+        let task = runtime
+            .triage
+            .review_worker(move || Tier2Engine::new(MockTier2Backend::new(response.clone())))
+            .unwrap();
         let handle = tokio::spawn(task);
         let event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
         let obs = || observation(0, 0.0, event.timestamp_utc);
