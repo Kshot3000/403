@@ -31,6 +31,31 @@ pub enum DesktopRequest {
 }
 
 impl DesktopRequest {
+    /// Only reads may be replayed. Keep this exhaustive as the protocol grows.
+    pub(crate) fn rollback_target(&self) -> Option<(&str, Option<ContainmentAction>)> {
+        match self {
+            Self::RollbackContainment { action_id } => Some((action_id, None)),
+            Self::ResumeProcess { action_id } => {
+                Some((action_id, Some(ContainmentAction::SuspendProcessTree)))
+            }
+            Self::RemoveFirewallRule { action_id } => {
+                Some((action_id, Some(ContainmentAction::BlockOutboundIp)))
+            }
+            Self::RestoreQuarantine { action_id } => {
+                Some((action_id, Some(ContainmentAction::QuarantineFile)))
+            }
+            Self::Ping
+            | Self::GetStatus
+            | Self::GetScoringHealth
+            | Self::GetAlertTree { .. }
+            | Self::ListAlerts { .. }
+            | Self::ListQuarantine
+            | Self::ListContainmentActions { .. }
+            | Self::ListIncidents { .. }
+            | Self::GetModelStatus => None,
+        }
+    }
+
     /// Convert a locked common request into the desktop envelope.
     pub fn from_common(request: IpcRequest) -> Self {
         match request {

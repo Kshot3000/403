@@ -104,6 +104,7 @@ export default function App() {
       setRollbackError(null);
     } catch (err) {
       if (err instanceof RollbackRejectedError) {
+        setNotice(null);
         setRollbackError(err.toIpcError());
         setError(null);
         return;
