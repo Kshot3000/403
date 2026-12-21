@@ -431,13 +431,7 @@ pub async fn run_event_loop_with_maintenance(
             }
         }
     }
-    // The IPC task may still hold the runtime after collector EOF or shutdown.
-    // End optional review before handing control back to service teardown.
-    runtime
-        .lock()
-        .map_err(|_| anyhow!("service runtime lock poisoned"))?
-        .triage
-        .stop_reviews();
+    stop_local_review(&runtime).await?;
     tracing::info!(
         events_processed = health.events_processed,
         ownership_rejected = health.ownership_rejected,
@@ -446,6 +440,19 @@ pub async fn run_event_loop_with_maintenance(
         "Telemetry loop stopped"
     );
     Ok(health)
+}
+
+// IPC can retain the runtime after collector EOF or a shutdown request.
+// Never wait under its lock or report a clean exit on a stalled teardown.
+async fn stop_local_review(runtime: &SharedRuntime) -> Result<()> {
+    let stopped = runtime
+        .lock()
+        .map_err(|_| anyhow!("service runtime lock poisoned"))?
+        .triage
+        .stop_and_wait();
+    tokio::time::timeout(Duration::from_secs(2), stopped)
+        .await
+        .context("local review did not stop within two seconds")
 }
 
 fn maintenance_ticker(period: Duration) -> tokio::time::Interval {
@@ -1073,6 +1080,45 @@ mod tests {
 
         let mut late = signal.subscribe();
         late.wait().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_review_times_out_without_holding_runtime_or_allowing_restart() {
+        let vault = std::env::temp_dir().join(format!("403-stall-{}", Uuid::new_v4().simple()));
+        let mut service = ServiceRuntime::open_in_memory(&vault).unwrap();
+        let factory = || inference::Tier2Engine::new(inference::MockTier2Backend::default());
+        // Hold the future without polling it to simulate a stalled executor.
+        let stalled = service.triage.review_worker(factory).unwrap();
+        let runtime = Arc::new(Mutex::new(service));
+        let shared = runtime.clone();
+        let shutdown = tokio::spawn(async move { stop_local_review(&shared).await });
+        tokio::task::yield_now().await;
+        assert!(!shutdown.is_finished());
+        {
+            let mut service = runtime.try_lock().expect("shutdown released runtime");
+            assert_eq!(service.triage.health().state, common::ipc::ReviewState::Off);
+            assert!(service.triage.review_worker(factory).is_none());
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let err = shutdown.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("local review did not stop"));
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .triage
+            .review_worker(factory)
+            .is_none());
+        drop(stalled);
+        stop_local_review(&runtime).await.unwrap();
+        let next = runtime
+            .lock()
+            .unwrap()
+            .triage
+            .review_worker(factory)
+            .unwrap();
+        drop(next);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(vault);
     }
 
     #[tokio::test]

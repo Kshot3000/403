@@ -381,12 +381,14 @@ mod tests {
         assert_eq!(queue.health().state, ReviewState::Reviewing);
         assert_eq!(queue.health().queued, 1);
         let before = Instant::now();
-        queue.stop_reviews();
-        queue.stop_reviews();
+        let stopped = queue.stop_and_wait();
+        let duplicate = queue.stop_and_wait();
         assert!(queue.reviews.is_none() && queue.sender.is_none());
         assert_eq!(queue.health().state, ReviewState::Off);
         assert!(queue.health().outcomes.is_none());
         assert!(queue.review_worker(|| Fake(Arc::default())).is_none());
+        stopped.await;
+        assert_eq!(counts.drops.load(SeqCst), 1);
         let stats = running.await.unwrap();
         assert_eq!(Instant::now(), before);
         assert_eq!(stats.published, 1);
@@ -394,6 +396,8 @@ mod tests {
         assert_eq!(counts.calls.load(SeqCst), 2);
         assert_eq!(counts.drops.load(SeqCst), 1);
         let next = queue.review_worker(|| Fake(Arc::default())).unwrap();
+        // The old waiter must never follow a replacement subscription.
+        tokio::time::timeout(BUDGET, duplicate).await.unwrap();
         assert_eq!(queue.health().queued, 0);
         assert_eq!(queue.health().outcomes, Some(WorkerStats::default()));
         queue.stop_reviews();

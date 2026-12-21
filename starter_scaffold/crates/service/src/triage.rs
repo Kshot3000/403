@@ -3,7 +3,7 @@ use crate::pipeline::PipelineOutcome;
 use common::ipc::{ReviewHealth, ReviewState};
 use common::{ProcessInfo, TelemetryEvent};
 use std::sync::{atomic::Ordering, Arc};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 mod constrained;
 pub mod worker;
@@ -24,9 +24,9 @@ pub struct TriageCandidate {
 #[derive(Default)]
 pub struct TriageQueue {
     sender: Option<mpsc::Sender<TriageCandidate>>,
-    // Keep the previous input channel only as a restart barrier. Closing the
-    // output cancels evaluation, but the task may not have run again yet.
-    retiring: Option<mpsc::Sender<TriageCandidate>>,
+    // The worker owns the only receiver until its evaluation resources drop.
+    // Input channel closure alone cannot confirm that teardown is complete.
+    lifetime: Option<watch::Sender<()>>,
     dropped: u64,
     progress: Option<Arc<worker::Progress>>,
     reviews: Option<mpsc::Receiver<worker::Advisory>>,
@@ -36,12 +36,12 @@ pub struct TriageQueue {
 impl TriageQueue {
     /// One consumer at a time. No channel or telemetry copies until subscribed.
     pub fn subscribe(&mut self) -> Option<mpsc::Receiver<TriageCandidate>> {
-        if self.retiring.as_ref().is_some_and(|tx| !tx.is_closed())
+        if self.lifetime.as_ref().is_some_and(|tx| !tx.is_closed())
             || self.sender.as_ref().is_some_and(|tx| !tx.is_closed())
         {
             return None;
         }
-        self.retiring = None;
+        self.lifetime = None;
         let (tx, rx) = mpsc::channel(CAPACITY);
         self.progress = None;
         self.reviews = None;
@@ -61,7 +61,16 @@ impl TriageQueue {
         let (task, reviews) = worker::observed_worker(progress.clone(), input, create);
         self.progress = Some(progress);
         self.reviews = Some(reviews);
-        Some(task)
+        let (lifetime, guard) = watch::channel(());
+        self.lifetime = Some(lifetime);
+        // Tuple fields drop in order, including cancellation before first poll.
+        let session = (task, guard);
+        Some(async move {
+            let (task, guard) = session;
+            let stats = task.await;
+            drop(guard);
+            stats
+        })
     }
 
     /// Withdraw a review_worker subscription without waiting under the runtime lock.
@@ -72,10 +81,26 @@ impl TriageQueue {
         if self.reviews.is_none() {
             return;
         }
-        self.retiring = self.sender.take();
+        // Wake the biased cancellation branch before closing input, so a
+        // concurrent worker does not drain queued candidates on sender EOF.
+        self.reviews = None;
+        self.sender = None;
         self.progress = None;
         self.recent.clear();
-        self.reviews = None;
+    }
+
+    /// Request cancellation synchronously. The returned waiter owns no runtime
+    /// lock and tracks only the subscription being stopped, even after restart.
+    pub(crate) fn stop_and_wait(
+        &mut self,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.stop_reviews();
+        let lifetime = self.lifetime.clone();
+        async move {
+            if let Some(lifetime) = lifetime {
+                lifetime.closed().await;
+            }
+        }
     }
 
     /// Attach only to the original SQLite rows. A PID or replayed event UUID
