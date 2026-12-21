@@ -125,25 +125,25 @@ fn atomic_restore_happy_path_leaves_no_temp_files() {
 #[cfg(unix)]
 #[test]
 fn restore_error_cleans_temp_and_keeps_vault_artifact() {
-    use std::os::unix::fs::PermissionsExt;
-
     let root = temp_root("403-vault-restore-fail");
     let mut vault = QuarantineVault::open(&root).unwrap();
     let source = temp_root("403-restore-fail-src").with_extension("bin");
     fs::write(&source, b"cleanup-bytes").unwrap();
     let manifest = vault.quarantine_file("incident-cleanup", &source).unwrap();
 
-    let parent = temp_root("403-restore-ro");
+    // Root-proof unwritable destination (issue #50): the destination's parent
+    // component is a regular file, so resolving/creating it fails with an Io
+    // error for every user — a chmod 0o555 directory does not stop euid 0,
+    // which bypasses directory write-permission checks.
+    let parent = temp_root("403-restore-blocked");
     fs::create_dir_all(&parent).unwrap();
-    let dest = parent.join("out.bin");
+    let blocker = parent.join("blocker");
+    fs::write(&blocker, b"not a directory").unwrap();
+    let dest = blocker.join("out.bin");
     let manifest_path = root.join(format!("{}.json", manifest.vault_id));
     let raw = fs::read_to_string(&manifest_path).unwrap();
     let rewritten = raw.replace(&manifest.original_path, &dest.to_string_lossy());
     fs::write(&manifest_path, rewritten).unwrap();
-
-    let mut perms = fs::metadata(&parent).unwrap().permissions();
-    perms.set_mode(0o555);
-    fs::set_permissions(&parent, perms).unwrap();
 
     let err = vault.restore(&manifest.vault_id, true).unwrap_err();
     assert!(matches!(err, ContainmentError::Io(_)));
@@ -152,9 +152,6 @@ fn restore_error_cleans_temp_and_keeps_vault_artifact() {
     assert!(root.join(format!("{}.bin", manifest.vault_id)).exists());
     assert!(!vault.load_manifest(&manifest.vault_id).unwrap().restored);
 
-    let mut restore_perms = fs::metadata(&parent).unwrap().permissions();
-    restore_perms.set_mode(0o755);
-    fs::set_permissions(&parent, restore_perms).unwrap();
     let _ = fs::remove_dir_all(parent);
     let _ = fs::remove_dir_all(root);
 }
