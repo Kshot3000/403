@@ -162,12 +162,18 @@ fn review_status_is_optional_on_legacy_services_and_preserves_live_counts() {
     let DesktopResponse::Status {
         review_health: Some(health),
         ..
-    } = decode(wire)
+    } = decode(wire.clone())
     else {
         panic!("expected service review counts");
     };
     assert_eq!(health.state, common::ipc::ReviewState::Reviewing);
     assert_eq!((health.queued, health.admission_drops), (2, 1));
+    assert!(health.outcomes.is_none());
+    wire["review_health"]["outcomes"] = serde_json::json!({
+        "published":3,"expired":2,"unavailable":1,"rejected":0,"backpressure":4
+    });
+    let mapped = serde_json::to_value(decode(wire.clone())).unwrap();
+    assert_eq!(mapped["review_health"], wire["review_health"]);
 }
 
 #[test]

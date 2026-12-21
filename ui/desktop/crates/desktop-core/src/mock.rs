@@ -243,6 +243,7 @@ impl MockService {
                     state: common::ipc::ReviewState::Off,
                     queued: 0,
                     admission_drops: 0,
+                    outcomes: None,
                 }),
             },
             DesktopRequest::ListAlerts { limit } => DesktopResponse::Alerts {

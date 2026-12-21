@@ -1,3 +1,4 @@
+import { ReviewOutcomes } from "./ReviewOutcomes";
 import { AlertTreeView } from "./AlertTreeView";
 import { reviewSummary, scoringSummary } from "./state/scoring";
 import { useEffect, useState } from "react";
@@ -210,6 +211,7 @@ function Dashboard({
         <p className={snapshot.review_health?.state === "stopped" ? "banner" : "meta"}>
           {reviewSummary(snapshot)}
         </p>
+        <ReviewOutcomes snapshot={snapshot} />
       </section>
       <section className="panel">
         <h2>Live shield</h2>

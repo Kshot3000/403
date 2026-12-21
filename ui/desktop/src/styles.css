@@ -220,3 +220,12 @@ button.ghost {
 }
 .alert-tree bdi { font-family: Consolas, monospace; }
 .alert-tree > ul > li > bdi { color: var(--focus); }
+
+.review-outcomes { border-top: 1px solid var(--line); padding-top: 12px; }
+.review-outcomes summary { color: var(--text); cursor: pointer; font-weight: 600; }
+.review-outcomes summary::marker { color: var(--accent); }
+.review-outcomes summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.review-outcomes dl { display: grid; gap: 8px; }
+.review-outcomes dl div { display: flex; justify-content: space-between; gap: 16px; }
+.review-outcomes dt { color: var(--muted); }
+.review-outcomes dd { margin: 0; font-variant-numeric: tabular-nums; }
