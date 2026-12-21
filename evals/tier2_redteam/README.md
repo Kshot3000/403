@@ -17,6 +17,23 @@ cd starter_scaffold && cargo test -p inference
 Those commands validate fixture shape, sanitizer boundaries, verdict rejection, lazy-load
 gating, and the 180-second idle-unload state machine with a mock backend.
 
+## Check the grammar without a model
+
+With a locally built llama.cpp test validator, run this from the repository root.
+
+```bash
+python3 evals/tier2_redteam/check_grammar.py /path/to/test-gbnf-validator
+```
+
+The check runs 100 synthetic verdicts, one maximum-length verdict and 12 invalid
+cases. It checks the validator's output because rejected inputs can also exit
+successfully. It does not measure model accuracy or generation latency.
+
+The Rust CLI adapter passes the compiled-in grammar via `--grammar`. Rebuild
+after changing the grammar. Remove the old `grammar_path` field from explicit
+`Tier2ModelConfig` initializers. The standalone server example below still
+reads the same file from the checkout.
+
 ## Live local model run (Windows 10/11 or a Linux box with llama.cpp)
 
 1. Build or install `llama.cpp` locally. Do not download a model from this script.

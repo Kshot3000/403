@@ -1,40 +1,30 @@
-# GBNF Grammar for llama.cpp to strictly enforce Tier2TriageVerdict JSON
-# Pass via: --grammar-file schemas/tier2_verdict.gbnf
-
-root ::= "{" ws
+# Fixed-order JSON subset of Tier2TriageVerdict. Keep the sequence grouped
+# so that newlines do not terminate the root production.
+root ::= (
+  "{" ws
   "\"verdict\":" ws verdict "," ws
   "\"confidence\":" ws confidence "," ws
   "\"mitre_tactic\":" ws mitre-tactic "," ws
   "\"recommended_action\":" ws action "," ws
-  "\"plain_english_summary\":" ws short-string "," ws
-  "\"key_indicators\":" ws indicator-list ws
-"}"
+  "\"plain_english_summary\":" ws summary "," ws
+  "\"key_indicators\":" ws indicator-list ws "}"
+)
 
 verdict ::= "\"benign\"" | "\"suspicious\"" | "\"malicious\""
+confidence ::= "0." [0-9] [0-9]? | "1.0"
+mitre-tactic ::= (
+  "\"none\"" | "\"execution\"" | "\"persistence\"" |
+  "\"privilege_escalation\"" | "\"defense_evasion\"" |
+  "\"credential_access\"" | "\"discovery\"" |
+  "\"command_and_control\"" | "\"exfiltration\"" | "\"impact_ransomware\""
+)
+action ::= (
+  "\"log_only\"" | "\"prompt_user\"" | "\"suspend_process_tree\"" |
+  "\"block_outbound_ip\"" | "\"quarantine_file\""
+)
 
-confidence ::= ("0." [0-9] [0-9]?) | "1.0"
-
-mitre-tactic ::=
-  "\"none\"" |
-  "\"execution\"" |
-  "\"persistence\"" |
-  "\"privilege_escalation\"" |
-  "\"defense_evasion\"" |
-  "\"credential_access\"" |
-  "\"discovery\"" |
-  "\"command_and_control\"" |
-  "\"exfiltration\"" |
-  "\"impact_ransomware\""
-
-action ::=
-  "\"log_only\"" |
-  "\"prompt_user\"" |
-  "\"suspend_process_tree\"" |
-  "\"block_outbound_ip\"" |
-  "\"quarantine_file\""
-
-indicator-list ::= "[" ws short-string ("," ws short-string){0,3} ws "]"
-
-short-string ::= "\"" char{1,240} "\""
-char ::= [^"\\\n\r] | "\\" (["\\/bfnrt])
-ws ::= [ \t\n]*
+indicator-list ::= "[" ws indicator ("," ws indicator){0,3} ws "]"
+summary ::= "\"" char{1,280} "\""
+indicator ::= "\"" char{1,120} "\""
+char ::= [^"\\\x00-\x1F\x7F-\x9F\u061C\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF] | "\\" ["\\/]
+ws ::= " "?

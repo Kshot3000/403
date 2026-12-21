@@ -120,7 +120,6 @@ impl HardwareBackend {
 pub struct Tier2ModelConfig {
     pub llama_binary: PathBuf,
     pub model_path: PathBuf,
-    pub grammar_path: PathBuf,
     pub backend: HardwareBackend,
     pub n_ctx: u32,
     pub n_predict: u32,
@@ -133,7 +132,6 @@ impl Default for Tier2ModelConfig {
         Self {
             llama_binary: PathBuf::from("llama-cli"),
             model_path: PathBuf::from("models/Llama-3.2-3B-Instruct-Q4_K_M.gguf"),
-            grammar_path: default_grammar_path(),
             backend: detect_hardware_backend(),
             n_ctx: 4096,
             n_predict: 256,
@@ -375,7 +373,6 @@ impl LlamaCppSidecar {
     pub fn new(config: Tier2ModelConfig) -> Result<Self, Tier2Error> {
         reject_remote_path(&config.llama_binary)?;
         reject_remote_path(&config.model_path)?;
-        reject_remote_path(&config.grammar_path)?;
         Ok(Self {
             config,
             loaded: false,
@@ -447,23 +444,16 @@ impl Tier2Backend for LlamaCppSidecar {
         }
         reject_remote_path(&self.config.llama_binary)?;
         reject_remote_path(&self.config.model_path)?;
-        reject_remote_path(&self.config.grammar_path)?;
         if !self.config.model_path.is_file() {
             return Err(Tier2Error::Backend(format!(
                 "local GGUF model not found: {}",
                 self.config.model_path.display()
             )));
         }
-        if !self.config.grammar_path.is_file() {
-            return Err(Tier2Error::Backend(format!(
-                "local GBNF grammar not found: {}",
-                self.config.grammar_path.display()
-            )));
-        }
         self.loaded = true;
         tracing::info!(
             backend = self.config.backend.as_str(),
-            "Tier 2 llama.cpp sidecar loaded from local files"
+            "Tier 2 model file located, using embedded grammar"
         );
         Ok(())
     }
@@ -726,14 +716,15 @@ pub fn build_llama_cpp_args(
 ) -> Result<Vec<String>, Tier2Error> {
     reject_remote_path(&config.llama_binary)?;
     reject_remote_path(&config.model_path)?;
-    reject_remote_path(&config.grammar_path)?;
     reject_remote_path(prompt_file)?;
 
     Ok(vec![
         "-m".to_string(),
         config.model_path.display().to_string(),
-        "--grammar-file".to_string(),
-        config.grammar_path.display().to_string(),
+        // Use the same reviewed grammar in installed builds and tests. Pass it
+        // as one argument without a shell or a mutable source-tree dependency.
+        "--grammar".to_string(),
+        VERDICT_GBNF.to_owned(),
         "-f".to_string(),
         prompt_file.display().to_string(),
         "-n".to_string(),
@@ -802,10 +793,6 @@ fn verdict_validator() -> &'static jsonschema::Validator {
             .build(&schema)
             .expect("compile embedded verdict schema")
     })
-}
-
-fn default_grammar_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../schemas/tier2_verdict.gbnf")
 }
 
 fn reject_remote_path(path: &Path) -> Result<(), Tier2Error> {
@@ -1052,7 +1039,21 @@ mod tests {
         ] {
             assert!(VERDICT_GBNF.contains(tactic), "GBNF missing {tactic}");
         }
-        assert!(VERDICT_GBNF.contains("--grammar-file") || VERDICT_GBNF.contains("root ::="));
+        assert!(VERDICT_GBNF.contains("root ::= ("));
+        for (rule, field) in [
+            ("summary", &schema["properties"]["plain_english_summary"]),
+            (
+                "indicator",
+                &schema["properties"]["key_indicators"]["items"],
+            ),
+        ] {
+            let limit = field["maxLength"].as_u64().unwrap();
+            let line = VERDICT_GBNF
+                .lines()
+                .find(|s| s.starts_with(&format!("{rule} ::= ")))
+                .unwrap();
+            assert!(line.contains(&format!("char{{1,{limit}}}")));
+        }
     }
 
     #[test]
@@ -1069,7 +1070,6 @@ mod tests {
         let config = Tier2ModelConfig {
             llama_binary: PathBuf::from("/opt/llama/llama-cli"),
             model_path: PathBuf::from("/var/lib/403/models/Llama-3.2-3B-Instruct-Q4_K_M.gguf"),
-            grammar_path: PathBuf::from("/var/lib/403/schemas/tier2_verdict.gbnf"),
             backend: HardwareBackend::Avx2Cpu,
             n_ctx: 4096,
             n_predict: 256,
@@ -1077,8 +1077,10 @@ mod tests {
             infer_timeout: Duration::from_secs(5),
         };
         let args = build_llama_cpp_args(&config, Path::new("/tmp/prompt.txt")).unwrap();
-        assert!(args.windows(2).any(|w| w[0] == "--grammar-file"));
-        assert!(args.iter().any(|a| a.ends_with("tier2_verdict.gbnf")));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--grammar" && w[1] == VERDICT_GBNF));
+        assert!(!args.iter().any(|a| a == "--grammar-file"));
         assert!(args.windows(2).any(|w| w[0] == "-ngl" && w[1] == "0"));
         assert!(!args.iter().any(|a| a.contains("://")));
 
@@ -1208,7 +1210,6 @@ mod tests {
         let config = Tier2ModelConfig {
             llama_binary: PathBuf::from("/usr/bin/llama-cli"),
             model_path: PathBuf::from("/tmp/403-missing-tier2-model.gguf"),
-            grammar_path: default_grammar_path(),
             backend: HardwareBackend::Avx2Cpu,
             n_ctx: 512,
             n_predict: 32,
