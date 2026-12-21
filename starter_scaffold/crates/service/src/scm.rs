@@ -431,6 +431,7 @@ pub async fn run_event_loop_with_maintenance(
             }
         }
     }
+    stop_local_review(&runtime).await?;
     tracing::info!(
         events_processed = health.events_processed,
         ownership_rejected = health.ownership_rejected,
@@ -439,6 +440,19 @@ pub async fn run_event_loop_with_maintenance(
         "Telemetry loop stopped"
     );
     Ok(health)
+}
+
+// IPC can retain the runtime after collector EOF or a shutdown request.
+// Never wait under its lock or report a clean exit on a stalled teardown.
+async fn stop_local_review(runtime: &SharedRuntime) -> Result<()> {
+    let stopped = runtime
+        .lock()
+        .map_err(|_| anyhow!("service runtime lock poisoned"))?
+        .triage
+        .stop_and_wait();
+    tokio::time::timeout(Duration::from_secs(2), stopped)
+        .await
+        .context("local review did not stop within two seconds")
 }
 
 fn maintenance_ticker(period: Duration) -> tokio::time::Interval {
@@ -1068,8 +1082,56 @@ mod tests {
         late.wait().await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stalled_review_times_out_without_holding_runtime_or_allowing_restart() {
+        let vault = std::env::temp_dir().join(format!("403-stall-{}", Uuid::new_v4().simple()));
+        let mut service = ServiceRuntime::open_in_memory(&vault).unwrap();
+        let factory = || inference::Tier2Engine::new(inference::MockTier2Backend::default());
+        // Hold the future without polling it to simulate a stalled executor.
+        let stalled = service.triage.review_worker(factory).unwrap();
+        let runtime = Arc::new(Mutex::new(service));
+        let shared = runtime.clone();
+        let shutdown = tokio::spawn(async move { stop_local_review(&shared).await });
+        tokio::task::yield_now().await;
+        assert!(!shutdown.is_finished());
+        {
+            let mut service = runtime.try_lock().expect("shutdown released runtime");
+            assert_eq!(service.triage.health().state, common::ipc::ReviewState::Off);
+            assert!(service.triage.review_worker(factory).is_none());
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let err = shutdown.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("local review did not stop"));
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .triage
+            .review_worker(factory)
+            .is_none());
+        drop(stalled);
+        stop_local_review(&runtime).await.unwrap();
+        let next = runtime
+            .lock()
+            .unwrap()
+            .triage
+            .review_worker(factory)
+            .unwrap();
+        drop(next);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
     #[tokio::test]
     async fn event_loop_exits_when_shutdown_fires() {
+        check_review_shutdown(false).await;
+    }
+
+    #[tokio::test]
+    async fn collector_eof_also_stops_review_with_runtime_still_shared() {
+        check_review_shutdown(true).await;
+    }
+
+    async fn check_review_shutdown(collector_eof: bool) {
         let vault = std::env::temp_dir().join(format!("403-scm-{}", Uuid::new_v4().simple()));
         let runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
         runtime
@@ -1077,15 +1139,41 @@ mod tests {
             .ensure_learning_mode_started(Utc::now())
             .unwrap();
         let runtime: SharedRuntime = Arc::new(Mutex::new(runtime));
+        let review = runtime
+            .lock()
+            .unwrap()
+            .triage
+            .review_worker(|| -> inference::Tier2Engine<inference::MockTier2Backend> {
+                panic!("idle shutdown must not instantiate a model")
+            })
+            .unwrap();
+        let review = tokio::spawn(review);
         let tree = Arc::new(SharedProcessTreeGraph::new());
-        let (_tx, rx) = mpsc::channel(4);
+        let (tx, rx) = mpsc::channel(4);
         let signal = ShutdownSignal::new();
         let waiter = signal.subscribe();
         let loop_runtime = Arc::clone(&runtime);
         let handle =
             tokio::spawn(async move { run_event_loop(loop_runtime, tree, rx, waiter).await });
-        signal.trigger();
-        handle.await.unwrap().unwrap();
+        if collector_eof {
+            drop(tx);
+        } else {
+            signal.trigger();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            runtime.lock().unwrap().triage.health().state,
+            common::ipc::ReviewState::Off
+        );
+        let stats = tokio::time::timeout(std::time::Duration::from_secs(1), review)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats, crate::triage::worker::WorkerStats::default());
         let _ = std::fs::remove_dir_all(vault);
     }
 

@@ -365,6 +365,74 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stop_cancels_inflight_discards_queued_and_blocks_overlapping_restart() {
+        use common::ipc::ReviewState;
+        let mut queue = crate::triage::TriageQueue::default();
+        let counts = Arc::new(Counts::default());
+        let observed = counts.clone();
+        let task = queue.review_worker(move || Fake(observed.clone())).unwrap();
+        let tx = queue.sender.as_ref().unwrap();
+        for id in [4, 3, 5] {
+            tx.try_send(candidate(id)).unwrap();
+        }
+        let running = tokio::spawn(task);
+        tokio::task::yield_now().await;
+        assert_eq!(queue.reviews.as_ref().unwrap().len(), 1);
+        assert_eq!(queue.health().state, ReviewState::Reviewing);
+        assert_eq!(queue.health().queued, 1);
+        let before = Instant::now();
+        let stopped = queue.stop_and_wait();
+        let duplicate = queue.stop_and_wait();
+        assert!(queue.reviews.is_none() && queue.sender.is_none());
+        assert_eq!(queue.health().state, ReviewState::Off);
+        assert!(queue.health().outcomes.is_none());
+        assert!(queue.review_worker(|| Fake(Arc::default())).is_none());
+        stopped.await;
+        assert_eq!(counts.drops.load(SeqCst), 1);
+        let stats = running.await.unwrap();
+        assert_eq!(Instant::now(), before);
+        assert_eq!(stats.published, 1);
+        assert_eq!(stats.expired, 0);
+        assert_eq!(counts.calls.load(SeqCst), 2);
+        assert_eq!(counts.drops.load(SeqCst), 1);
+        let next = queue.review_worker(|| Fake(Arc::default())).unwrap();
+        // The old waiter must never follow a replacement subscription.
+        tokio::time::timeout(BUDGET, duplicate).await.unwrap();
+        assert_eq!(queue.health().queued, 0);
+        assert_eq!(queue.health().outcomes, Some(WorkerStats::default()));
+        queue.stop_reviews();
+        assert_eq!(next.await, WorkerStats::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_forgets_cached_assessments_and_preserves_raw_subscriptions() {
+        let mut queue = crate::triage::TriageQueue::default();
+        let task = queue.review_worker(|| Fake(Arc::default())).unwrap();
+        queue
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send(candidate(4))
+            .unwrap();
+        let running = tokio::spawn(task);
+        tokio::task::yield_now().await;
+        queue.attach_reviews(&mut []);
+        assert_eq!(queue.recent.len(), 1);
+        queue.stop_reviews();
+        assert!(queue.recent.is_empty());
+        running.await.unwrap();
+        let mut raw = queue.subscribe().unwrap();
+        queue.stop_reviews();
+        queue
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send(candidate(5))
+            .unwrap();
+        assert_eq!(raw.try_recv().unwrap().event.event_id, Uuid::from_u128(5));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn live_outcomes_are_aggregate_and_do_not_drain_advisories() {
         let mut queue = crate::triage::TriageQueue::default();
         assert!(queue.health().outcomes.is_none());
