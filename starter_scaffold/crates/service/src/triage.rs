@@ -2,10 +2,7 @@
 use crate::pipeline::PipelineOutcome;
 use common::ipc::{ReviewHealth, ReviewState};
 use common::{ProcessInfo, TelemetryEvent};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::{atomic::Ordering, Arc};
 use tokio::sync::mpsc;
 
 mod constrained;
@@ -28,7 +25,7 @@ pub struct TriageCandidate {
 pub struct TriageQueue {
     sender: Option<mpsc::Sender<TriageCandidate>>,
     dropped: u64,
-    active: Option<Arc<AtomicBool>>,
+    progress: Option<Arc<worker::Progress>>,
     reviews: Option<mpsc::Receiver<worker::Advisory>>,
     recent: std::collections::VecDeque<worker::Advisory>,
 }
@@ -40,7 +37,7 @@ impl TriageQueue {
             return None;
         }
         let (tx, rx) = mpsc::channel(CAPACITY);
-        self.active = None;
+        self.progress = None;
         self.reviews = None;
         self.recent.clear();
         self.sender = Some(tx);
@@ -54,9 +51,9 @@ impl TriageQueue {
         create: impl FnMut() -> M + Send + 'static,
     ) -> Option<impl std::future::Future<Output = worker::WorkerStats> + Send + 'static> {
         let input = self.subscribe()?;
-        let active = Arc::new(AtomicBool::new(false));
-        let (task, reviews) = worker::observed_worker(active.clone(), input, create);
-        self.active = Some(active);
+        let progress = Arc::new(worker::Progress::default());
+        let (task, reviews) = worker::observed_worker(progress.clone(), input, create);
+        self.progress = Some(progress);
         self.reviews = Some(reviews);
         Some(task)
     }
@@ -100,10 +97,10 @@ impl TriageQueue {
 
     /// Sample without draining candidates or consuming pending advisories.
     pub(crate) fn health(&self) -> ReviewHealth {
-        let (state, queued) = match (&self.active, &self.sender) {
+        let (state, queued) = match (&self.progress, &self.sender) {
             (Some(_), Some(tx)) if tx.is_closed() => (ReviewState::Stopped, 0),
-            (Some(active), Some(tx)) => {
-                let state = if active.load(Ordering::Relaxed) {
+            (Some(progress), Some(tx)) => {
+                let state = if progress.active.load(Ordering::Relaxed) {
                     ReviewState::Reviewing
                 } else {
                     ReviewState::Waiting
@@ -116,6 +113,7 @@ impl TriageQueue {
             state,
             queued,
             admission_drops: self.dropped,
+            outcomes: self.progress.as_ref().map(|progress| progress.snapshot()),
         }
     }
 

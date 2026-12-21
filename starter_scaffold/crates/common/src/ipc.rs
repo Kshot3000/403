@@ -192,11 +192,24 @@ pub enum ReviewState {
     Unknown,
 }
 
+/// Per-worker totals. A published advisory may still be waiting for the UI.
+/// These counters contain no alert identifiers, model text or runtime errors.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewOutcomes {
+    pub published: u64,
+    pub expired: u64,
+    pub unavailable: u64,
+    pub rejected: u64,
+    pub backpressure: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewHealth {
     pub state: ReviewState,
     pub queued: usize,
     pub admission_drops: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<ReviewOutcomes>,
 }
 
 /// Service -> UI response.

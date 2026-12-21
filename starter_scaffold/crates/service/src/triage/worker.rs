@@ -2,7 +2,7 @@
 use super::{TriageCandidate, CAPACITY};
 use common::{MitreTactic, Tier2TriageVerdict, VerdictLevel};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::{future::Future, time::Duration};
@@ -34,12 +34,35 @@ pub struct Advisory {
     pub indicators: Vec<String>,
 }
 
+pub use common::ipc::ReviewOutcomes as WorkerStats;
+
+/// One writer per subscription. Status readers sample independent totals
+/// without locking the worker or draining its bounded output queue.
 #[derive(Default)]
-pub struct WorkerStats {
-    pub expired: u64,
-    pub unavailable: u64,
-    pub rejected: u64,
-    pub backpressure: u64,
+pub(super) struct Progress {
+    pub(super) active: AtomicBool,
+    published: AtomicU64,
+    expired: AtomicU64,
+    unavailable: AtomicU64,
+    rejected: AtomicU64,
+    backpressure: AtomicU64,
+}
+
+impl Progress {
+    pub(super) fn snapshot(&self) -> WorkerStats {
+        WorkerStats {
+            published: self.published.load(Ordering::Relaxed),
+            expired: self.expired.load(Ordering::Relaxed),
+            unavailable: self.unavailable.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
+            backpressure: self.backpressure.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn count(counter: &AtomicU64) {
+    let current = counter.load(Ordering::Relaxed);
+    counter.store(current.saturating_add(1), Ordering::Relaxed);
 }
 
 /// Pass the sole queue subscription, then spawn the returned future outside
@@ -56,7 +79,7 @@ pub fn worker<M: LocalModel, F: FnMut() -> M + Send>(
 }
 
 pub(super) fn observed_worker<M: LocalModel, F: FnMut() -> M + Send>(
-    active: Arc<AtomicBool>,
+    progress: Arc<Progress>,
     mut input: mpsc::Receiver<TriageCandidate>,
     mut create: F,
 ) -> (
@@ -65,7 +88,6 @@ pub(super) fn observed_worker<M: LocalModel, F: FnMut() -> M + Send>(
 ) {
     let (output, receiver) = mpsc::channel(CAPACITY);
     let run = async move {
-        let mut stats = WorkerStats::default();
         let mut model = None;
         let mut idle_at = Instant::now();
         loop {
@@ -83,40 +105,40 @@ pub(super) fn observed_worker<M: LocalModel, F: FnMut() -> M + Send>(
             };
             let deadline = item.queued_at + BUDGET;
             if Instant::now() >= deadline {
-                stats.expired = stats.expired.saturating_add(1);
+                count(&progress.expired);
                 continue;
             }
             // Never spend model time on a result we cannot deliver.
             let Ok(slot) = output.try_reserve() else {
-                stats.backpressure = stats.backpressure.saturating_add(1);
+                count(&progress.backpressure);
                 continue;
             };
             let event_id = item.event.event_id;
             let alert_ids = item.alert_ids.clone();
             let backend = model.get_or_insert_with(&mut create);
-            active.store(true, Ordering::Relaxed);
+            progress.active.store(true, Ordering::Relaxed);
             let result = tokio::select! {
                 biased;
                 _ = output.closed() => break,
                 _ = tokio::time::sleep_until(deadline) => None,
                 value = backend.evaluate(item) => Some(value),
             };
-            active.store(false, Ordering::Relaxed);
+            progress.active.store(false, Ordering::Relaxed);
             let now = Instant::now();
             let Some(value) = result.filter(|_| now < deadline) else {
                 // A cancelled request may leave the local stream out of sync.
                 model = None;
-                stats.expired = stats.expired.saturating_add(1);
+                count(&progress.expired);
                 continue;
             };
             let Some(value) = value else {
                 model = None;
-                stats.unavailable = stats.unavailable.saturating_add(1);
+                count(&progress.unavailable);
                 continue;
             };
             idle_at = now + IDLE;
             if value.validate().is_err() {
-                stats.rejected = stats.rejected.saturating_add(1);
+                count(&progress.rejected);
                 continue;
             }
             slot.send(Advisory {
@@ -129,8 +151,9 @@ pub(super) fn observed_worker<M: LocalModel, F: FnMut() -> M + Send>(
                 summary: value.plain_english_summary,
                 indicators: value.key_indicators,
             });
+            count(&progress.published);
         }
-        stats
+        progress.snapshot()
     };
     (run, receiver)
 }
@@ -260,6 +283,7 @@ mod tests {
         };
         let (stats, ()) = tokio::join!(task, feed);
         assert_eq!(stats.backpressure, 1);
+        assert_eq!(stats.published, CAPACITY as u64);
         assert_eq!(out.len(), CAPACITY);
         assert_eq!(counts.calls.load(SeqCst), CAPACITY);
     }
@@ -341,6 +365,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn live_outcomes_are_aggregate_and_do_not_drain_advisories() {
+        let mut queue = crate::triage::TriageQueue::default();
+        assert!(queue.health().outcomes.is_none());
+        let running = tokio::spawn(queue.review_worker(|| Fake(Arc::default())).unwrap());
+        let tx = queue.sender.as_ref().unwrap();
+        for id in [1, 2, 4, 5, 6, 7, 8] {
+            tx.send(candidate(id)).await.unwrap();
+        }
+        tokio::task::yield_now().await;
+        let expected = serde_json::json!({
+            "state":"waiting", "queued":0, "admission_drops":0,
+            "outcomes":{"published":4,"expired":0,"unavailable":1,"rejected":1,"backpressure":1}
+        });
+        for _ in 0..2 {
+            assert_eq!(serde_json::to_value(queue.health()).unwrap(), expected);
+        }
+        assert_eq!(queue.reviews.as_ref().unwrap().len(), CAPACITY);
+        running.abort();
+        assert!(running.await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn status_counts_only_pending_work_and_resets_on_cancellation() {
         use common::ipc::ReviewState;
         let mut queue = crate::triage::TriageQueue::default();
@@ -364,8 +410,10 @@ mod tests {
         running.abort();
         assert!(running.await.is_err());
         assert_eq!(queue.health().state, ReviewState::Stopped);
+        assert_eq!(queue.health().outcomes.unwrap().expired, 2);
         let next = queue.review_worker(|| Fake(Arc::default())).unwrap();
         assert_eq!(queue.health().state, ReviewState::Waiting);
+        assert_eq!(queue.health().outcomes, Some(WorkerStats::default()));
         drop(next);
     }
 }

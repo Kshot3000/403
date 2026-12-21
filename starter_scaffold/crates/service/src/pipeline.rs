@@ -979,6 +979,25 @@ mod tests {
         let obs = || observation(0, 0.0, event.timestamp_utc);
         process_event(&mut runtime, &event, obs()).unwrap();
         tokio::task::yield_now().await;
+        // Polling status must neither leak model data nor consume the advisory.
+        let status = crate::handle_request(&mut runtime, IpcRequest::GetStatus);
+        let wire = serde_json::to_value(status).unwrap();
+        assert_eq!(
+            wire["review_health"]["outcomes"],
+            serde_json::json!({
+                "published": 1, "expired": 0, "unavailable": 0,
+                "rejected": 0, "backpressure": 0
+            })
+        );
+        let payload = wire.to_string();
+        for private in [
+            "Synthetic explanation",
+            "private indicator",
+            "quarantine_file",
+            "tool.exe",
+        ] {
+            assert!(!payload.contains(private));
+        }
         // Replay the same PID and event UUID without submitting another request.
         process_historical_event(&mut runtime, &event, obs()).unwrap();
         let rows = list(&mut runtime);

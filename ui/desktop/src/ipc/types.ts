@@ -99,6 +99,13 @@ export interface DesktopSnapshot {
     state: "off" | "waiting" | "reviewing" | "stopped" | "unknown";
     queued: number;
     admission_drops: number;
+    outcomes?: {
+      published: number;
+      expired: number;
+      unavailable: number;
+      rejected: number;
+      backpressure: number;
+    } | null;
   } | null;
   scoring_health?: ScoringHealth | null;
   product: string;
