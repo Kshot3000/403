@@ -47,7 +47,7 @@ pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcR
                 last_score_failed: health.last_score_failed,
             }
         }
-        IpcRequest::GetStatus => match status_response(&runtime.store) {
+        IpcRequest::GetStatus => match status_response(runtime) {
             Ok(response) => response,
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
@@ -94,13 +94,15 @@ pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcR
     }
 }
 
-fn status_response(store: &BaselineStore) -> Result<IpcResponse> {
+fn status_response(runtime: &ServiceRuntime) -> Result<IpcResponse> {
+    let store = &runtime.store;
     let now = Utc::now();
     Ok(IpcResponse::Status {
         service_name: SERVICE_NAME.to_string(),
         learning_mode: store.is_learning_mode(now)?,
         learning_remaining_secs: store.learning_remaining_secs(now)?,
         alert_count: store.alert_count()?,
+        review_health: Some(runtime.triage.health()),
     })
 }
 
@@ -632,7 +634,9 @@ mod tests {
                 learning_mode,
                 learning_remaining_secs,
                 alert_count,
+                review_health,
             } => {
+                assert_eq!(review_health.unwrap().state, common::ipc::ReviewState::Off);
                 assert_eq!(service_name, SERVICE_NAME);
                 assert!(learning_mode);
                 assert!(learning_remaining_secs > 0);

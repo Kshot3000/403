@@ -247,6 +247,7 @@ export class MockBridge {
       learning_mode: true,
       learning_remaining_secs: 86400,
       alert_count: this.incidents.length,
+      review_health: { state: "off", queued: 0, admission_drops: 0 },
       tray_state: tray.tray_state,
       protection_label: tray.protection_label,
       window_mode: this.windowMode,

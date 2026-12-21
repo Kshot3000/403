@@ -91,6 +91,11 @@ export interface ScoringHealth {
 }
 
 export interface DesktopSnapshot {
+  review_health?: {
+    state: "off" | "waiting" | "reviewing" | "stopped" | "unknown";
+    queued: number;
+    admission_drops: number;
+  } | null;
   scoring_health?: ScoringHealth | null;
   product: string;
   ui_binary: string;

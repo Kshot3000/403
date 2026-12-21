@@ -1,6 +1,11 @@
 //! Optional advisory handoff. The service never delegates containment to a model.
 use crate::pipeline::PipelineOutcome;
+use common::ipc::{ReviewHealth, ReviewState};
 use common::{ProcessInfo, TelemetryEvent};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::sync::mpsc;
 
 mod constrained;
@@ -23,6 +28,7 @@ pub struct TriageCandidate {
 pub struct TriageQueue {
     sender: Option<mpsc::Sender<TriageCandidate>>,
     dropped: u64,
+    active: Option<Arc<AtomicBool>>,
     reviews: Option<mpsc::Receiver<worker::Advisory>>,
     recent: std::collections::VecDeque<worker::Advisory>,
 }
@@ -34,6 +40,7 @@ impl TriageQueue {
             return None;
         }
         let (tx, rx) = mpsc::channel(CAPACITY);
+        self.active = None;
         self.reviews = None;
         self.recent.clear();
         self.sender = Some(tx);
@@ -46,7 +53,10 @@ impl TriageQueue {
         &mut self,
         create: impl FnMut() -> M + Send + 'static,
     ) -> Option<impl std::future::Future<Output = worker::WorkerStats> + Send + 'static> {
-        let (task, reviews) = worker::worker(self.subscribe()?, create);
+        let input = self.subscribe()?;
+        let active = Arc::new(AtomicBool::new(false));
+        let (task, reviews) = worker::observed_worker(active.clone(), input, create);
+        self.active = Some(active);
         self.reviews = Some(reviews);
         Some(task)
     }
@@ -85,6 +95,27 @@ impl TriageQueue {
                     summary: review.summary.clone(),
                 });
             }
+        }
+    }
+
+    /// Sample without draining candidates or consuming pending advisories.
+    pub(crate) fn health(&self) -> ReviewHealth {
+        let (state, queued) = match (&self.active, &self.sender) {
+            (Some(_), Some(tx)) if tx.is_closed() => (ReviewState::Stopped, 0),
+            (Some(active), Some(tx)) => {
+                let state = if active.load(Ordering::Relaxed) {
+                    ReviewState::Reviewing
+                } else {
+                    ReviewState::Waiting
+                };
+                (state, tx.max_capacity() - tx.capacity())
+            }
+            _ => (ReviewState::Off, 0),
+        };
+        ReviewHealth {
+            state,
+            queued,
+            admission_drops: self.dropped,
         }
     }
 

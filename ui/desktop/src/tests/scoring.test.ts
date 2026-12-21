@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { scoringSummary } from "../state/scoring";
+import { reviewSummary, scoringSummary } from "../state/scoring";
 import type { ScoringHealth } from "../ipc/types";
 
 const health: ScoringHealth = {backend: "onnx", evaluations: 2, scoring_failures: 1, last_score_failed: true};
@@ -20,4 +20,19 @@ it("never claims a good score from disconnected, missing or inconsistent data", 
   for (const patch of [{evaluations: 0}, {scoring_failures: 0}, {last_score_failed: null},
     {evaluations: Number.MAX_SAFE_INTEGER + 1}]) expect(display(patch)).toContain("unavailable");
   expect(display({backend:"unknown"})).toContain("unavailable");
+});
+
+it("distinguishes local review activity from model residency and stale status", () => {
+  const show = (state: "off" | "stopped" | "waiting" | "reviewing" | "unknown",
+    queued = 0, admission_drops = 0, connected = true) =>
+    reviewSummary({ connected, review_health: {state, queued, admission_drops} });
+  expect(show("off")).toContain("is off");
+  expect(show("stopped")).toContain("stopped");
+  expect(show("waiting")).toContain("eligible alert");
+  expect(show("reviewing", 4, 2)).toContain("Reviewing an alert locally. 4 queued. 2 skipped");
+  expect(reviewSummary({connected:true})).toContain("unavailable");
+  for (const result of [show("unknown"), show("off", 1), show("waiting", 5),
+      show("waiting", 0, -1), show("reviewing", 1, 0, false)]) {
+    expect(result).toContain("unavailable");
+  }
 });

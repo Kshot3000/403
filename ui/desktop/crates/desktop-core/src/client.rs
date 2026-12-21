@@ -71,18 +71,20 @@ impl<T: IpcTransport> DesktopClient<T> {
     }
 
     fn try_snapshot(&mut self) -> Result<DesktopSnapshot> {
-        let (learning_mode, learning_remaining_secs, alert_count, service_name) =
+        let (learning_mode, learning_remaining_secs, alert_count, service_name, review_health) =
             match self.request(DesktopRequest::GetStatus)? {
                 DesktopResponse::Status {
                     service_name,
                     learning_mode,
                     learning_remaining_secs,
                     alert_count,
+                    review_health,
                 } => (
                     learning_mode,
                     learning_remaining_secs,
                     alert_count,
                     service_name,
+                    review_health,
                 ),
                 other => {
                     return Err(DesktopError::Protocol(format!(
@@ -134,6 +136,7 @@ impl<T: IpcTransport> DesktopClient<T> {
         };
         let mut snapshot = DesktopSnapshot {
             scoring_health,
+            review_health,
             product: "403".into(),
             ui_binary: common::UI_BINARY.into(),
             service_name,
