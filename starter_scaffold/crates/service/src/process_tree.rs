@@ -274,12 +274,9 @@ impl ProcessTreeGraph {
                 return;
             }
             self.forget_process(pid);
-        } else if let Some(waiting) = self.children.get_mut(&pid) {
-            // A parent start can arrive after its child. Keep only possible edges.
-            waiting.retain(|child| self.nodes.get(child).is_some_and(|n| n.started_at >= now));
         }
 
-        let node = ProcessNode::new(
+        let mut node = ProcessNode::new(
             pid,
             parent_pid,
             image_name.into(),
@@ -287,6 +284,26 @@ impl ProcessTreeGraph {
             command_line,
             now,
         );
+        if let Some(waiting) = self.children.get_mut(&pid) {
+            // A delayed parent must recover both lineage and Tier 1 spawn counts.
+            // Replay only retained edges compatible with this parent's lifetime.
+            waiting.retain(|child| {
+                let Some(child) = self.nodes.get(child).filter(|n| n.started_at >= now) else {
+                    return false;
+                };
+                node.child_spawns.0.push_back((child.started_at, ()));
+                true
+            });
+            // Hash set order is arbitrary. Sort once instead of shifting the
+            // queue on each insertion, preserving distinct starts at equal times.
+            node.child_spawns
+                .0
+                .make_contiguous()
+                .sort_unstable_by_key(|(at, _)| *at);
+            if let Some(at) = node.oldest_evidence() {
+                self.expiry.insert((at, pid));
+            }
+        }
         self.nodes.insert(pid, node);
         if parent_pid != 0
             && parent_pid != pid
@@ -768,6 +785,43 @@ mod tests {
         );
         assert_eq!(graph.children_of(1), Vec::<u32>::new());
         assert_eq!(graph.children_of(2), vec![42]);
+    }
+
+    #[test]
+    fn late_parent_recovers_spawn_times_once_and_expires_them_in_order() {
+        let mut g = ProcessTreeGraph::new();
+        let at = |seconds| t0() + Duration::seconds(seconds);
+        start(&mut g, 11, 10, "later", at(8));
+        start(&mut g, 12, 10, "first", at(3));
+        start(&mut g, 13, 10, "tie", at(3));
+        start(&mut g, 14, 10, "unrelated", at(1));
+        start(&mut g, 10, 0, "parent", at(2));
+        start(&mut g, 10, 0, "duplicate", at(2));
+
+        assert_eq!(g.children_of(10), [11, 12, 13]);
+        assert_eq!(g.metrics(10, at(2)).child_processes_spawned, 0);
+        assert_eq!(g.metrics(10, at(3)).child_processes_spawned, 2);
+        assert_eq!(g.metrics(10, at(63)).child_processes_spawned, 3);
+        assert_eq!(g.metrics(10, at(64)).child_processes_spawned, 1);
+        g.prune(at(69));
+        assert!(g.get(10).unwrap().child_spawns.0.is_empty());
+        assert!(g.expiry.is_empty());
+    }
+
+    #[test]
+    fn recovered_spawns_respect_delayed_exit_and_parent_reuse() {
+        let mut g = ProcessTreeGraph::new();
+        let at = |seconds| t0() + Duration::seconds(seconds);
+        start(&mut g, 21, 20, "child", at(2));
+        start(&mut g, 22, 20, "after-exit", at(5));
+        start(&mut g, 20, 0, "parent", at(1));
+        g.record_process_stop(20, at(3));
+        assert_eq!(g.metrics(20, at(6)).child_processes_spawned, 1);
+        assert_eq!(g.children_of(20), [21]);
+        start(&mut g, 20, 0, "replacement", at(7));
+        assert_eq!(g.metrics(20, at(8)).child_processes_spawned, 0);
+        assert!(g.children_of(20).is_empty());
+        assert!(g.expiry.is_empty());
     }
 
     #[test]
