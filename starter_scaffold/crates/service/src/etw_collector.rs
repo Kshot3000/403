@@ -261,11 +261,21 @@ impl Demo {
 /// Exercise decoding, pairing, loss accounting and the in-memory guardrail
 /// pipeline. Synthetic signature evidence and loss samples stay in this replay.
 pub async fn self_test() -> Result<()> {
-    replay(Some(session::Loss::default()), |_| Ok(())).await
+    for order in [StartOrder::ParentFirst, StartOrder::ChildFirst] {
+        replay(Some(session::Loss::default()), order, |_| Ok(())).await?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartOrder {
+    ParentFirst,
+    ChildFirst,
 }
 
 async fn replay(
     final_loss: Option<session::Loss>,
+    order: StartOrder,
     mut inspect: impl FnMut(&TelemetryEvent) -> Result<()>,
 ) -> Result<()> {
     use kernel_process::{Evidence, Instance, Signature};
@@ -289,7 +299,18 @@ async fn replay(
         created: FIXTURE_TIME + SECOND,
         path: r"C:\Synthetic\DemoViewer.exe",
     };
-    for (offset, demo) in [&parent, &child, &child, &parent].into_iter().enumerate() {
+    // Delivery order can differ from creation order. Keep FILETIME and
+    // identity evidence tied to the event, never its position in the queue.
+    let offsets = match order {
+        StartOrder::ParentFirst => [0, 1, 2, 3],
+        StartOrder::ChildFirst => [1, 0, 2, 3],
+    };
+    for offset in offsets {
+        let demo = if matches!(offset, 1 | 2) {
+            &child
+        } else {
+            &parent
+        };
         let (id, version, exit) = if offset < 2 {
             (1, 3, None)
         } else {
@@ -306,7 +327,7 @@ async fn replay(
                     Evidence {
                         instance: Instance {
                             pid: demo.pid,
-                            created: t + Duration::seconds(offset as i64),
+                            created: t + Duration::seconds(offset),
                             sequence: Some(demo.sequence),
                         },
                         image_path: demo.path,
@@ -324,7 +345,7 @@ async fn replay(
     let graph = &tree;
     let forward = async move { worker.run(graph, &tx).await };
     let consume = async {
-        for offset in 0..4 {
+        for offset in offsets {
             let at = t + Duration::seconds(offset);
             let event = rx
                 .recv()
@@ -335,7 +356,9 @@ async fn replay(
                 .with_graph_mut(|g| g.guardrail_context(event.process.pid, event.process.ppid, at));
             let decision = ingest_event(&store, &event, name, count, entropy, false, at)?;
             ensure!(!decision.triggered(), "Unexpected alert on benign fixture");
-            let (demo, lineage): (_, &[&str]) = if offset == 1 || offset == 2 {
+            let (demo, lineage): (_, &[&str]) = if offset == 1 && order == StartOrder::ChildFirst {
+                (&child, &["DemoViewer.exe"])
+            } else if offset == 1 || offset == 2 {
                 (&child, &["DemoEditor.exe", "DemoViewer.exe"])
             } else {
                 (&parent, &["DemoEditor.exe"])
@@ -352,6 +375,16 @@ async fn replay(
                     && event.process.image_path == demo.path
                     && event.process.lineage == lineage,
                 "Unexpected fixture identity or lineage"
+            );
+            // The parent start predates the spawn even if delivered second.
+            // Its stop must include the child, which has already exited.
+            ensure!(
+                event
+                    .metrics_window_60s
+                    .as_ref()
+                    .map(|m| m.child_processes_spawned)
+                    == Some(u32::from(offset == 3)),
+                "Unexpected fixture spawn count"
             );
             inspect(&event)?;
         }
@@ -422,25 +455,29 @@ mod tests {
             .build(&schema)
             .unwrap();
         let mut ids = std::collections::HashSet::new();
-        replay(Some(session::Loss::default()), |event| {
-            let mut value = serde_json::to_value(event)?;
-            assert!(validator.is_valid(&value));
-            assert!(ids.insert(event.event_id));
-            assert_eq!(value["process"]["is_signed"], false);
-            for field in ["command_line", "signer_name", "sha256", "sequence", "sid"] {
-                assert!(value["process"].get(field).is_none());
-            }
-            assert_eq!(
-                serde_json::from_value::<TelemetryEvent>(value.clone())?,
-                *event
-            );
-            value["process"]
-                .as_object_mut()
-                .unwrap()
-                .remove("is_signed");
-            assert!(!validator.is_valid(&value));
-            Ok(())
-        })
+        replay(
+            Some(session::Loss::default()),
+            StartOrder::ChildFirst,
+            |event| {
+                let mut value = serde_json::to_value(event)?;
+                assert!(validator.is_valid(&value));
+                assert!(ids.insert(event.event_id));
+                assert_eq!(value["process"]["is_signed"], false);
+                for field in ["command_line", "signer_name", "sha256", "sequence", "sid"] {
+                    assert!(value["process"].get(field).is_none());
+                }
+                assert_eq!(
+                    serde_json::from_value::<TelemetryEvent>(value.clone())?,
+                    *event
+                );
+                value["process"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("is_signed");
+                assert!(!validator.is_valid(&value));
+                Ok(())
+            },
+        )
         .await?;
         assert_eq!(ids.len(), 4);
         Ok(())
@@ -455,7 +492,9 @@ mod tests {
                 ..Default::default()
             }),
         ] {
-            let err = replay(sample, |_| Ok(())).await.unwrap_err();
+            let err = replay(sample, StartOrder::ParentFirst, |_| Ok(()))
+                .await
+                .unwrap_err();
             assert_eq!(err.to_string(), "Incomplete lifecycle accounting");
         }
     }

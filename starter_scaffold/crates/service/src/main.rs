@@ -22,7 +22,7 @@ fn run_self_test() -> anyhow::Result<()> {
     tokio_runtime()?.block_on(async {
         service::etw_collector::self_test().await?;
         println!(
-            "Synthetic self-test passed: 4 lifecycle events, in-memory baseline, no live monitoring."
+            "Synthetic self-test passed: 8 lifecycle events (ordered and delayed parent), in-memory baseline, no live monitoring."
         );
         Ok(())
     })
