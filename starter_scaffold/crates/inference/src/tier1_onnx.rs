@@ -6,11 +6,11 @@ use common::TIER1_FEATURE_COUNT;
 use ndarray::Array2;
 use ort::session::Session;
 use ort::value::TensorRef;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::OnceLock;
 
 /// Alert threshold used by the architecture (`risk_score >= 0.65`).
 pub const ALERT_THRESHOLD: f32 = 0.65;
@@ -38,6 +38,10 @@ impl std::error::Error for ScorerError {}
 
 /// Shared scoring interface so the service can swap ONNX and fallback backends.
 pub trait RiskScorer {
+    fn score_source(&self) -> common::ipc::ScoreSource {
+        common::ipc::ScoreSource::Other
+    }
+
     fn score(&mut self, features: &[f32; TIER1_FEATURE_COUNT]) -> Result<f32, ScorerError>;
 
     fn score_window(&mut self, window: &FeatureWindow) -> Result<f32, ScorerError> {
@@ -51,6 +55,10 @@ pub trait RiskScorer {
 pub struct HeuristicScorer;
 
 impl RiskScorer for HeuristicScorer {
+    fn score_source(&self) -> common::ipc::ScoreSource {
+        common::ipc::ScoreSource::Heuristic
+    }
+
     fn score(&mut self, features: &[f32; TIER1_FEATURE_COUNT]) -> Result<f32, ScorerError> {
         let mut score: f32 = 0.05;
         let unsigned = features[0] < 0.5;
@@ -107,6 +115,16 @@ fn default_anomaly_high() -> f32 {
     1.0
 }
 
+/// Tier 1's selected backend at load time. This does not mean protection is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier1BackendStatus {
+    OnnxLoaded,
+    HeuristicOnly,
+    FallbackModelMissing,
+    FallbackModelUnavailable,
+}
+
 enum Backend {
     Onnx {
         classifier: Session,
@@ -114,7 +132,7 @@ enum Backend {
         anomaly_low: f32,
         anomaly_high: f32,
     },
-    Fallback(HeuristicScorer),
+    Fallback(Tier1BackendStatus),
 }
 
 /// Production Tier 1 scorer. Loads `tier1_classifier.onnx` when present.
@@ -125,15 +143,27 @@ pub struct Tier1Scorer {
 impl fmt::Debug for Tier1Scorer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tier1Scorer")
-            .field("backend", &self.backend_name())
+            .field("backend", &self.backend_status())
             .finish()
     }
 }
 
 impl Tier1Scorer {
     pub fn fallback() -> Self {
+        Self::fallback_with_status(Tier1BackendStatus::HeuristicOnly)
+    }
+
+    fn fallback_with_status(status: Tier1BackendStatus) -> Self {
         Self {
-            backend: Backend::Fallback(HeuristicScorer),
+            backend: Backend::Fallback(status),
+        }
+    }
+
+    /// Status for a future service/UI response, without file paths or runtime error details.
+    pub fn backend_status(&self) -> Tier1BackendStatus {
+        match self.backend {
+            Backend::Onnx { .. } => Tier1BackendStatus::OnnxLoaded,
+            Backend::Fallback(status) => status,
         }
     }
 
@@ -144,46 +174,64 @@ impl Tier1Scorer {
         }
     }
 
+    /// Explicit diagnostics load. Keep the optional Isolation Forest out of
+    /// the always-on service, which only uses the classifier probability.
     pub fn from_model_path(path: impl AsRef<Path>) -> Result<Self, ScorerError> {
-        ensure_runtime()?;
         let path = path.as_ref();
-        let classifier = Session::builder()
-            .map_err(|err| ScorerError::ModelLoad(err.to_string()))?
-            .commit_from_file(path)
-            .map_err(|err| ScorerError::ModelLoad(format!("{}: {err}", path.display())))?;
-
-        let anomaly_path = sibling_anomaly_path(path);
-        let sidecar_path = sibling_sidecar_path(path);
-        let (anomaly_low, anomaly_high) = load_sidecar(&sidecar_path);
-        let anomaly = if anomaly_path.exists() {
-            Session::builder()
-                .ok()
-                .and_then(|builder| builder.commit_from_file(&anomaly_path).ok())
-        } else {
-            None
-        };
-
-        Ok(Self {
-            backend: Backend::Onnx {
-                classifier,
+        let mut scorer = Self::from_classifier_path(path)?;
+        let diagnostic = sibling_anomaly_path(path);
+        if diagnostic.is_file() {
+            if let Backend::Onnx {
                 anomaly,
                 anomaly_low,
                 anomaly_high,
+                ..
+            } = &mut scorer.backend
+            {
+                *anomaly = cpu_session(&diagnostic).ok();
+                (*anomaly_low, *anomaly_high) = load_sidecar(&sibling_sidecar_path(path));
+            }
+        }
+        Ok(scorer)
+    }
+
+    /// Load only the risk classifier. Never inspect sibling files here.
+    pub fn from_classifier_path(path: impl AsRef<Path>) -> Result<Self, ScorerError> {
+        ensure_runtime()?;
+        let classifier = cpu_session(path.as_ref())?;
+        validate_classifier(&classifier.inputs, &classifier.outputs)?;
+        Ok(Self {
+            backend: Backend::Onnx {
+                classifier,
+                anomaly: None,
+                anomaly_low: 0.0,
+                anomaly_high: 1.0,
             },
         })
     }
 
-    /// Load the default model if it exists; otherwise use the heuristic fallback.
+    /// Select a classifier for the service, falling back to local heuristics.
     pub fn load_default() -> Self {
-        for candidate in default_model_candidates() {
-            if !candidate.exists() {
+        Self::load_from_candidates(default_model_candidates())
+    }
+
+    /// Try paths in order; report when fallback is due to absence or a load error.
+    pub fn load_from_candidates(candidates: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut unavailable = false;
+        for candidate in candidates {
+            if matches!(candidate.try_exists(), Ok(false)) {
                 continue;
             }
-            if let Ok(scorer) = Self::from_model_path(&candidate) {
+            if let Ok(scorer) = Self::from_classifier_path(&candidate) {
                 return scorer;
             }
+            unavailable = true;
         }
-        Self::fallback()
+        Self::fallback_with_status(if unavailable {
+            Tier1BackendStatus::FallbackModelUnavailable
+        } else {
+            Tier1BackendStatus::FallbackModelMissing
+        })
     }
 
     /// Isolation Forest anomaly score in 0..1 (higher = more anomalous).
@@ -211,13 +259,20 @@ impl Tier1Scorer {
 }
 
 impl RiskScorer for Tier1Scorer {
+    fn score_source(&self) -> common::ipc::ScoreSource {
+        match &self.backend {
+            Backend::Onnx { .. } => common::ipc::ScoreSource::Onnx,
+            Backend::Fallback(_) => common::ipc::ScoreSource::Heuristic,
+        }
+    }
+
     fn score(&mut self, features: &[f32; TIER1_FEATURE_COUNT]) -> Result<f32, ScorerError> {
         match &mut self.backend {
-            Backend::Fallback(heuristic) => heuristic.score(features),
+            Backend::Fallback(_) => HeuristicScorer.score(features),
             Backend::Onnx { classifier, .. } => {
                 // Architecture contract: LightGBM ONNX is the Tier 1 risk_score.
                 // Isolation Forest remains available through `anomaly_score`.
-                Ok(run_classifier(classifier, features)?.clamp(0.0, 1.0))
+                run_classifier(classifier, features)
             }
         }
     }
@@ -228,11 +283,56 @@ fn anomaly_to_unit(raw: f32, low: f32, high: f32) -> f32 {
     ((raw - low) / span).clamp(0.0, 1.0)
 }
 
-fn feature_tensor(
-    features: &[f32; TIER1_FEATURE_COUNT],
-) -> Result<Array2<f32>, ScorerError> {
+fn feature_tensor(features: &[f32; TIER1_FEATURE_COUNT]) -> Result<Array2<f32>, ScorerError> {
     Array2::from_shape_vec((1, TIER1_FEATURE_COUNT), features.to_vec())
         .map_err(|err| ScorerError::Inference(err.to_string()))
+}
+
+const PROBABILITIES: &str = "probabilities";
+
+/// The exporter disables ZipMap and uses a dynamic batch. Reject incompatible
+/// sessions during selection so load_default can try the next local candidate.
+fn validate_classifier(
+    inputs: &[ort::session::Input],
+    outputs: &[ort::session::Output],
+) -> Result<(), ScorerError> {
+    fn matrix(value: &ort::value::ValueType, width: i64) -> bool {
+        value.tensor_type() == Some(ort::tensor::TensorElementType::Float32)
+            && value
+                .tensor_shape()
+                .is_some_and(|shape| matches!(&shape[..], [1 | -1, n] if *n == width))
+    }
+    if inputs.len() != 1 || !matrix(&inputs[0].input_type, TIER1_FEATURE_COUNT as i64) {
+        return Err(ScorerError::ModelLoad(
+            "expected one float32 Tier 1 feature matrix".into(),
+        ));
+    }
+    let mut named = outputs.iter().filter(|output| output.name == PROBABILITIES);
+    if !named
+        .next()
+        .is_some_and(|output| matrix(&output.output_type, 2))
+        || named.next().is_some()
+    {
+        return Err(ScorerError::ModelLoad(
+            "expected one binary float32 probabilities matrix".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn positive_probability(shape: &[i64], values: &[f32]) -> Result<f32, ScorerError> {
+    // Each service call scores exactly one row. Allow float32 rounding in
+    // complementary class probabilities without modifying the decision score.
+    if shape != [1, 2]
+        || values.len() != 2
+        || !values.iter().all(|v| (0.0..=1.0).contains(v))
+        || (values[0] + values[1] - 1.0).abs() > 1e-5
+    {
+        return Err(ScorerError::InvalidOutput(
+            "invalid binary probabilities".into(),
+        ));
+    }
+    Ok(values[1])
 }
 
 fn run_classifier(
@@ -246,29 +346,12 @@ fn run_classifier(
         .run(ort::inputs![tensor])
         .map_err(|err| ScorerError::Inference(err.to_string()))?;
 
-    if let Ok((_shape, slice)) = outputs["probabilities"].try_extract_tensor::<f32>() {
-        if slice.len() >= 2 {
-            return Ok(slice[1]);
-        }
-        if slice.len() == 1 {
-            return Ok(slice[0]);
-        }
-    }
-
-    // Fallback: some exports emit a single probability tensor as the last output.
-    let last = outputs.len().saturating_sub(1);
-    let (_shape, slice) = outputs[last]
+    let (shape, values) = outputs
+        .get(PROBABILITIES)
+        .ok_or_else(|| ScorerError::InvalidOutput("missing probabilities".into()))?
         .try_extract_tensor::<f32>()
-        .map_err(|err| ScorerError::InvalidOutput(err.to_string()))?;
-    if slice.len() >= 2 {
-        Ok(slice[1])
-    } else if slice.len() == 1 {
-        Ok(slice[0])
-    } else {
-        Err(ScorerError::InvalidOutput(
-            "classifier produced an empty probability tensor".into(),
-        ))
-    }
+        .map_err(|_| ScorerError::InvalidOutput("expected float32 probabilities".into()))?;
+    positive_probability(shape, values)
 }
 
 fn run_anomaly(
@@ -376,17 +459,39 @@ pub fn runtime_library_path() -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
+// Single-row tree inference does not need a pool per CPU core.
+fn cpu_session(path: &Path) -> Result<Session, ScorerError> {
+    Session::builder()
+        .and_then(|builder| builder.with_parallel_execution(false))
+        .and_then(|builder| builder.with_intra_threads(1))
+        .and_then(|builder| builder.with_inter_threads(1))
+        .and_then(|builder| builder.commit_from_file(path))
+        .map_err(|err| ScorerError::ModelLoad(format!("{}: {err}", path.display())))
+}
+
 fn ensure_runtime() -> Result<(), ScorerError> {
-    static INIT: Once = Once::new();
+    static INIT: OnceLock<bool> = OnceLock::new();
     let Some(path) = runtime_library_path() else {
         return Err(ScorerError::ModelLoad(
             "ONNX Runtime library not found; set ORT_DYLIB_PATH to libonnxruntime.so / onnxruntime.dll"
                 .into(),
         ));
     };
-    INIT.call_once(|| {
-        let _ = ort::init_from(path.to_string_lossy().as_ref()).commit();
+    // A pre-existing environment cannot be assumed to have disabled telemetry.
+    // Cache the policy result so subsequent sessions reuse our own environment.
+    let configured = INIT.get_or_init(|| {
+        matches!(
+            ort::init_from(path.to_string_lossy().as_ref())
+                .with_telemetry(false)
+                .commit(),
+            Ok(true)
+        )
     });
+    if !configured {
+        return Err(ScorerError::ModelLoad(
+            "offline ONNX initialization unavailable".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -396,9 +501,83 @@ mod tests {
     use crate::features::FeatureFixtureFile;
     use std::time::Instant;
 
+    #[test]
+    fn classifier_contract_checks_batch_width_type_and_output_identity() {
+        use ort::session::{Input, Output};
+        use ort::tensor::{Shape, SymbolicDimensions, TensorElementType};
+        use ort::value::ValueType;
+        let matrix = |ty, dims: [i64; 2]| ValueType::Tensor {
+            ty,
+            shape: Shape::new(dims),
+            dimension_symbols: SymbolicDimensions::new([String::new(), String::new()]),
+        };
+        let float = TensorElementType::Float32;
+        let mut input = Input {
+            name: "float_input".into(),
+            input_type: matrix(float, [-1, 20]),
+        };
+        let output = |name: &str, ty, dims| Output {
+            name: name.into(),
+            output_type: matrix(ty, dims),
+        };
+        let valid = || output("probabilities", float, [-1, 2]);
+        let row = std::slice::from_ref(&input);
+        assert!(validate_classifier(
+            row,
+            &[output("label", TensorElementType::Int64, [1, 1]), valid()]
+        )
+        .is_ok());
+        assert!(validate_classifier(&[], &[valid()]).is_err());
+        for outputs in [
+            vec![],
+            vec![valid(), valid()],
+            vec![output("other", float, [1, 2])],
+            vec![output("probabilities", TensorElementType::Int64, [1, 2])],
+            vec![output("probabilities", float, [1, 1])],
+            vec![output("probabilities", float, [2, 2])],
+        ] {
+            assert!(matches!(
+                validate_classifier(row, &outputs),
+                Err(ScorerError::ModelLoad(_))
+            ));
+        }
+        input.input_type = matrix(float, [1, 19]);
+        assert!(validate_classifier(&[input], &[valid()]).is_err());
+    }
+
+    #[test]
+    fn class_one_preserves_thresholds_and_rejects_invalid_rows() {
+        for p in [
+            0.0,
+            ALERT_THRESHOLD.next_down(),
+            ALERT_THRESHOLD,
+            HIGH_RISK_THRESHOLD,
+            1.0,
+        ] {
+            assert_eq!(positive_probability(&[1, 2], &[1.0 - p, p]).unwrap(), p);
+        }
+        for shape in [&[2][..], &[2, 1], &[2, 2], &[]] {
+            assert!(positive_probability(shape, &[0.4, 0.6]).is_err());
+        }
+        for values in [
+            &[][..],
+            &[0.9],
+            &[0.2, 0.8, 0.0],
+            &[f32::NAN, 0.7],
+            &[0.0, f32::INFINITY],
+            &[-0.01, 1.01],
+            &[0.7, 0.7],
+        ] {
+            assert!(matches!(
+                positive_probability(&[1, 2], values),
+                Err(ScorerError::InvalidOutput(_))
+            ));
+        }
+    }
+
     fn load_fixtures() -> FeatureFixtureFile {
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../schemas/tier1_feature_fixtures.json");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../schemas/tier1_feature_fixtures.json");
         let raw = fs::read_to_string(path).expect("read fixtures");
         serde_json::from_str(&raw).expect("parse fixtures")
     }
@@ -449,10 +628,7 @@ mod tests {
     #[test]
     fn heuristic_scores_stay_in_unit_interval() {
         let mut scorer = HeuristicScorer;
-        for features in [
-            [0.0f32; TIER1_FEATURE_COUNT],
-            [1.0f32; TIER1_FEATURE_COUNT],
-        ] {
+        for features in [[0.0f32; TIER1_FEATURE_COUNT], [1.0f32; TIER1_FEATURE_COUNT]] {
             let risk = scorer.score(&features).unwrap();
             assert!((0.0..=1.0).contains(&risk), "risk {risk}");
         }
@@ -477,8 +653,13 @@ mod tests {
             return;
         }
 
-        let mut scorer = Tier1Scorer::from_model_path(&model_path).expect("load ONNX model");
+        let mut scorer = Tier1Scorer::from_classifier_path(&model_path).expect("load ONNX model");
+        assert_eq!(
+            scorer.anomaly_score(&[0.0; TIER1_FEATURE_COUNT]).unwrap(),
+            None
+        );
         assert_eq!(scorer.backend_name(), "onnx");
+        assert_eq!(scorer.score_source(), common::ipc::ScoreSource::Onnx);
 
         let fixtures = load_fixtures();
         for case in &fixtures.cases {

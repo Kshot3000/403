@@ -20,6 +20,7 @@ function seedIncidents(): IncidentRecord[] {
         severity: "critical",
         pid: 4242,
         image_name: "locker.exe",
+        lineage: ["explorer.exe", "archive.exe", "locker.exe"],
         summary: "Unsigned binary wrote high-entropy files in a short burst.",
         action_taken: "suspend_process_tree",
         learning_mode: false,
@@ -41,6 +42,7 @@ function seedIncidents(): IncidentRecord[] {
         severity: "high",
         pid: 5100,
         image_name: "powershell.exe",
+        lineage: ["explorer.exe", "document.exe", "powershell.exe"],
         summary: "Encoded PowerShell launched from a user-writable folder.",
         action_taken: "block_outbound_ip",
         learning_mode: false,
@@ -185,17 +187,21 @@ function trayFrom(
       protection_label: "Action Required",
     };
   }
-  if (incidents.some((incident) => incident.risk_score >= 0.65)) {
+  if (incidents.some((incident) =>
+    (incident.risk_score ?? 0) >= 0.65 ||
+    ["critical", "high", "medium"].includes(incident.alert.severity.toLowerCase()),
+  )) {
     return {
       tray_state: "triage_active" as const,
       protection_label: "At Risk",
     };
   }
-  return { tray_state: "protected" as const, protection_label: "Protected" };
+  return { tray_state: "awaiting_score" as const, protection_label: "Waiting for first score" };
 }
 
 export class MockBridge {
   connected = true;
+  assessmentsHidden = false;
   windowMode: DesktopSnapshot["window_mode"] = "visible";
   incidents = seedIncidents();
   quarantine = seedQuarantine();
@@ -210,6 +216,7 @@ export class MockBridge {
         pipe_name: String.raw`\\.\pipe\403Ipc`,
         vault_dir: VAULT,
         connected: false,
+        assessments_hidden: this.assessmentsHidden,
         learning_mode: false,
         learning_remaining_secs: 0,
         alert_count: 0,
@@ -239,21 +246,26 @@ export class MockBridge {
       pipe_name: String.raw`\\.\pipe\403Ipc`,
       vault_dir: VAULT,
       connected: this.connected,
+      assessments_hidden: this.assessmentsHidden,
       learning_mode: true,
       learning_remaining_secs: 86400,
       alert_count: this.incidents.length,
+      review_health: { state: "off", queued: 0, admission_drops: 0 },
       tray_state: tray.tray_state,
       protection_label: tray.protection_label,
       window_mode: this.windowMode,
       ram_budget_mb: this.windowMode === "hidden_to_tray" ? 15 : 80,
-      incidents: this.incidents.map((incident) => ({ ...incident })),
+      incidents: this.incidents.map((incident) => this.assessmentsHidden
+        ? { ...incident, tier2_summary: null, tier2_verdict: null }
+        : { ...incident }),
       quarantine: this.quarantine.map((entry) => ({ ...entry })),
       containment_actions: this.containmentActions.map((action) => ({ ...action })),
+      scoring_health: { backend: "heuristic", heuristic_reason: "heuristic_only", evaluations: 0, scoring_failures: 0, last_score_failed: null },
       model: {
         offline: true,
         cloud_calls: false,
         tier1_model: "tier1_classifier.onnx",
-        tier1_loaded: true,
+        tier1_loaded: false,
         tier2_model: "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
         tier2_loaded: false,
         models_dir: String.raw`C:\ProgramData\403\models`,

@@ -3,8 +3,8 @@
 use chrono::{TimeZone, Utc};
 use common::{
     ContainmentAction, EventType, IntegrityLevel, MitreTactic, NetworkDetail, NetworkProtocol,
-    ProcessInfo, ScriptDetail, TelemetryEvent, Tier1FeatureVector, Tier2TriageVerdict, VerdictLevel,
-    WindowMetrics60s, TIER1_FEATURE_COUNT,
+    ProcessInfo, ScriptDetail, TelemetryEvent, Tier1FeatureVector, Tier2TriageVerdict,
+    VerdictLevel, WindowMetrics60s, TIER1_FEATURE_COUNT,
 };
 use jsonschema::draft202012;
 use serde_json::{json, Value};
@@ -92,7 +92,8 @@ fn telemetry_event_serializes_to_schema() {
     let value = serde_json::to_value(&event).expect("serialize TelemetryEvent");
     assert_valid("telemetry_event.schema.json", &value);
 
-    let decoded: TelemetryEvent = serde_json::from_value(value).expect("deserialize TelemetryEvent");
+    let decoded: TelemetryEvent =
+        serde_json::from_value(value).expect("deserialize TelemetryEvent");
     assert_eq!(decoded, event);
 }
 

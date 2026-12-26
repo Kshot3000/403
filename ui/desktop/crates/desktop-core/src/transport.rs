@@ -304,6 +304,12 @@ where
             .as_mut()
             .expect("session established")
             .roundtrip(request);
+        // The service could have committed a rollback before the reply was lost.
+        // Discard the session even for a malformed frame and never resend the command.
+        if let (Err(_), Some((action_id, _))) = (&first, request.rollback_target()) {
+            self.drop_session("Rollback result unconfirmed");
+            return Err(DesktopError::rollback_unconfirmed(action_id));
+        }
         match first {
             Ok(response) => Ok(response),
             Err(err) if err.is_disconnect() => {
@@ -582,5 +588,98 @@ mod tests {
         let snapshot = client.snapshot();
         assert!(snapshot.connected);
         assert!(!snapshot.incidents.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+    use crate::client::DesktopClient;
+    use common::{ContainmentAction, ContainmentLedgerStatus};
+    use std::cell::Cell;
+
+    struct LostReply<'a>(&'a Cell<usize>);
+
+    impl IpcTransport for LostReply<'_> {
+        fn roundtrip(&mut self, request: &DesktopRequest) -> Result<DesktopResponse> {
+            if matches!(request, DesktopRequest::Ping) {
+                return Ok(DesktopResponse::Pong {
+                    service_name: common::SERVICE_NAME.into(),
+                });
+            }
+            self.0.set(self.0.get() + 1);
+            Err(DesktopError::Disconnected)
+        }
+    }
+
+    #[test]
+    fn lost_rollback_reply_never_replays_but_next_read_reconnects() {
+        let calls = Cell::new(0);
+        let mut transport = ReconnectingTransport::with_policy(
+            || Ok(LostReply(&calls)),
+            ReconnectPolicy::immediate(),
+        );
+        for request in [
+            DesktopRequest::RollbackContainment {
+                action_id: "a".into(),
+            },
+            DesktopRequest::ResumeProcess {
+                action_id: "a".into(),
+            },
+            DesktopRequest::RemoveFirewallRule {
+                action_id: "a".into(),
+            },
+            DesktopRequest::RestoreQuarantine {
+                action_id: "a".into(),
+            },
+        ] {
+            calls.set(0);
+            let err = transport.roundtrip(&request).unwrap_err();
+            assert_eq!(calls.get(), 1);
+            assert!(
+                matches!(err, DesktopError::Rollback(e) if e.code == "outcome_unknown" && e.action_id.as_deref() == Some("a"))
+            );
+            assert!(!transport.is_connected());
+            transport.roundtrip(&DesktopRequest::Ping).unwrap();
+            assert!(transport.is_connected());
+        }
+    }
+
+    struct Fixed(DesktopResponse);
+    impl IpcTransport for Fixed {
+        fn roundtrip(&mut self, _: &DesktopRequest) -> Result<DesktopResponse> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn resume_requires_matching_successful_ledger_record() {
+        let id = "act-suspend-4242";
+        let request = DesktopRequest::ResumeProcess {
+            action_id: id.into(),
+        };
+        let mut mock = MockTransport::default();
+        let response = mock.roundtrip(&request).unwrap();
+        let DesktopResponse::ContainmentRolledBack { action } = response else {
+            panic!("missing mock receipt")
+        };
+        let check = |action| {
+            DesktopClient::new(Fixed(DesktopResponse::ContainmentRolledBack { action }))
+                .request(request.clone())
+        };
+        check(action.clone()).unwrap();
+        let mut wrong_id = action.clone();
+        wrong_id.action_id = "private-other".into();
+        let mut wrong_kind = action.clone();
+        wrong_kind.action_kind = ContainmentAction::BlockOutboundIp;
+        let mut active = action.clone();
+        active.status = ContainmentLedgerStatus::Active;
+        let mut failed = action;
+        failed.rollback_error = Some("private-error".into());
+        for invalid in [wrong_id, wrong_kind, active, failed] {
+            let err = check(invalid).unwrap_err();
+            assert!(!err.frontend_message().contains("private"));
+            assert!(matches!(err, DesktopError::Rollback(e) if e.code == "outcome_unknown"));
+        }
     }
 }

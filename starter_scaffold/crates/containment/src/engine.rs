@@ -2,7 +2,7 @@
 
 use crate::allowlist::{enforce_file_allowlist, enforce_process_allowlist};
 use crate::error::{ContainmentError, Result};
-use crate::firewall::{FirewallController, RecordingFirewallController};
+use crate::firewall::{validate_rule_name, FirewallController, RecordingFirewallController};
 use crate::process::{ProcessController, RecordingProcessController};
 use crate::vault::QuarantineVault;
 use chrono::{DateTime, Utc};
@@ -171,6 +171,12 @@ impl<P: ProcessController, F: FirewallController> ContainmentEngine<P, F> {
         Ok(receipt)
     }
 
+    /// Remove every tracked `403-Block-<PID>` rule for `pid`.
+    pub fn cleanup_firewall_rules_for_pid(&mut self, pid: u32) -> Result<Vec<String>> {
+        enforce_process_allowlist(Some(pid), None, None)?;
+        self.firewall.remove_rules_for_pid(pid)
+    }
+
     /// 1-click rollback: resume PIDs, remove firewall rules, restore files.
     pub fn rollback(&mut self, action_id: &str) -> Result<RollbackReceipt> {
         let mut receipt = self
@@ -187,6 +193,7 @@ impl<P: ProcessController, F: FirewallController> ContainmentEngine<P, F> {
                 self.process.resume_process_tree(*root_pid)?;
             }
             RollbackDetails::Firewall { rule_name } => {
+                validate_rule_name(rule_name)?;
                 self.firewall.remove_rule(rule_name)?;
             }
             RollbackDetails::Quarantine { vault_id, .. } => {
@@ -357,6 +364,24 @@ mod tests {
         assert!(engine.process().is_suspended(77));
         engine.rollback(&receipt.action_id).unwrap();
         assert!(!engine.process().is_suspended(77));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn firewall_rollback_rejects_tampered_rule_name() {
+        let (root, mut engine) = engine();
+        engine.remember_receipt(RollbackReceipt {
+            action_id: "tampered".into(),
+            incident_id: "inc".into(),
+            action: ContainmentAction::BlockOutboundIp,
+            executed_at: Utc::now(),
+            rolled_back: false,
+            details: RollbackDetails::Firewall {
+                rule_name: "403-Block-77-198.51.100.9;calc".into(),
+            },
+        });
+        let err = engine.rollback("tampered").unwrap_err();
+        assert!(matches!(err, ContainmentError::InvalidRuleName(_)));
         let _ = fs::remove_dir_all(root);
     }
 }

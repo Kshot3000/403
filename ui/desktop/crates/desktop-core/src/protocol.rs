@@ -1,6 +1,6 @@
 //! Desktop IPC messages.
 //!
-//! The nine `403Service` ops reuse [`common::IpcRequest`] / [`common::IpcResponse`]
+//! The ten `403Service` ops reuse [`common::IpcRequest`] / [`common::IpcResponse`]
 //! so the length-prefixed JSON codec on `\\.\pipe\403Ipc` stays byte-compatible.
 //! `ListIncidents` and `GetModelStatus` are desktop-only extensions handled by
 //! the mock transport and a named-pipe fallback.
@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 pub enum DesktopRequest {
     Ping,
     GetStatus,
+    GetScoringHealth,
+    GetAlertTree { alert_id: i64, event_id: String },
     ListAlerts { limit: u32 },
     ListQuarantine,
     ListContainmentActions { limit: u32 },
@@ -29,10 +31,39 @@ pub enum DesktopRequest {
 }
 
 impl DesktopRequest {
+    /// Only reads may be replayed. Keep this exhaustive as the protocol grows.
+    pub(crate) fn rollback_target(&self) -> Option<(&str, Option<ContainmentAction>)> {
+        match self {
+            Self::RollbackContainment { action_id } => Some((action_id, None)),
+            Self::ResumeProcess { action_id } => {
+                Some((action_id, Some(ContainmentAction::SuspendProcessTree)))
+            }
+            Self::RemoveFirewallRule { action_id } => {
+                Some((action_id, Some(ContainmentAction::BlockOutboundIp)))
+            }
+            Self::RestoreQuarantine { action_id } => {
+                Some((action_id, Some(ContainmentAction::QuarantineFile)))
+            }
+            Self::Ping
+            | Self::GetStatus
+            | Self::GetScoringHealth
+            | Self::GetAlertTree { .. }
+            | Self::ListAlerts { .. }
+            | Self::ListQuarantine
+            | Self::ListContainmentActions { .. }
+            | Self::ListIncidents { .. }
+            | Self::GetModelStatus => None,
+        }
+    }
+
     /// Convert a locked common request into the desktop envelope.
     pub fn from_common(request: IpcRequest) -> Self {
         match request {
+            IpcRequest::GetAlertTree { alert_id, event_id } => {
+                Self::GetAlertTree { alert_id, event_id }
+            }
             IpcRequest::Ping => Self::Ping,
+            IpcRequest::GetScoringHealth => Self::GetScoringHealth,
             IpcRequest::GetStatus => Self::GetStatus,
             IpcRequest::ListAlerts { limit } => Self::ListAlerts { limit },
             IpcRequest::ListQuarantine => Self::ListQuarantine,
@@ -49,7 +80,12 @@ impl DesktopRequest {
     /// Common subset understood by live `403Service`.
     pub fn as_common(&self) -> Option<IpcRequest> {
         match self {
+            Self::GetAlertTree { alert_id, event_id } => Some(IpcRequest::GetAlertTree {
+                alert_id: *alert_id,
+                event_id: event_id.clone(),
+            }),
             Self::Ping => Some(IpcRequest::Ping),
+            Self::GetScoringHealth => Some(IpcRequest::GetScoringHealth),
             Self::GetStatus => Some(IpcRequest::GetStatus),
             Self::ListAlerts { limit } => Some(IpcRequest::ListAlerts { limit: *limit }),
             Self::ListQuarantine => Some(IpcRequest::ListQuarantine),
@@ -82,7 +118,7 @@ impl DesktopRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IncidentRecord {
     pub alert: AlertRecord,
-    pub risk_score: f32,
+    pub risk_score: Option<f32>,
     pub tier2_verdict: Option<String>,
     pub tier2_summary: Option<String>,
     pub suspended: bool,
@@ -117,10 +153,37 @@ impl ModelStatus {
     }
 }
 
+/// Runtime totals supplied by the service. Never infer protection from them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScoringHealth {
+    pub backend: common::ipc::ScoringBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heuristic_reason: Option<common::ipc::HeuristicReason>,
+    pub evaluations: u64,
+    pub scoring_failures: u64,
+    pub last_score_failed: Option<bool>,
+}
+
+impl ScoringHealth {
+    pub(crate) fn consistent(&self) -> bool {
+        (self.heuristic_reason.is_none() || self.backend == common::ipc::ScoringBackend::Heuristic)
+            && self.scoring_failures <= self.evaluations
+            && match self.last_score_failed {
+                None => self.evaluations == 0,
+                Some(true) => self.scoring_failures > 0,
+                Some(false) => self.scoring_failures < self.evaluations,
+            }
+    }
+}
+
 /// Service -> UI response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DesktopResponse {
+    AlertTree {
+        tree: Option<common::ipc::AlertTree>,
+    },
+    ScoringHealth(ScoringHealth),
     Pong {
         service_name: String,
     },
@@ -129,6 +192,8 @@ pub enum DesktopResponse {
         learning_mode: bool,
         learning_remaining_secs: u64,
         alert_count: u64,
+        #[serde(default)]
+        review_health: Option<common::ipc::ReviewHealth>,
     },
     Alerts {
         alerts: Vec<AlertRecord>,
@@ -159,17 +224,33 @@ pub enum DesktopResponse {
 impl DesktopResponse {
     pub fn from_common(response: IpcResponse) -> Self {
         match response {
+            IpcResponse::AlertTree { tree } => Self::AlertTree { tree },
             IpcResponse::Pong { service_name } => Self::Pong { service_name },
+            IpcResponse::ScoringHealth {
+                backend,
+                heuristic_reason,
+                evaluations,
+                scoring_failures,
+                last_score_failed,
+            } => Self::ScoringHealth(ScoringHealth {
+                backend,
+                heuristic_reason,
+                evaluations,
+                scoring_failures,
+                last_score_failed,
+            }),
             IpcResponse::Status {
                 service_name,
                 learning_mode,
                 learning_remaining_secs,
                 alert_count,
+                review_health,
             } => Self::Status {
                 service_name,
                 learning_mode,
                 learning_remaining_secs,
                 alert_count,
+                review_health,
             },
             IpcResponse::Alerts { alerts } => Self::Alerts { alerts },
             IpcResponse::Quarantine { entries } => Self::Quarantine { entries },
@@ -232,8 +313,12 @@ mod tests {
     }
 
     #[test]
-    fn nine_service_ops_are_wire_compatible_with_common_requests() {
+    fn ten_service_ops_are_wire_compatible_with_common_requests() {
         let cases = [
+            (
+                DesktopRequest::GetScoringHealth,
+                IpcRequest::GetScoringHealth,
+            ),
             (DesktopRequest::Ping, IpcRequest::Ping),
             (DesktopRequest::GetStatus, IpcRequest::GetStatus),
             (
@@ -365,4 +450,59 @@ mod tests {
             other => panic!("expected structured rollback rejection, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn scoring_response_preserves_common_wire_shape() {
+    for (evaluations, scoring_failures, last_score_failed) in
+        [(0, 0, None), (1, 1, Some(true)), (2, 1, Some(false))]
+    {
+        let response = IpcResponse::ScoringHealth {
+            backend: common::ipc::ScoringBackend::Onnx,
+            heuristic_reason: None,
+            evaluations,
+            scoring_failures,
+            last_score_failed,
+        };
+        let wire = serde_json::to_value(&response).unwrap();
+        let mapped = DesktopResponse::from_common(response);
+        assert_eq!(serde_json::to_value(&mapped).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<DesktopResponse>(wire).unwrap(),
+            mapped
+        );
+    }
+}
+
+#[test]
+fn heuristic_reason_is_optional_and_cannot_contradict_onnx() {
+    use common::ipc::HeuristicReason;
+    let mut wire = serde_json::json!({
+        "op":"scoring_health","backend":"heuristic","evaluations":0,
+        "scoring_failures":0,"last_score_failed":null
+    });
+    let decode = |value: &serde_json::Value| {
+        let response: IpcResponse = serde_json::from_value(value.clone()).unwrap();
+        let DesktopResponse::ScoringHealth(health) = DesktopResponse::from_common(response) else {
+            panic!("expected scoring health");
+        };
+        health
+    };
+    assert_eq!(decode(&wire).heuristic_reason, None);
+    for (name, expected) in [
+        ("heuristic_only", HeuristicReason::HeuristicOnly),
+        ("model_missing", HeuristicReason::ModelMissing),
+        ("model_unavailable", HeuristicReason::ModelUnavailable),
+        ("future_private_detail", HeuristicReason::Unknown),
+    ] {
+        wire["heuristic_reason"] = serde_json::json!(name);
+        let health = decode(&wire);
+        assert!(health.consistent());
+        assert_eq!(health.heuristic_reason, Some(expected));
+        assert!(!serde_json::to_string(&health)
+            .unwrap()
+            .contains("future_private_detail"));
+    }
+    wire["backend"] = serde_json::json!("onnx");
+    assert!(!decode(&wire).consistent());
 }

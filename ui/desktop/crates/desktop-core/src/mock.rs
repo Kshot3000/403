@@ -36,10 +36,17 @@ impl MockService {
             severity: "critical".into(),
             pid: Some(4242),
             image_name: Some("locker.exe".into()),
+            lineage: vec![
+                "explorer.exe".into(),
+                "archive.exe".into(),
+                "locker.exe".into(),
+            ],
             summary: "Unsigned binary wrote high-entropy files in a short burst.".into(),
             action_taken: ContainmentAction::SuspendProcessTree,
             learning_mode: false,
             fast_path_override: true,
+            advisory: None,
+            tier1: None,
         };
         let powershell = AlertRecord {
             id: 2,
@@ -49,10 +56,17 @@ impl MockService {
             severity: "high".into(),
             pid: Some(5100),
             image_name: Some("powershell.exe".into()),
+            lineage: vec![
+                "explorer.exe".into(),
+                "document.exe".into(),
+                "powershell.exe".into(),
+            ],
             summary: "Encoded PowerShell launched from a user-writable folder.".into(),
             action_taken: ContainmentAction::BlockOutboundIp,
             learning_mode: false,
             fast_path_override: false,
+            advisory: None,
+            tier1: None,
         };
         let dropper = AlertRecord {
             id: 3,
@@ -62,10 +76,13 @@ impl MockService {
             severity: "high".into(),
             pid: Some(6200),
             image_name: Some("dropper.exe".into()),
+            lineage: vec![],
             summary: "Unsigned dropper quarantined from a public folder.".into(),
             action_taken: ContainmentAction::QuarantineFile,
             learning_mode: false,
             fast_path_override: false,
+            advisory: None,
+            tier1: None,
         };
 
         Self {
@@ -75,7 +92,7 @@ impl MockService {
             incidents: vec![
                 IncidentRecord {
                     alert: ransomware,
-                    risk_score: 0.94,
+                    risk_score: Some(0.94),
                     tier2_verdict: Some("malicious".into()),
                     tier2_summary: Some(
                         "A process wrote many high-entropy files in a few seconds.".into(),
@@ -86,7 +103,7 @@ impl MockService {
                 },
                 IncidentRecord {
                     alert: powershell,
-                    risk_score: 0.81,
+                    risk_score: Some(0.81),
                     tier2_verdict: Some("suspicious".into()),
                     tier2_summary: Some(
                         "Encoded PowerShell started and then reached an unfamiliar address.".into(),
@@ -97,7 +114,7 @@ impl MockService {
                 },
                 IncidentRecord {
                     alert: dropper,
-                    risk_score: 0.88,
+                    risk_score: Some(0.88),
                     tier2_verdict: Some("malicious".into()),
                     tier2_summary: Some(
                         "An unsigned file from a public folder was isolated in the vault.".into(),
@@ -179,14 +196,55 @@ impl MockService {
 
     pub fn handle(&mut self, request: DesktopRequest) -> DesktopResponse {
         match request {
+            DesktopRequest::GetAlertTree { alert_id, event_id } => {
+                use common::ipc::{AlertTree, ProcessBranch};
+                let tree = self
+                    .incidents
+                    .iter()
+                    .find(|i| i.alert.id == alert_id && i.alert.event_id == event_id)
+                    .and_then(|row| row.alert.image_name.clone())
+                    .map(|image_name| AlertTree {
+                        nodes: vec![
+                            ProcessBranch {
+                                image_name,
+                                parent: None,
+                            },
+                            ProcessBranch {
+                                image_name: "helper.exe".into(),
+                                parent: Some(0),
+                            },
+                            ProcessBranch {
+                                image_name: "worker.exe".into(),
+                                parent: Some(1),
+                            },
+                        ],
+                        partial: false,
+                    });
+                DesktopResponse::AlertTree { tree }
+            }
             DesktopRequest::Ping => DesktopResponse::Pong {
                 service_name: SERVICE_NAME.to_string(),
             },
+            DesktopRequest::GetScoringHealth => {
+                DesktopResponse::ScoringHealth(crate::protocol::ScoringHealth {
+                    backend: common::ipc::ScoringBackend::Heuristic,
+                    heuristic_reason: Some(common::ipc::HeuristicReason::HeuristicOnly),
+                    evaluations: 0,
+                    scoring_failures: 0,
+                    last_score_failed: None,
+                })
+            }
             DesktopRequest::GetStatus => DesktopResponse::Status {
                 service_name: SERVICE_NAME.to_string(),
                 learning_mode: self.learning_mode,
                 learning_remaining_secs: self.learning_remaining_secs,
                 alert_count: self.incidents.len() as u64,
+                review_health: Some(common::ipc::ReviewHealth {
+                    state: common::ipc::ReviewState::Off,
+                    queued: 0,
+                    admission_drops: 0,
+                    outcomes: None,
+                }),
             },
             DesktopRequest::ListAlerts { limit } => DesktopResponse::Alerts {
                 alerts: self

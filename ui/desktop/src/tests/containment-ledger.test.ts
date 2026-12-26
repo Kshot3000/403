@@ -13,6 +13,14 @@ import {
 } from "../state/containment";
 
 describe("containment ledger display and rollback errors", () => {
+  it("keeps uncertain outcomes distinct from rejection without echoing diagnostics", () => {
+    expect(formatRollbackBanner({
+      action_id: "synthetic-id",
+      code: "outcome_unknown",
+      message: "private diagnostic",
+    })).toBe("Rollback outcome unknown. Check the containment ledger before trying again.");
+  });
+
   beforeEach(() => {
     const seed = new MockBridge();
     sharedMock.connected = true;

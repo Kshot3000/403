@@ -143,11 +143,7 @@ pub fn normalize_windows_path(path: &str) -> String {
 pub fn image_basename(name_or_path: &str) -> String {
     let normalized = normalize_windows_path(name_or_path);
     let trimmed = normalized.trim_end_matches('\\');
-    trimmed
-        .rsplit('\\')
-        .next()
-        .unwrap_or(trimmed)
-        .to_string()
+    trimmed.rsplit('\\').next().unwrap_or(trimmed).to_string()
 }
 
 fn cmdline_tokens(command_line: &str) -> Vec<String> {
@@ -384,7 +380,11 @@ pub fn extract_features(window: &FeatureWindow) -> [f32; TIER1_FEATURE_COUNT] {
         } else {
             0.0
         },
-        if is_system32_path(image_path) { 1.0 } else { 0.0 },
+        if is_system32_path(image_path) {
+            1.0
+        } else {
+            0.0
+        },
         if is_office_or_browser_image(&parent_name) {
             1.0
         } else {
@@ -443,7 +443,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixture_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../schemas/tier1_feature_fixtures.json")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../schemas/tier1_feature_fixtures.json")
     }
 
     #[test]
@@ -454,7 +455,12 @@ mod tests {
         let epsilon = fixture_epsilon(&fixtures);
         for case in fixtures.cases {
             let actual = extract_features(&case.window);
-            assert_eq!(case.expected_features.len(), TIER1_FEATURE_COUNT, "{}", case.id);
+            assert_eq!(
+                case.expected_features.len(),
+                TIER1_FEATURE_COUNT,
+                "{}",
+                case.id
+            );
             assert!(
                 features_match(&actual, &case.expected_features, epsilon),
                 "{} mismatch\nactual={:?}\nexpected={:?}",

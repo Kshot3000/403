@@ -2,7 +2,7 @@
 //! Counters describe this handoff only. Provider/buffer losses before submit
 //! and processing after the output channel require separate measurements.
 
-use super::{forward_lifecycle, Lifecycle};
+use super::{forward_lifecycle_inner, kernel_process::PinnedStart, Lifecycle};
 use crate::SharedProcessTreeGraph;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -109,6 +109,7 @@ struct Observation {
     at: DateTime<Utc>,
     process: ProcessInfo,
     receipt: Receipt,
+    pin: Option<PinnedStart>,
 }
 
 #[derive(Clone)]
@@ -136,7 +137,17 @@ pub fn channel() -> (Ingress, Worker, Statistics) {
 impl Ingress {
     /// Never wait for graph access, disk, or downstream channel space.
     /// The decoder should bound fields before allocating them as well.
-    pub fn submit(&self, kind: Lifecycle, at: DateTime<Utc>, mut process: ProcessInfo) -> Submit {
+    pub fn submit(&self, kind: Lifecycle, at: DateTime<Utc>, process: ProcessInfo) -> Submit {
+        self.submit_inner(kind, at, process, None)
+    }
+
+    pub(super) fn submit_inner(
+        &self,
+        kind: Lifecycle,
+        at: DateTime<Utc>,
+        mut process: ProcessInfo,
+        pin: Option<PinnedStart>,
+    ) -> Submit {
         let totals = match kind {
             Lifecycle::Start => &self.stats.starts,
             Lifecycle::Stop { .. } => &self.stats.stops,
@@ -159,6 +170,7 @@ impl Ingress {
                     kind,
                     at,
                     process,
+                    pin,
                     receipt: Receipt(Some(Arc::clone(totals))),
                 });
                 Submit::Queued
@@ -187,9 +199,10 @@ impl Worker {
             at,
             process,
             receipt,
+            pin,
         }) = self.0.recv().await
         {
-            let accepted = forward_lifecycle(tree, tx, kind, at, process).await?;
+            let accepted = forward_lifecycle_inner(tree, tx, kind, at, process, pin).await?;
             receipt.finish(accepted);
         }
         Ok(())

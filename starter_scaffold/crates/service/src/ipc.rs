@@ -30,14 +30,48 @@ pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcR
         IpcRequest::Ping => IpcResponse::Pong {
             service_name: SERVICE_NAME.to_string(),
         },
-        IpcRequest::GetStatus => match status_response(&runtime.store) {
+        IpcRequest::GetAlertTree { alert_id, event_id } => IpcResponse::AlertTree {
+            tree: runtime.lineages.current_tree(alert_id, &event_id),
+        },
+        IpcRequest::GetScoringHealth => {
+            use common::ipc::{HeuristicReason, ScoringBackend};
+            use inference::Tier1BackendStatus;
+            let health = &runtime.scoring_health;
+            let (backend, heuristic_reason) = match runtime.scorer.backend_status() {
+                Tier1BackendStatus::OnnxLoaded => (ScoringBackend::Onnx, None),
+                Tier1BackendStatus::HeuristicOnly => (
+                    ScoringBackend::Heuristic,
+                    Some(HeuristicReason::HeuristicOnly),
+                ),
+                Tier1BackendStatus::FallbackModelMissing => (
+                    ScoringBackend::Heuristic,
+                    Some(HeuristicReason::ModelMissing),
+                ),
+                Tier1BackendStatus::FallbackModelUnavailable => (
+                    ScoringBackend::Heuristic,
+                    Some(HeuristicReason::ModelUnavailable),
+                ),
+            };
+            IpcResponse::ScoringHealth {
+                backend,
+                heuristic_reason,
+                evaluations: health.evaluations,
+                scoring_failures: health.scoring_failures,
+                last_score_failed: health.last_score_failed,
+            }
+        }
+        IpcRequest::GetStatus => match status_response(runtime) {
             Ok(response) => response,
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },
         },
         IpcRequest::ListAlerts { limit } => match runtime.store.list_alerts(limit.max(1)) {
-            Ok(alerts) => IpcResponse::Alerts { alerts },
+            Ok(mut alerts) => {
+                runtime.triage.attach_reviews(&mut alerts);
+                runtime.lineages.attach(&mut alerts);
+                IpcResponse::Alerts { alerts }
+            }
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },
@@ -73,13 +107,15 @@ pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcR
     }
 }
 
-fn status_response(store: &BaselineStore) -> Result<IpcResponse> {
+fn status_response(runtime: &ServiceRuntime) -> Result<IpcResponse> {
+    let store = &runtime.store;
     let now = Utc::now();
     Ok(IpcResponse::Status {
         service_name: SERVICE_NAME.to_string(),
         learning_mode: store.is_learning_mode(now)?,
         learning_remaining_secs: store.learning_remaining_secs(now)?,
         alert_count: store.alert_count()?,
+        review_health: Some(runtime.triage.health()),
     })
 }
 
@@ -514,6 +550,100 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires approved local ORT_DYLIB_PATH and synthetic TIER1_ONNX_PATH"]
+    fn loaded_classifier_omits_heuristic_reason_before_first_score() {
+        let (vault, mut runtime) = runtime_with_learning();
+        let path = std::env::var_os("TIER1_ONNX_PATH").expect("synthetic classifier");
+        runtime.scorer = inference::Tier1Scorer::from_classifier_path(path).unwrap();
+        let response = handle_request(&mut runtime, IpcRequest::GetScoringHealth);
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({"op":"scoring_health","backend":"onnx",
+                "evaluations":0,"scoring_failures":0,"last_score_failed":null})
+        );
+        drop(runtime);
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn scoring_health_wire_is_read_only_and_runtime_local() {
+        let (vault, mut runtime) = runtime_with_learning();
+        let query = |runtime: &mut ServiceRuntime| {
+            let mut request = Vec::new();
+            write_frame(&mut request, &IpcRequest::GetScoringHealth).unwrap();
+            assert_eq!(&request[4..], br#"{"op":"get_scoring_health"}"#);
+            let mut duplex = Duplex::new(request);
+            serve_one(&mut duplex, runtime).unwrap();
+            read_frame::<_, serde_json::Value>(&mut Cursor::new(duplex.output)).unwrap()
+        };
+        let initial = serde_json::json!({"op":"scoring_health","backend":"heuristic",
+            "heuristic_reason":"heuristic_only",
+            "evaluations":0,"scoring_failures":0,"last_score_failed":null});
+        assert_eq!(query(&mut runtime), initial);
+        runtime.scoring_health.record(true);
+        let failed = serde_json::json!({"op":"scoring_health","backend":"heuristic",
+            "heuristic_reason":"heuristic_only",
+            "evaluations":1,"scoring_failures":1,"last_score_failed":true});
+        assert_eq!(query(&mut runtime), failed);
+        assert_eq!(query(&mut runtime), failed);
+        assert_eq!(runtime.store.alert_count().unwrap(), 0);
+        let (other_vault, mut other) = runtime_with_learning();
+        assert_eq!(query(&mut other), initial);
+
+        // Compare the entire response so neither the path nor loader errors can leak.
+        let path = other_vault.join("private-fixture.onnx");
+        let mut expected = initial.clone();
+        for reason in ["model_missing", "model_unavailable"] {
+            if reason == "model_unavailable" {
+                fs::write(&path, b"ordinary text").unwrap();
+            }
+            other.scorer = inference::Tier1Scorer::load_from_candidates([path.clone()]);
+            expected["heuristic_reason"] = serde_json::json!(reason);
+            assert_eq!(query(&mut other), expected);
+            other.scoring_health.record(false);
+            expected["evaluations"] = serde_json::json!(other.scoring_health.evaluations);
+            expected["last_score_failed"] = serde_json::json!(false);
+            assert_eq!(query(&mut other), expected);
+        }
+        let _ = fs::remove_dir_all(vault);
+        let _ = fs::remove_dir_all(other_vault);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn scoring_health_counts_active_and_historical_scores_but_skips_bookkeeping() {
+        let (vault, mut runtime) = runtime_with_learning();
+        runtime.scoring_health.record(true);
+        let mut event = sample_event(4242, "fixture.exe", r"C:\Synthetic\fixture.exe");
+        let observation = PipelineObservation {
+            parent_image_name: None,
+            mutation_count_3s: 0,
+            avg_entropy_3s: 0.0,
+            opened_lsass_handle: false,
+            now: event.timestamp_utc,
+        };
+        for kind in [EventType::ProcessStop, EventType::NetworkDisconnect] {
+            event.event_type = kind;
+            process_event(&mut runtime, &event, observation.clone()).unwrap();
+        }
+        assert_eq!(runtime.scoring_health.last_score_failed, Some(true));
+        event.event_type = EventType::FileWriteBurst;
+        process_event(&mut runtime, &event, observation.clone()).unwrap();
+        crate::pipeline::process_historical_event(&mut runtime, &event, observation).unwrap();
+        assert_eq!(
+            handle_request(&mut runtime, IpcRequest::GetScoringHealth),
+            IpcResponse::ScoringHealth {
+                backend: common::ipc::ScoringBackend::Heuristic,
+                heuristic_reason: Some(common::ipc::HeuristicReason::HeuristicOnly),
+                evaluations: 3,
+                scoring_failures: 1,
+                last_score_failed: Some(false)
+            }
+        );
+        let _ = fs::remove_dir_all(vault);
+    }
+
+    #[test]
     fn list_alerts_returns_inserted_rows() {
         let (vault, runtime) = runtime_with_learning();
         runtime
@@ -552,7 +682,9 @@ mod tests {
                 learning_mode,
                 learning_remaining_secs,
                 alert_count,
+                review_health,
             } => {
+                assert_eq!(review_health.unwrap().state, common::ipc::ReviewState::Off);
                 assert_eq!(service_name, SERVICE_NAME);
                 assert!(learning_mode);
                 assert!(learning_remaining_secs > 0);
@@ -754,5 +886,107 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             self.output.flush()
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn tree_request_is_read_only_and_pinned_to_the_alert_lifetime() {
+        let (vault, mut runtime) = runtime_with_learning();
+        let tree = Arc::new(crate::SharedProcessTreeGraph::new());
+        runtime.lineages.bind(&tree);
+        let event = sample_event(42, "fixture.exe", r"C:\Users\Public\fixture.exe");
+        let at = event.timestamp_utc;
+        tree.with_graph_mut(|g| {
+            g.record_process_start(42, 1000, "fixture.exe", &event.process.image_path, None, at);
+        });
+        let result = process_event(
+            &mut runtime,
+            &event,
+            PipelineObservation {
+                parent_image_name: None,
+                mutation_count_3s: 0,
+                avg_entropy_3s: 0.0,
+                opened_lsass_handle: false,
+                now: at,
+            },
+        )
+        .unwrap();
+        let id = result.alert_ids[0];
+        let query = |rt: &mut ServiceRuntime, event_id: Uuid| {
+            let mut request = Vec::new();
+            write_frame(
+                &mut request,
+                &IpcRequest::GetAlertTree {
+                    alert_id: id,
+                    event_id: event_id.to_string(),
+                },
+            )
+            .unwrap();
+            let mut duplex = Duplex::new(request);
+            serve_one(&mut duplex, rt).unwrap();
+            let payload = std::str::from_utf8(&duplex.output[4..]).unwrap();
+            assert!(!payload.contains("private") && !payload.contains("pid"));
+            let IpcResponse::AlertTree { tree } =
+                read_frame(&mut Cursor::new(duplex.output)).unwrap()
+            else {
+                panic!("unexpected reply")
+            };
+            tree
+        };
+        assert!(query(&mut runtime, Uuid::new_v4()).is_none());
+        assert_eq!(query(&mut runtime, event.event_id).unwrap().nodes.len(), 1);
+        tree.with_graph_mut(|g| {
+            assert!(query(&mut runtime, event.event_id).is_none());
+            for (pid, parent, name) in [
+                (43, 42, "a.exe"),
+                (44, 42, "b.exe"),
+                (45, 43, "leaf.exe"),
+                (46, 42, "stopped.exe"),
+            ] {
+                g.record_process_start(
+                    pid,
+                    parent,
+                    name,
+                    r"C:\private\tool.exe",
+                    Some("private args".into()),
+                    at,
+                );
+            }
+            g.record_process_stop(46, at);
+        });
+        let snapshot = query(&mut runtime, event.event_id).unwrap();
+        assert!(!snapshot.partial);
+        assert_eq!(
+            snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.image_name.as_str(), n.parent))
+                .collect::<Vec<_>>(),
+            [
+                ("fixture.exe", None),
+                ("a.exe", Some(0)),
+                ("b.exe", Some(0)),
+                ("leaf.exe", Some(1))
+            ]
+        );
+        tree.with_graph_mut(|g| g.record_process_stop(42, at));
+        assert!(query(&mut runtime, event.event_id).is_none());
+        tree.with_graph_mut(|g| {
+            g.record_process_start(
+                42,
+                1000,
+                "fixture.exe",
+                &event.process.image_path,
+                None,
+                at + chrono::Duration::seconds(1),
+            )
+        });
+        assert!(query(&mut runtime, event.event_id).is_none());
+        assert!(runtime
+            .store
+            .list_containment_actions(10)
+            .unwrap()
+            .is_empty());
+        let _ = fs::remove_dir_all(vault);
     }
 }

@@ -21,7 +21,6 @@ use common::{
 };
 use containment::{ContainmentRequest, MockProcess, ProcessController};
 use inference::Tier1Scorer;
-use service::authenticode::AuthenticodeCache;
 use service::baseline::NewContainmentAction;
 use service::guardrails::GuardrailRule;
 use service::ipc::handle_request;
@@ -57,8 +56,10 @@ impl Lab {
         let runtime = ServiceRuntime {
             store,
             scorer: Tier1Scorer::fallback(),
+            scoring_health: Default::default(),
+            triage: Default::default(),
+            lineages: Default::default(),
             engine,
-            authenticode: AuthenticodeCache::platform_default(),
         };
         let started = t0();
         runtime
@@ -419,7 +420,8 @@ fn t02_ransomware_fast_path_suspends_during_learning_and_rolls_back() {
         outcome.decision.action,
         ContainmentAction::SuspendProcessTree
     );
-    assert!(outcome.tier2_recommended);
+    assert!(!outcome.tier2_recommended);
+    assert!(!outcome.alert_ids.is_empty());
     assert!(lab.runtime.engine.process().is_suspended(4100));
     let record = outcome.containment.expect("ransomware ledger row");
     assert_eq!(record.action_kind, ContainmentAction::SuspendProcessTree);

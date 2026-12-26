@@ -1,6 +1,7 @@
 import { parseInvokeError } from "./errors";
 import { sharedMock } from "./mock";
 import type {
+  AlertTree,
   ContainmentLedgerRecord,
   DesktopSnapshot,
   RollbackResult,
@@ -31,6 +32,24 @@ async function dispatch(
     }
   }
   switch (command) {
+    case "get_alert_tree": {
+      const row = sharedMock.incidents.find(({ alert }) =>
+        alert.id === payload.alert_id && alert.event_id === payload.event_id,
+      );
+      if (!sharedMock.connected || !row?.alert.image_name) return null;
+      return {
+        nodes: [
+          { image_name: row.alert.image_name, parent: null },
+          { image_name: "helper.exe", parent: 0 },
+          { image_name: "worker.exe", parent: 1 },
+        ],
+        partial: false,
+      };
+    }
+    case "set_assessments_hidden":
+      if (typeof payload.hidden !== "boolean") throw new Error("Invalid visibility preference");
+      sharedMock.assessmentsHidden = payload.hidden;
+      return sharedMock.snapshot();
     case "get_snapshot":
       return sharedMock.snapshot();
     case "list_containment_actions":
@@ -52,6 +71,12 @@ async function dispatch(
     default:
       throw new Error(`unknown command ${command}`);
   }
+}
+
+export async function setAssessmentsHidden(hidden: boolean): Promise<DesktopSnapshot> {
+  const snapshot = await dispatch("set_assessments_hidden", { hidden }) as DesktopSnapshot;
+  if (snapshot.assessments_hidden !== hidden) throw new Error("Visibility change unconfirmed");
+  return snapshot;
 }
 
 export async function getSnapshot(): Promise<DesktopSnapshot> {
@@ -86,4 +111,8 @@ export async function minimizeToTray(): Promise<DesktopSnapshot> {
 
 export function isTauriRuntime(): boolean {
   return tauriInvoke() !== null;
+}
+
+export async function getAlertTree(id: number, event: string): Promise<AlertTree | null> {
+  return (await dispatch("get_alert_tree", { alert_id: id, event_id: event })) as AlertTree | null;
 }

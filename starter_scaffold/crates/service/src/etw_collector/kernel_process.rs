@@ -19,6 +19,11 @@ const PROVIDER: Uuid = match Uuid::try_parse(GUID_KERNEL_PROCESS) {
     Err(_) => panic!("invalid Kernel-Process GUID"),
 };
 
+/// Metadata check only. Full payload validation stays on the decoder worker.
+pub(super) fn supported_lifecycle(provider: Uuid, id: u16, version: u8) -> bool {
+    provider == PROVIDER && matches!((id, version), (1, 0..=3) | (2, 0..=2))
+}
+
 /// Creation time is the payload FILETIME, including its 100 ns precision.
 /// Sequence numbers distinguish generations on newer provider versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,11 +114,76 @@ impl<'a> Fields<'a> {
     }
 }
 
+// Borrow the image bytes so overflow handling can validate a start
+// without allocating or retaining a path in the callback.
+enum Parsed<'a> {
+    Start {
+        instance: Instance,
+        parent_pid: u32,
+        image: &'a [u8],
+    },
+    Stop {
+        instance: Instance,
+        exit: DateTime<Utc>,
+    },
+}
+
+fn read_image(image: &[u8], mut emit: impl FnMut(char)) -> Result<(), Error> {
+    let mut last = None;
+    for unit in char::decode_utf16(
+        image
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes),
+    ) {
+        let ch = unit.map_err(|_| Error::Image)?;
+        emit(ch);
+        last = Some(ch);
+    }
+    if matches!(last, None | Some('\\' | '/')) {
+        return Err(Error::Image);
+    }
+    Ok(())
+}
+
+pub(super) fn start_identity(provider: Uuid, version: u8, data: &[u8]) -> Result<Instance, Error> {
+    let Parsed::Start {
+        instance, image, ..
+    } = parse(provider, 1, version, data)?
+    else {
+        return Err(Error::Unsupported);
+    };
+    read_image(image, |_| {})?;
+    Ok(instance)
+}
+
 /// Use a canonical UUID (convert Windows GUID fields before calling).
 /// Only the listed manifest versions are accepted. Unknown layouts must
 /// be counted separately by the provider adapter, never guessed by length.
 pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Record, Error> {
-    if provider != PROVIDER || !matches!((id, version), (1, 0..=3) | (2, 0..=2)) {
+    match parse(provider, id, version, data)? {
+        Parsed::Stop { instance, exit } => Ok(Record::Stop { instance, exit }),
+        Parsed::Start {
+            instance,
+            parent_pid,
+            image,
+        } => {
+            let mut image_path = String::with_capacity(image.len() / 2 * 3);
+            read_image(image, |ch| image_path.push(ch))?;
+            image_path.shrink_to_fit();
+            Ok(Record::Start {
+                instance,
+                parent_pid,
+                image_path,
+            })
+        }
+    }
+}
+
+fn parse(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Parsed<'_>, Error> {
+    if !supported_lifecycle(provider, id, version) {
         return Err(Error::Unsupported);
     }
     if data.len() > u16::MAX as usize {
@@ -145,7 +215,7 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
         let end = f.0.iter().position(|b| *b == 0).ok_or(Error::Truncated)?;
         f.take(end + 1)?;
         f.finish()?;
-        return Ok(Record::Stop { instance, exit });
+        return Ok(Parsed::Stop { instance, exit });
     }
 
     let parent_pid = f.u32()?;
@@ -176,26 +246,21 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
     if image.is_empty() || image.len() > 8192 {
         return Err(Error::Image);
     }
-    let mut image_path = String::with_capacity(image.len() / 2 * 3);
-    for unit in char::decode_utf16(
-        image
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes),
-    ) {
-        image_path.push(unit.map_err(|_| Error::Image)?);
-    }
-    image_path.shrink_to_fit();
-    if image_path.ends_with(['\\', '/']) {
-        return Err(Error::Image);
-    }
-    Ok(Record::Start {
+    Ok(Parsed::Start {
         instance,
         parent_pid,
-        image_path,
+        image,
     })
+}
+
+/// Only the handle-bound verifier can construct this admission token.
+/// It travels with the checked record, never through the wire schema.
+pub(super) struct PinnedStart(Instance);
+
+impl PinnedStart {
+    pub(super) fn matches(&self, pid: u32, created: DateTime<Utc>) -> bool {
+        self.0.pid == pid && self.0.created == created
+    }
 }
 
 /// Result supplied by an offline verifier. A lookup error, an unsupported
@@ -255,7 +320,7 @@ impl ProcessPairs {
         if instance != evidence.instance || image_path != evidence.image_path {
             return Err(Error::Mismatch);
         }
-        self.admit_start(instance, parent_pid, image_path, evidence.signature)
+        self.admit_start(instance, parent_pid, image_path, evidence.signature, None)
     }
 
     fn admit_start(
@@ -264,6 +329,7 @@ impl ProcessPairs {
         parent_pid: u32,
         image_path: String,
         signature: Signature,
+        pin: Option<PinnedStart>,
     ) -> Result<Submit, Error> {
         let is_signed = match signature {
             Signature::Verified => true,
@@ -304,9 +370,9 @@ impl ProcessPairs {
         if next_bytes > Self::MAX_STRING_BYTES {
             return Err(Error::Capacity);
         }
-        let outcome = self
-            .input
-            .submit(Lifecycle::Start, instance.created, process.clone());
+        let outcome =
+            self.input
+                .submit_inner(Lifecycle::Start, instance.created, process.clone(), pin);
         if outcome == Submit::Queued {
             self.active.insert(instance.pid, (instance, process));
             self.string_bytes = next_bytes;
@@ -406,6 +472,7 @@ mod tests {
             else {
                 panic!()
             };
+            assert_eq!(start_identity(PROVIDER, v, &start(v)).unwrap(), instance);
             assert_eq!(instance.pid, 42);
             assert_eq!(instance.created.timestamp(), 1_704_067_200);
             assert_eq!(instance.created.timestamp_subsec_nanos(), 100);

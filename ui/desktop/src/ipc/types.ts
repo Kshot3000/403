@@ -1,6 +1,9 @@
 export type TrayState =
   | "disconnected"
-  | "protected"
+  | "scoring_unavailable"
+  | "awaiting_score"
+  | "score_failed"
+  | "score_succeeded"
   | "triage_active"
   | "action_required";
 
@@ -23,15 +26,17 @@ export interface AlertRecord {
   severity: string;
   pid: number | null;
   image_name: string | null;
+  lineage?: string[];
   summary: string;
   action_taken: string;
   learning_mode: boolean;
   fast_path_override: boolean;
+  tier1?: { value: number; source: "onnx" | "heuristic" | "error_fallback" | "other" };
 }
 
 export interface IncidentRecord {
   alert: AlertRecord;
-  risk_score: number;
+  risk_score: number | null;
   tier2_verdict: string | null;
   tier2_summary: string | null;
   suspended: boolean;
@@ -81,13 +86,35 @@ export interface ModelStatus {
   models_dir: string;
 }
 
+export interface ScoringHealth {
+  heuristic_reason?: "heuristic_only" | "model_missing" | "model_unavailable" | "unknown" | null;
+  backend: "onnx" | "heuristic" | "unknown";
+  evaluations: number;
+  scoring_failures: number;
+  last_score_failed: boolean | null;
+}
+
 export interface DesktopSnapshot {
+  review_health?: {
+    state: "off" | "waiting" | "reviewing" | "stopped" | "unknown";
+    queued: number;
+    admission_drops: number;
+    outcomes?: {
+      published: number;
+      expired: number;
+      unavailable: number;
+      rejected: number;
+      backpressure: number;
+    } | null;
+  } | null;
+  scoring_health?: ScoringHealth | null;
   product: string;
   ui_binary: string;
   service_name: string;
   pipe_name: string;
   vault_dir: string;
   connected: boolean;
+  assessments_hidden?: boolean;
   learning_mode: boolean;
   learning_remaining_secs: number;
   alert_count: number;
@@ -105,4 +132,9 @@ export interface RollbackResult {
   detail: string;
   action: ContainmentLedgerRecord;
   snapshot: DesktopSnapshot;
+}
+
+export interface AlertTree {
+  nodes: { image_name: string; parent: number | null }[];
+  partial: boolean;
 }

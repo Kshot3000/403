@@ -5,7 +5,7 @@
 //! them. Live `ferrisetw` / Win32 / Named Pipe collection is compiled only
 //! for Windows targets.
 
-pub mod authenticode;
+pub mod alert_lineage;
 pub mod baseline;
 pub mod engine;
 pub mod etw_collector;
@@ -15,11 +15,8 @@ pub mod pipeline;
 pub mod process_tree;
 pub mod runtime;
 pub mod scm;
+pub mod triage;
 
-pub use authenticode::{
-    AuthenticodeCache, AuthenticodeCacheConfig, AuthenticodeVerdict, AuthenticodeVerifier,
-    OfflineFallbackVerifier, OfflineWinTrustPolicy, SignatureInfo,
-};
 pub use baseline::{BaselinePruneReport, BaselineStore, WalCheckpointReport};
 pub use engine::ingest_event;
 pub use etw_collector::start_etw_pipeline;

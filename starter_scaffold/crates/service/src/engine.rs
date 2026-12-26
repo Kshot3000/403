@@ -16,30 +16,6 @@ pub fn ingest_event(
     opened_lsass_handle: bool,
     now: DateTime<Utc>,
 ) -> Result<GuardrailDecision> {
-    store.ensure_learning_mode_started(now)?;
-    store.prune_expired_baseline(now)?;
-
-    if let Some(sha256) = event.process.sha256.as_deref() {
-        store.observe_binary(
-            &BaselineBinary {
-                sha256: sha256.to_string(),
-                image_path: event.process.image_path.clone(),
-                image_name: event.process.image_name.clone(),
-                is_signed: event.process.is_signed,
-                signer_name: event.process.signer_name.clone(),
-            },
-            now,
-        )?;
-    }
-    if let Some(domain) = event
-        .network_detail
-        .as_ref()
-        .and_then(|detail| detail.dns_domain.as_deref())
-    {
-        store.observe_domain(domain, now)?;
-    }
-
-    let learning_mode = store.is_learning_mode(now)?;
     let observation = GuardrailObservation {
         process: event.process.clone(),
         parent_image_name,
@@ -47,24 +23,94 @@ pub fn ingest_event(
         avg_entropy_3s,
         opened_lsass_handle,
     };
-    let decision = evaluate(&observation, learning_mode);
-    if decision.triggered() {
-        for hit in &decision.hits {
-            store.insert_alert(NewAlert {
-                event_id: &event.event_id.to_string(),
-                timestamp: event.timestamp_utc,
-                rule_id: hit.rule.id(),
-                severity: hit.rule.severity(),
-                pid: Some(event.process.pid),
-                image_name: Some(event.process.image_name.as_str()),
-                summary: &hit.summary,
-                action_taken: decision.action,
-                learning_mode,
-                fast_path_override: decision.fast_path_override,
-            })?;
+    ingest_observation(
+        store,
+        event,
+        observation,
+        now,
+        ObservationMode::Active,
+        None,
+    )
+    .map(|(decision, _)| decision)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservationMode {
+    Active,
+    Exited,
+    ScoringFailed,
+}
+
+pub(crate) fn ingest_observation(
+    store: &BaselineStore,
+    event: &TelemetryEvent,
+    observation: GuardrailObservation,
+    now: DateTime<Utc>,
+    mode: ObservationMode,
+    score: Option<common::ipc::AlertScore>,
+) -> Result<(GuardrailDecision, Vec<i64>)> {
+    // A failed evaluation must not teach the baseline that a new binary
+    // or domain is familiar before the next successful score.
+    if mode != ObservationMode::ScoringFailed {
+        store.ensure_learning_mode_started(now)?;
+        store.prune_expired_baseline(now)?;
+
+        if let Some(sha256) = event.process.sha256.as_deref() {
+            store.observe_binary(
+                &BaselineBinary {
+                    sha256: sha256.to_string(),
+                    image_path: event.process.image_path.clone(),
+                    image_name: event.process.image_name.clone(),
+                    is_signed: event.process.is_signed,
+                    signer_name: event.process.signer_name.clone(),
+                },
+                now,
+            )?;
+        }
+        if let Some(domain) = event
+            .network_detail
+            .as_ref()
+            .and_then(|detail| detail.dns_domain.as_deref())
+        {
+            store.observe_domain(domain, now)?;
         }
     }
-    Ok(decision)
+    let learning_mode = store.is_learning_mode(now)?;
+    let mut decision = evaluate(&observation, learning_mode);
+    // Apply the policy before persisting any alert or exposing an override.
+    if mode != ObservationMode::Active {
+        decision.action = common::ContainmentAction::LogOnly;
+        decision.fast_path_override = false;
+        for hit in &mut decision.hits {
+            hit.fast_path_override = false;
+            if mode == ObservationMode::ScoringFailed {
+                hit.summary.push_str(" (Tier 1 scoring failed, log only)");
+            }
+        }
+    }
+    let mut ids = Vec::with_capacity(decision.hits.len());
+    if decision.triggered() {
+        for hit in &decision.hits {
+            ids.push(store.insert_scored_alert(
+                NewAlert {
+                    event_id: &event.event_id.to_string(),
+                    timestamp: event.timestamp_utc,
+                    rule_id: hit.rule.id(),
+                    severity: hit.rule.severity(),
+                    pid: Some(event.process.pid),
+                    image_name: Some(event.process.image_name.as_str()),
+                    summary: &hit.summary,
+                    action_taken: decision.action,
+                    learning_mode,
+                    fast_path_override: decision.fast_path_override,
+                },
+                score,
+            )?);
+        }
+    }
+    // Preserve newest-first ordering for the containment ledger.
+    ids.reverse();
+    Ok((decision, ids))
 }
 
 #[cfg(test)]

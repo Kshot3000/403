@@ -1,10 +1,8 @@
-//! Shared service runtime: baseline store, Tier 1 scorer, Authenticode cache,
-//! and containment engine.
+//! Shared service runtime: baseline store, Tier 1 scorer, and containment engine.
 //!
 //! Linux CI uses the recording containment backends. Windows builds wire the
 //! real `#[cfg(windows)]` process, firewall, and vault controllers.
 
-use crate::authenticode::AuthenticodeCache;
 use crate::baseline::BaselineStore;
 use anyhow::{Context, Result};
 use containment::default_vault_root;
@@ -26,12 +24,32 @@ pub type PlatformContainmentEngine = containment::RecordingContainmentEngine;
 pub type PlatformContainmentEngine =
     ContainmentEngine<WindowsProcessController, WindowsFirewallController>;
 
+/// Bounded per-runtime accounting. Access uses the existing runtime lock.
+#[derive(Default)]
+pub struct ScoringHealth {
+    pub(crate) evaluations: u64,
+    pub(crate) scoring_failures: u64,
+    pub(crate) last_score_failed: Option<bool>,
+}
+
+impl ScoringHealth {
+    pub(crate) fn record(&mut self, failed: bool) {
+        self.evaluations = self.evaluations.saturating_add(1);
+        if failed {
+            self.scoring_failures = self.scoring_failures.saturating_add(1);
+        }
+        self.last_score_failed = Some(failed);
+    }
+}
+
 /// In-process state shared by the telemetry loop and `\\.\pipe\403Ipc`.
 pub struct ServiceRuntime {
     pub store: BaselineStore,
     pub scorer: Tier1Scorer,
+    pub scoring_health: ScoringHealth,
+    pub triage: crate::triage::TriageQueue,
+    pub lineages: crate::alert_lineage::AlertLineages,
     pub engine: PlatformContainmentEngine,
-    pub authenticode: AuthenticodeCache,
 }
 
 /// Shared runtime handle used by the IPC dispatcher and event loop.
@@ -44,9 +62,11 @@ impl ServiceRuntime {
         let engine = open_engine(vault_root.as_ref())?;
         let mut runtime = Self {
             store,
+            scoring_health: ScoringHealth::default(),
+            triage: Default::default(),
+            lineages: Default::default(),
             scorer: Tier1Scorer::load_default(),
             engine,
-            authenticode: AuthenticodeCache::platform_default(),
         };
         runtime.rehydrate_engine_ledger()?;
         Ok(runtime)
@@ -58,16 +78,12 @@ impl ServiceRuntime {
         let engine = open_engine(vault_root.as_ref())?;
         Ok(Self {
             store,
+            scoring_health: ScoringHealth::default(),
+            triage: Default::default(),
+            lineages: Default::default(),
             scorer: Tier1Scorer::fallback(),
             engine,
-            authenticode: AuthenticodeCache::platform_default(),
         })
-    }
-
-    /// Replace the Authenticode cache without changing the other runtime handles.
-    pub fn with_authenticode_cache(mut self, authenticode: AuthenticodeCache) -> Self {
-        self.authenticode = authenticode;
-        self
     }
 
     pub fn vault_root(&self) -> &Path {

@@ -44,7 +44,51 @@ if (-not $service) {
     } else {
         Add-Pass "403Service binary is 403d.exe"
     }
+    $failure = & sc.exe qfailure 403Service
+    if ($LASTEXITCODE -ne 0 -or ($failure -join "`n") -notmatch "RESTART") {
+        Add-Failure "403Service failure recovery is not set to restart"
+    } else {
+        Add-Pass "403Service failure recovery restarts the service"
+    }
 }
+
+$serviceExe = Join-Path $InstallDir "403d.exe"
+if (-not (Test-Path -LiteralPath $serviceExe)) {
+    Add-Failure "Service binary missing: $serviceExe"
+} else {
+    Add-Pass "Service binary present: $serviceExe"
+}
+
+$cleanup = Join-Path $InstallDir "Invoke-403UninstallCleanup.ps1"
+if (-not (Test-Path -LiteralPath $cleanup)) {
+    Add-Failure "Uninstall cleanup script missing: $cleanup"
+} else {
+    Add-Pass "Uninstall cleanup script present"
+}
+
+function Test-UsersCannotWrite {
+    param([string]$Path, [string]$Label)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        Add-Failure "$Label directory missing: $Path"
+        return
+    }
+    $acl = Get-Acl -Path $Path
+    $writers = @($acl.Access) | Where-Object {
+        $_.AccessControlType -eq "Allow" -and
+        $_.IdentityReference.Value -match '\\Users$|Everyone|Authenticated Users' -and
+        $_.FileSystemRights.ToString() -match "Write|Modify|FullControl|Delete"
+    }
+    if ($writers) {
+        Add-Failure "$Label DACL allows Users/Everyone write: $Path"
+    } else {
+        Add-Pass "$Label DACL denies Users write: $Path"
+    }
+}
+
+Test-UsersCannotWrite -Path $InstallDir -Label "Install folder"
+Test-UsersCannotWrite -Path "C:\ProgramData\403" -Label "Data root"
+Test-UsersCannotWrite -Path "C:\ProgramData\403\models" -Label "Models"
+Test-UsersCannotWrite -Path "C:\ProgramData\403\data" -Label "App data"
 
 $vault = "C:\ProgramData\403\Vault"
 if (-not (Test-Path $vault)) {

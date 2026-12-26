@@ -2,10 +2,14 @@
 //!
 //! Production Windows builds call `NtSuspendProcess` / `NtResumeProcess`.
 //! Linux tests use [`RecordingProcessController`].
+//!
+//! Every mutating path pins a process lifetime (PID + image + start token)
+//! so a reused PID cannot be suspended, resumed, or terminated as if it were
+//! the original incident. Resume is scoped to the requested tree.
 
 use crate::allowlist::enforce_process_allowlist;
 use crate::error::{ContainmentError, Result};
-use common::is_protected_containment_target;
+use common::{is_protected_containment_target, process_file_name};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Suspend, resume, and terminate process trees.
@@ -37,12 +41,33 @@ pub struct MockProcess {
     pub image_path: String,
 }
 
+/// Snapshot identity used to walk trees and pin a PID lifetime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub image_name: String,
+    pub image_path: String,
+    /// Process creation token. Zero means the token was unavailable.
+    pub start_token: u64,
+}
+
+/// One frozen process, bound to the tree root that suspended it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SuspendedTarget {
+    identity: ProcessIdentity,
+    root_pid: u32,
+}
+
 /// Deterministic cross-platform controller that records every operation.
 #[derive(Debug, Default)]
 pub struct RecordingProcessController {
     processes: HashMap<u32, MockProcess>,
     children: HashMap<u32, Vec<u32>>,
+    generations: HashMap<u32, u64>,
+    next_generation: u64,
     suspended: HashSet<u32>,
+    suspended_targets: HashMap<u32, SuspendedTarget>,
     terminated: HashSet<u32>,
     pub operations: Vec<String>,
 }
@@ -53,12 +78,19 @@ impl RecordingProcessController {
     }
 
     pub fn insert(&mut self, process: MockProcess) {
-        if process.parent_pid != 0 && process.parent_pid != process.pid {
-            self.children
-                .entry(process.parent_pid)
-                .or_default()
-                .push(process.pid);
+        if let Some(previous) = self.processes.get(&process.pid) {
+            if let Some(kids) = self.children.get_mut(&previous.parent_pid) {
+                kids.retain(|child| *child != process.pid);
+            }
         }
+        if process.parent_pid != 0 && process.parent_pid != process.pid {
+            let kids = self.children.entry(process.parent_pid).or_default();
+            if !kids.contains(&process.pid) {
+                kids.push(process.pid);
+            }
+        }
+        self.next_generation = self.next_generation.saturating_add(1);
+        self.generations.insert(process.pid, self.next_generation);
         self.processes.insert(process.pid, process);
     }
 
@@ -70,58 +102,85 @@ impl RecordingProcessController {
         &self.suspended
     }
 
-    fn tree_pids(&self, root: u32) -> Vec<u32> {
-        let mut ordered = Vec::new();
-        let mut seen = HashSet::new();
-        let mut queue = VecDeque::from([root]);
-        while let Some(pid) = queue.pop_front() {
-            if !seen.insert(pid) {
-                continue;
-            }
-            ordered.push(pid);
-            if let Some(kids) = self.children.get(&pid) {
-                let mut kids = kids.clone();
-                kids.sort_unstable();
-                queue.extend(kids);
-            }
-        }
-        ordered
+    fn snapshot(&self) -> Vec<ProcessIdentity> {
+        let mut identities: Vec<ProcessIdentity> = self
+            .processes
+            .values()
+            .map(|proc| ProcessIdentity {
+                pid: proc.pid,
+                parent_pid: proc.parent_pid,
+                image_name: proc.image_name.clone(),
+                image_path: proc.image_path.clone(),
+                start_token: self.generations.get(&proc.pid).copied().unwrap_or(0),
+            })
+            .collect();
+        identities.sort_by_key(|identity| identity.pid);
+        identities
     }
 
-    fn identity(&self, pid: u32) -> (String, String) {
-        self.processes
-            .get(&pid)
-            .map(|proc| (proc.image_name.clone(), proc.image_path.clone()))
-            .unwrap_or_else(|| (format!("pid-{pid}"), String::new()))
+    fn live_identity(&self, pid: u32) -> ProcessIdentity {
+        self.snapshot()
+            .into_iter()
+            .find(|identity| identity.pid == pid)
+            .unwrap_or(ProcessIdentity {
+                pid,
+                parent_pid: 0,
+                image_name: format!("pid-{pid}"),
+                image_path: String::new(),
+                start_token: 0,
+            })
+    }
+
+    fn mark_suspended(&mut self, identity: ProcessIdentity, root_pid: u32) {
+        self.suspended.insert(identity.pid);
+        self.suspended_targets
+            .insert(identity.pid, SuspendedTarget { identity, root_pid });
+    }
+
+    fn clear_suspended(&mut self, pid: u32) {
+        self.suspended.remove(&pid);
+        self.suspended_targets.remove(&pid);
     }
 }
 
 impl ProcessController for RecordingProcessController {
     fn suspend_process_tree(&mut self, pid: u32) -> Result<Vec<u32>> {
-        let (name, path) = self.identity(pid);
-        enforce_process_allowlist(Some(pid), Some(&name), Some(&path))?;
-        let mut suspended = Vec::new();
-        for member in self.tree_pids(pid) {
-            let (child_name, child_path) = self.identity(member);
-            if is_protected_containment_target(member, &child_name)
-                || is_protected_containment_target(member, &child_path)
-            {
-                continue;
-            }
-            self.suspended.insert(member);
-            suspended.push(member);
+        let snapshot = self.snapshot();
+        let planned = if snapshot.iter().any(|identity| identity.pid == pid) {
+            plan_suspend_tree(pid, &snapshot)?
+        } else {
+            let identity = self.live_identity(pid);
+            enforce_identity_allowlist(&identity)?;
+            vec![identity]
+        };
+        let mut frozen = Vec::new();
+        for identity in planned {
+            self.mark_suspended(identity.clone(), pid);
+            frozen.push(identity.pid);
         }
         self.operations
-            .push(format!("suspend_tree:{pid}:{}", join_pids(&suspended)));
-        Ok(suspended)
+            .push(format!("suspend_tree:{pid}:{}", join_pids(&frozen)));
+        Ok(frozen)
     }
 
     fn resume_process_tree(&mut self, pid: u32) -> Result<Vec<u32>> {
+        let snapshot = self.snapshot();
+        let planned = plan_resume_pids(pid, &snapshot, &self.suspended_targets);
         let mut resumed = Vec::new();
-        for member in self.tree_pids(pid) {
-            if self.suspended.remove(&member) {
-                resumed.push(member);
+        for member in planned {
+            let Some(recorded) = self.suspended_targets.get(&member).cloned() else {
+                continue;
+            };
+            if let Some(live) = snapshot.iter().find(|identity| identity.pid == member) {
+                if !identities_match(&recorded.identity, live) {
+                    // PID was reused. Drop the stale freeze record and leave
+                    // the replacement process untouched.
+                    self.clear_suspended(member);
+                    continue;
+                }
             }
+            self.clear_suspended(member);
+            resumed.push(member);
         }
         self.operations
             .push(format!("resume_tree:{pid}:{}", join_pids(&resumed)));
@@ -129,12 +188,19 @@ impl ProcessController for RecordingProcessController {
     }
 
     fn terminate_suspended_process(&mut self, pid: u32) -> Result<()> {
-        let (name, path) = self.identity(pid);
-        enforce_process_allowlist(Some(pid), Some(&name), Some(&path))?;
+        let live = self.live_identity(pid);
+        enforce_identity_allowlist(&live)?;
         if !self.suspended.contains(&pid) {
             return Err(ContainmentError::NotSuspended { pid });
         }
-        self.suspended.remove(&pid);
+        if let Some(recorded) = self.suspended_targets.get(&pid) {
+            if self.processes.contains_key(&pid) && !identities_match(&recorded.identity, &live) {
+                return Err(ContainmentError::Platform(format!(
+                    "pid {pid} identity changed after suspend"
+                )));
+            }
+        }
+        self.clear_suspended(pid);
         self.terminated.insert(pid);
         self.operations.push(format!("terminate:{pid}"));
         Ok(())
@@ -152,17 +218,161 @@ fn join_pids(pids: &[u32]) -> String {
         .join(",")
 }
 
+fn enforce_identity_allowlist(identity: &ProcessIdentity) -> Result<()> {
+    enforce_process_allowlist(
+        Some(identity.pid),
+        Some(&identity.image_name),
+        if identity.image_path.is_empty() {
+            None
+        } else {
+            Some(&identity.image_path)
+        },
+    )
+}
+
+fn is_protected_identity(identity: &ProcessIdentity) -> bool {
+    is_protected_containment_target(identity.pid, &identity.image_name)
+        || (!identity.image_path.is_empty()
+            && is_protected_containment_target(identity.pid, &identity.image_path))
+}
+
+/// Returns true when `live` is the same process lifetime as `expected`.
+pub fn identities_match(expected: &ProcessIdentity, live: &ProcessIdentity) -> bool {
+    if expected.pid != live.pid {
+        return false;
+    }
+    if expected.start_token != 0
+        && live.start_token != 0
+        && expected.start_token != live.start_token
+    {
+        return false;
+    }
+    let expected_name = identity_file_name(expected);
+    let live_name = identity_file_name(live);
+    if !expected_name.is_empty()
+        && !live_name.is_empty()
+        && !expected_name.eq_ignore_ascii_case(&live_name)
+    {
+        return false;
+    }
+    if !expected.image_path.is_empty()
+        && !live.image_path.is_empty()
+        && !paths_equal(&expected.image_path, &live.image_path)
+    {
+        return false;
+    }
+    true
+}
+
+fn identity_file_name(identity: &ProcessIdentity) -> String {
+    if !identity.image_name.is_empty() {
+        process_file_name(&identity.image_name).to_string()
+    } else {
+        process_file_name(&identity.image_path).to_string()
+    }
+}
+
+fn paths_equal(left: &str, right: &str) -> bool {
+    normalize_path(left) == normalize_path(right)
+}
+
+fn normalize_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let without_prefix = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    without_prefix.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Breadth-first process-tree walk with cycle protection and stable child order.
+pub fn walk_process_tree(root: u32, snapshot: &[ProcessIdentity]) -> Vec<u32> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for identity in snapshot {
+        if identity.parent_pid != 0 && identity.parent_pid != identity.pid {
+            children
+                .entry(identity.parent_pid)
+                .or_default()
+                .push(identity.pid);
+        }
+    }
+    for kids in children.values_mut() {
+        kids.sort_unstable();
+        kids.dedup();
+    }
+
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([root]);
+    while let Some(pid) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        ordered.push(pid);
+        if let Some(kids) = children.get(&pid) {
+            queue.extend(kids.iter().copied());
+        }
+    }
+    ordered
+}
+
+/// Plan a suspend: refuse a protected root and skip protected descendants.
+pub fn plan_suspend_tree(root: u32, snapshot: &[ProcessIdentity]) -> Result<Vec<ProcessIdentity>> {
+    let root_identity = snapshot
+        .iter()
+        .find(|identity| identity.pid == root)
+        .cloned()
+        .ok_or_else(|| ContainmentError::Platform(format!("pid {root} was not found")))?;
+    enforce_identity_allowlist(&root_identity)?;
+
+    let mut planned = Vec::new();
+    for pid in walk_process_tree(root, snapshot) {
+        let Some(identity) = snapshot.iter().find(|entry| entry.pid == pid) else {
+            continue;
+        };
+        if is_protected_identity(identity) {
+            continue;
+        }
+        planned.push(identity.clone());
+    }
+    Ok(planned)
+}
+
+/// Resume only PIDs frozen under `root`, never an unrelated suspended tree.
+fn plan_resume_pids(
+    root: u32,
+    snapshot: &[ProcessIdentity],
+    suspended: &HashMap<u32, SuspendedTarget>,
+) -> Vec<u32> {
+    let mut planned = HashSet::new();
+    for (pid, target) in suspended {
+        if target.root_pid == root || *pid == root {
+            planned.insert(*pid);
+        }
+    }
+    if snapshot.iter().any(|identity| identity.pid == root) {
+        for member in walk_process_tree(root, snapshot) {
+            if suspended.contains_key(&member) {
+                planned.insert(member);
+            }
+        }
+    }
+    let mut ordered: Vec<u32> = planned.into_iter().collect();
+    ordered.sort_unstable();
+    ordered
+}
+
 /// Windows `NtSuspendProcess` / `NtResumeProcess` backend.
 #[cfg(windows)]
 pub struct WindowsProcessController {
-    suspended: HashSet<u32>,
+    suspended: HashMap<u32, SuspendedTarget>,
 }
 
 #[cfg(windows)]
 impl WindowsProcessController {
     pub fn new() -> Self {
         Self {
-            suspended: HashSet::new(),
+            suspended: HashMap::new(),
         }
     }
 }
@@ -185,16 +395,16 @@ impl ProcessController for WindowsProcessController {
     }
 
     fn terminate_suspended_process(&mut self, pid: u32) -> Result<()> {
-        if !self.suspended.contains(&pid) {
+        let Some(recorded) = self.suspended.get(&pid).cloned() else {
             return Err(ContainmentError::NotSuspended { pid });
-        }
-        windows_imp::terminate_pid(pid)?;
+        };
+        windows_imp::terminate_pid(pid, &recorded.identity)?;
         self.suspended.remove(&pid);
         Ok(())
     }
 
     fn is_suspended(&self, pid: u32) -> bool {
-        self.suspended.contains(&pid)
+        self.suspended.contains_key(&pid)
     }
 
     fn ransomware_fast_path_suspend(&mut self, pid: u32) -> Result<Vec<u32>> {
@@ -206,16 +416,16 @@ impl ProcessController for WindowsProcessController {
 #[cfg(windows)]
 mod windows_imp {
     use super::*;
-    use common::process_file_name;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
         PROCESS_TERMINATE,
     };
 
@@ -225,57 +435,78 @@ mod windows_imp {
         fn NtResumeProcess(process_handle: HANDLE) -> i32;
     }
 
-    struct LiveProcess {
-        pid: u32,
-        parent_pid: u32,
-        image_name: String,
-    }
-
-    pub fn suspend_tree(root: u32, suspended: &mut HashSet<u32>) -> Result<Vec<u32>> {
+    pub fn suspend_tree(
+        root: u32,
+        suspended: &mut HashMap<u32, SuspendedTarget>,
+    ) -> Result<Vec<u32>> {
         let snapshot = snapshot_processes()?;
-        let root_proc = snapshot
-            .iter()
-            .find(|proc| proc.pid == root)
-            .ok_or_else(|| ContainmentError::Platform(format!("pid {root} was not found")))?;
-        enforce_process_allowlist(Some(root), Some(&root_proc.image_name), None)?;
-
+        let planned = plan_suspend_tree(root, &snapshot)?;
         let mut frozen = Vec::new();
-        for pid in walk_tree(root, &snapshot) {
-            let Some(proc) = snapshot.iter().find(|entry| entry.pid == pid) else {
-                continue;
-            };
-            if is_protected_containment_target(pid, &proc.image_name) {
+        for planned_identity in planned {
+            let live = pin_live_identity(&planned_identity)?;
+            if is_protected_identity(&live) {
+                if live.pid == root {
+                    enforce_identity_allowlist(&live)?;
+                }
                 continue;
             }
-            nt_suspend(pid)?;
-            suspended.insert(pid);
-            frozen.push(pid);
+            if !identities_match(&planned_identity, &live) {
+                return Err(ContainmentError::Platform(format!(
+                    "pid {} identity changed before suspend",
+                    live.pid
+                )));
+            }
+            nt_suspend_verified(&live)?;
+            suspended.insert(
+                live.pid,
+                SuspendedTarget {
+                    identity: live.clone(),
+                    root_pid: root,
+                },
+            );
+            frozen.push(live.pid);
         }
         Ok(frozen)
     }
 
-    pub fn resume_tree(root: u32, suspended: &mut HashSet<u32>) -> Result<Vec<u32>> {
+    pub fn resume_tree(
+        root: u32,
+        suspended: &mut HashMap<u32, SuspendedTarget>,
+    ) -> Result<Vec<u32>> {
         let snapshot = snapshot_processes().unwrap_or_default();
-        let mut candidates = walk_tree(root, &snapshot);
-        for pid in suspended.iter().copied() {
-            if !candidates.contains(&pid) {
-                candidates.push(pid);
-            }
-        }
+        let planned = plan_resume_pids(root, &snapshot, suspended);
         let mut resumed = Vec::new();
-        for pid in candidates {
-            if !suspended.contains(&pid) {
+        for pid in planned {
+            let Some(recorded) = suspended.get(&pid).cloned() else {
                 continue;
+            };
+            match pin_live_identity(&recorded.identity) {
+                Ok(live) if identities_match(&recorded.identity, &live) => {
+                    nt_resume_verified(&live)?;
+                    suspended.remove(&pid);
+                    resumed.push(pid);
+                }
+                Ok(_) => {
+                    // Replacement process inherited the PID. Do not resume it.
+                    suspended.remove(&pid);
+                }
+                Err(_) => {
+                    // Original process already exited.
+                    suspended.remove(&pid);
+                }
             }
-            nt_resume(pid)?;
-            suspended.remove(&pid);
-            resumed.push(pid);
         }
         Ok(resumed)
     }
 
-    pub fn terminate_pid(pid: u32) -> Result<()> {
-        enforce_process_allowlist(Some(pid), None, None)?;
+    pub fn terminate_pid(pid: u32, recorded: &ProcessIdentity) -> Result<()> {
+        let live = pin_live_identity(recorded)?;
+        enforce_identity_allowlist(&live)?;
+        if !identities_match(recorded, &live) {
+            return Err(ContainmentError::Platform(format!(
+                "pid {pid} identity changed after suspend"
+            )));
+        }
         unsafe {
             let handle = OpenProcess(
                 PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -283,55 +514,141 @@ mod windows_imp {
                 pid,
             )
             .map_err(|err| ContainmentError::Platform(format!("OpenProcess({pid}): {err}")))?;
-            let result = TerminateProcess(handle, 1);
-            let _ = CloseHandle(handle);
-            result.map_err(|err| {
-                ContainmentError::Platform(format!("TerminateProcess({pid}): {err}"))
-            })
-        }
-    }
-
-    fn nt_suspend(pid: u32) -> Result<()> {
-        with_suspend_handle(pid, |handle| unsafe {
-            let status = NtSuspendProcess(handle);
-            if status < 0 {
-                Err(ContainmentError::Platform(format!(
-                    "NtSuspendProcess({pid}) NTSTATUS {status:#x}"
-                )))
-            } else {
-                Ok(())
-            }
-        })
-    }
-
-    fn nt_resume(pid: u32) -> Result<()> {
-        with_suspend_handle(pid, |handle| unsafe {
-            let status = NtResumeProcess(handle);
-            if status < 0 {
-                Err(ContainmentError::Platform(format!(
-                    "NtResumeProcess({pid}) NTSTATUS {status:#x}"
-                )))
-            } else {
-                Ok(())
-            }
-        })
-    }
-
-    fn with_suspend_handle(pid: u32, op: impl FnOnce(HANDLE) -> Result<()>) -> Result<()> {
-        unsafe {
-            let handle = OpenProcess(
-                PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                pid,
-            )
-            .map_err(|err| ContainmentError::Platform(format!("OpenProcess({pid}): {err}")))?;
-            let result = op(handle);
+            let pinned = read_live_identity(pid, handle, recorded.parent_pid);
+            let result = match pinned {
+                Ok(current) if identities_match(recorded, &current) => {
+                    enforce_identity_allowlist(&current)?;
+                    TerminateProcess(handle, 1).map_err(|err| {
+                        ContainmentError::Platform(format!("TerminateProcess({pid}): {err}"))
+                    })
+                }
+                Ok(_) => Err(ContainmentError::Platform(format!(
+                    "pid {pid} identity changed after suspend"
+                ))),
+                Err(err) => Err(err),
+            };
             let _ = CloseHandle(handle);
             result
         }
     }
 
-    fn snapshot_processes() -> Result<Vec<LiveProcess>> {
+    fn nt_suspend_verified(expected: &ProcessIdentity) -> Result<()> {
+        with_verified_suspend_handle(expected, |handle| unsafe {
+            let status = NtSuspendProcess(handle);
+            if status < 0 {
+                Err(ContainmentError::Platform(format!(
+                    "NtSuspendProcess({}) NTSTATUS {status:#x}",
+                    expected.pid
+                )))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn nt_resume_verified(expected: &ProcessIdentity) -> Result<()> {
+        with_verified_suspend_handle(expected, |handle| unsafe {
+            let status = NtResumeProcess(handle);
+            if status < 0 {
+                Err(ContainmentError::Platform(format!(
+                    "NtResumeProcess({}) NTSTATUS {status:#x}",
+                    expected.pid
+                )))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn with_verified_suspend_handle(
+        expected: &ProcessIdentity,
+        op: impl FnOnce(HANDLE) -> Result<()>,
+    ) -> Result<()> {
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                expected.pid,
+            )
+            .map_err(|err| {
+                ContainmentError::Platform(format!("OpenProcess({}): {err}", expected.pid))
+            })?;
+            let result = match read_live_identity(expected.pid, handle, expected.parent_pid) {
+                Ok(live) if identities_match(expected, &live) => op(handle),
+                Ok(_) => Err(ContainmentError::Platform(format!(
+                    "pid {} identity changed before suspend or resume",
+                    expected.pid
+                ))),
+                Err(err) => Err(err),
+            };
+            let _ = CloseHandle(handle);
+            result
+        }
+    }
+
+    fn pin_live_identity(expected: &ProcessIdentity) -> Result<ProcessIdentity> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, expected.pid)
+                .map_err(|err| {
+                    ContainmentError::Platform(format!("OpenProcess({}): {err}", expected.pid))
+                })?;
+            let live = read_live_identity(expected.pid, handle, expected.parent_pid);
+            let _ = CloseHandle(handle);
+            live
+        }
+    }
+
+    fn read_live_identity(pid: u32, handle: HANDLE, parent_pid: u32) -> Result<ProcessIdentity> {
+        let image_path = query_image_path(handle).unwrap_or_default();
+        let image_name = if image_path.is_empty() {
+            format!("pid-{pid}")
+        } else {
+            process_file_name(&image_path).to_string()
+        };
+        Ok(ProcessIdentity {
+            pid,
+            parent_pid,
+            image_name,
+            image_path,
+            start_token: query_start_token(handle).unwrap_or(0),
+        })
+    }
+
+    fn query_image_path(handle: HANDLE) -> Result<String> {
+        unsafe {
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .map_err(|err| {
+                ContainmentError::Platform(format!("QueryFullProcessImageNameW: {err}"))
+            })?;
+            if size == 0 {
+                return Err(ContainmentError::Platform(
+                    "QueryFullProcessImageNameW returned an empty path".into(),
+                ));
+            }
+            Ok(String::from_utf16_lossy(&buf[..size as usize]))
+        }
+    }
+
+    fn query_start_token(handle: HANDLE) -> Result<u64> {
+        unsafe {
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+                .map_err(|err| ContainmentError::Platform(format!("GetProcessTimes: {err}")))?;
+            Ok(((creation.dwHighDateTime as u64) << 32) | u64::from(creation.dwLowDateTime))
+        }
+    }
+
+    fn snapshot_processes() -> Result<Vec<ProcessIdentity>> {
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|err| {
                 ContainmentError::Platform(format!("CreateToolhelp32Snapshot: {err}"))
@@ -343,10 +660,12 @@ mod windows_imp {
             let mut processes = Vec::new();
             if Process32FirstW(snapshot, &mut entry).is_ok() {
                 loop {
-                    processes.push(LiveProcess {
+                    processes.push(ProcessIdentity {
                         pid: entry.th32ProcessID,
                         parent_pid: entry.th32ParentProcessID,
                         image_name: utf16_file_name(&entry.szExeFile),
+                        image_path: String::new(),
+                        start_token: 0,
                     });
                     if Process32NextW(snapshot, &mut entry).is_err() {
                         break;
@@ -356,28 +675,6 @@ mod windows_imp {
             let _ = CloseHandle(snapshot);
             Ok(processes)
         }
-    }
-
-    fn walk_tree(root: u32, snapshot: &[LiveProcess]) -> Vec<u32> {
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        for proc in snapshot {
-            if proc.parent_pid != 0 && proc.parent_pid != proc.pid {
-                children.entry(proc.parent_pid).or_default().push(proc.pid);
-            }
-        }
-        let mut ordered = Vec::new();
-        let mut seen = HashSet::new();
-        let mut queue = VecDeque::from([root]);
-        while let Some(pid) = queue.pop_front() {
-            if !seen.insert(pid) {
-                continue;
-            }
-            ordered.push(pid);
-            if let Some(kids) = children.get(&pid) {
-                queue.extend(kids.iter().copied());
-            }
-        }
-        ordered
     }
 
     fn utf16_file_name(buf: &[u16]) -> String {
@@ -397,6 +694,16 @@ mod tests {
             parent_pid: parent,
             image_name: name.to_string(),
             image_path: format!(r"C:\Users\Public\{name}"),
+        }
+    }
+
+    fn identity(pid: u32, parent: u32, name: &str, path: &str, token: u64) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            parent_pid: parent,
+            image_name: name.to_string(),
+            image_path: path.to_string(),
+            start_token: token,
         }
     }
 
@@ -457,5 +764,125 @@ mod tests {
         let frozen = ctl.suspend_process_tree(300).unwrap();
         assert_eq!(frozen, vec![300]);
         assert!(!ctl.is_suspended(304));
+    }
+
+    #[test]
+    fn resume_does_not_thaw_an_unrelated_suspended_tree() {
+        let mut ctl = RecordingProcessController::new();
+        ctl.insert(proc(400, 1, "locker.exe"));
+        ctl.insert(proc(401, 400, "helper.exe"));
+        ctl.insert(proc(500, 1, "beacon.exe"));
+
+        assert_eq!(ctl.suspend_process_tree(400).unwrap(), vec![400, 401]);
+        assert_eq!(ctl.suspend_process_tree(500).unwrap(), vec![500]);
+
+        let resumed = ctl.resume_process_tree(400).unwrap();
+        assert_eq!(resumed, vec![400, 401]);
+        assert!(!ctl.is_suspended(400));
+        assert!(!ctl.is_suspended(401));
+        assert!(ctl.is_suspended(500));
+    }
+
+    #[test]
+    fn pid_reuse_does_not_resume_or_terminate_the_replacement() {
+        let mut ctl = RecordingProcessController::new();
+        ctl.insert(proc(600, 1, "locker.exe"));
+        ctl.suspend_process_tree(600).unwrap();
+
+        ctl.insert(proc(600, 1, "notepad.exe"));
+        let resumed = ctl.resume_process_tree(600).unwrap();
+        assert!(resumed.is_empty());
+        assert!(!ctl.is_suspended(600));
+
+        ctl.suspend_process_tree(600).unwrap();
+        ctl.insert(proc(600, 1, "calc.exe"));
+        let err = ctl.terminate_suspended_process(600).unwrap_err();
+        assert!(matches!(err, ContainmentError::Platform(_)));
+        assert!(!ctl.terminated().contains(&600));
+    }
+
+    #[test]
+    fn terminate_refuses_protected_live_image_even_when_pid_is_unprivileged() {
+        let mut ctl = RecordingProcessController::new();
+        ctl.insert(MockProcess {
+            pid: 704,
+            parent_pid: 1,
+            image_name: "lsass.exe".into(),
+            image_path: r"C:\Windows\System32\lsass.exe".into(),
+        });
+        assert!(ctl.suspend_process_tree(704).is_err());
+        ctl.suspended.insert(704);
+        let err = ctl.terminate_suspended_process(704).unwrap_err();
+        assert!(matches!(err, ContainmentError::ProtectedTarget { .. }));
+    }
+
+    #[test]
+    fn planner_skips_protected_path_even_when_toolhelp_name_is_spoofed() {
+        let snapshot = vec![
+            identity(800, 1, "parent.exe", r"C:\Users\Public\parent.exe", 1),
+            identity(804, 800, "helper.exe", r"C:\Windows\System32\lsass.exe", 2),
+        ];
+        let planned = plan_suspend_tree(800, &snapshot).unwrap();
+        assert_eq!(
+            planned.iter().map(|item| item.pid).collect::<Vec<_>>(),
+            vec![800]
+        );
+    }
+
+    #[test]
+    fn planner_resume_stays_inside_the_recorded_root() {
+        let snapshot = vec![
+            identity(900, 1, "locker.exe", r"C:\Users\Public\locker.exe", 1),
+            identity(901, 900, "child.exe", r"C:\Users\Public\child.exe", 2),
+            identity(950, 1, "beacon.exe", r"C:\Users\Public\beacon.exe", 3),
+        ];
+        let mut suspended = HashMap::new();
+        suspended.insert(
+            900,
+            SuspendedTarget {
+                identity: snapshot[0].clone(),
+                root_pid: 900,
+            },
+        );
+        suspended.insert(
+            901,
+            SuspendedTarget {
+                identity: snapshot[1].clone(),
+                root_pid: 900,
+            },
+        );
+        suspended.insert(
+            950,
+            SuspendedTarget {
+                identity: snapshot[2].clone(),
+                root_pid: 950,
+            },
+        );
+        assert_eq!(plan_resume_pids(900, &snapshot, &suspended), vec![900, 901]);
+        assert_eq!(plan_resume_pids(950, &snapshot, &suspended), vec![950]);
+    }
+
+    #[test]
+    fn identity_match_rejects_reused_pid_and_path_spoof() {
+        let original = identity(42, 1, "locker.exe", r"C:\Users\Public\locker.exe", 11);
+        let reused = identity(42, 1, "locker.exe", r"C:\Users\Public\locker.exe", 12);
+        let renamed = identity(42, 1, "notepad.exe", r"C:\Windows\notepad.exe", 11);
+        assert!(identities_match(&original, &original));
+        assert!(!identities_match(&original, &reused));
+        assert!(!identities_match(&original, &renamed));
+        assert!(identities_match(
+            &original,
+            &identity(42, 1, "LOCKER.EXE", r"C:/Users/Public/locker.exe", 11)
+        ));
+    }
+
+    #[test]
+    fn walk_breaks_parent_cycles_and_orders_children() {
+        let snapshot = vec![
+            identity(10, 12, "a.exe", r"C:\a.exe", 1),
+            identity(12, 10, "b.exe", r"C:\b.exe", 1),
+            identity(11, 10, "c.exe", r"C:\c.exe", 1),
+        ];
+        assert_eq!(walk_process_tree(10, &snapshot), vec![10, 11, 12]);
     }
 }

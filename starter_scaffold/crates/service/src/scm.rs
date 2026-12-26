@@ -334,7 +334,11 @@ pub struct MaintenanceReport {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeHealthSnapshot {
     pub events_processed: u64,
+    /// Dequeued observations without a matching process lifetime.
+    pub ownership_rejected: u64,
     pub event_errors: u64,
+    /// Subset of processed events that required a log-only scoring fallback.
+    pub scoring_failures: u64,
     pub maintenance_passes: u64,
     pub last_maintenance_utc: Option<DateTime<Utc>>,
     pub last_baseline_pruned: usize,
@@ -396,7 +400,16 @@ pub async fn run_event_loop_with_maintenance(
                     break;
                 };
                 match process_one_event(&runtime, &tree, &event) {
-                    Ok(()) => {
+                    Ok(EventResult::OwnershipRejected) => {
+                        health.ownership_rejected = health.ownership_rejected.saturating_add(1);
+                    }
+                    Ok(EventResult::Processed { scoring_failed }) => {
+                        if scoring_failed {
+                            health.scoring_failures = health.scoring_failures.saturating_add(1);
+                            if health.scoring_failures.is_power_of_two() {
+                                tracing::warn!(scoring_failures = health.scoring_failures, "Tier 1 score unavailable, using log-only heuristic for affected events");
+                            }
+                        }
                         health.events_processed = health.events_processed.saturating_add(1);
                     }
                     Err(err) => {
@@ -418,7 +431,28 @@ pub async fn run_event_loop_with_maintenance(
             }
         }
     }
+    stop_local_review(&runtime).await?;
+    tracing::info!(
+        events_processed = health.events_processed,
+        ownership_rejected = health.ownership_rejected,
+        scoring_failures = health.scoring_failures,
+        event_errors = health.event_errors,
+        "Telemetry loop stopped"
+    );
     Ok(health)
+}
+
+// IPC can retain the runtime after collector EOF or a shutdown request.
+// Never wait under its lock or report a clean exit on a stalled teardown.
+async fn stop_local_review(runtime: &SharedRuntime) -> Result<()> {
+    let stopped = runtime
+        .lock()
+        .map_err(|_| anyhow!("service runtime lock poisoned"))?
+        .triage
+        .stop_and_wait();
+    tokio::time::timeout(Duration::from_secs(2), stopped)
+        .await
+        .context("local review did not stop within two seconds")
 }
 
 fn maintenance_ticker(period: Duration) -> tokio::time::Interval {
@@ -496,31 +530,56 @@ fn prune_process_tree(tree: &SharedProcessTreeGraph, now: DateTime<Utc>) {
     tree.with_graph_mut(|graph| graph.prune(now));
 }
 
+enum EventResult {
+    Processed { scoring_failed: bool },
+    OwnershipRejected,
+}
+
 fn process_one_event(
     runtime: &SharedRuntime,
     tree: &SharedProcessTreeGraph,
     event: &TelemetryEvent,
-) -> Result<()> {
-    let now = Utc::now();
-    let (parent_image_name, mutation_count_3s, avg_entropy_3s) = tree.with_graph_mut(|graph| {
-        graph.guardrail_context(event.process.pid, event.process.ppid, event.timestamp_utc)
+) -> Result<EventResult> {
+    // The worker can advance the tree while telemetry waits in the queue.
+    // Missing context must not be interpreted as zero mutations.
+    let context = tree.with_graph_mut(|graph| {
+        let process = &event.process;
+        let node = graph.get(process.pid)?;
+        let at = event.timestamp_utc;
+        if !node.active_at(at)
+            || node.parent_pid != process.ppid
+            || node.image_name != process.image_name
+            || node.image_path != process.image_path
+            || (event.event_type == common::EventType::ProcessStart && node.started_at != at)
+            || (event.event_type == common::EventType::ProcessStop && node.stopped_at != Some(at))
+        {
+            return None;
+        }
+        let exited = node.stopped_at.is_some();
+        Some((
+            exited,
+            graph.guardrail_context(process.pid, process.ppid, at),
+        ))
     });
-
+    let Some((exited, (parent_image_name, mutation_count_3s, avg_entropy_3s))) = context else {
+        return Ok(EventResult::OwnershipRejected);
+    };
+    let observation = PipelineObservation {
+        parent_image_name,
+        mutation_count_3s,
+        avg_entropy_3s,
+        opened_lsass_handle: false,
+        now: Utc::now(),
+    };
     let outcome = {
         let mut guard = runtime
             .lock()
             .map_err(|_| anyhow!("service runtime lock poisoned"))?;
-        process_event(
-            &mut guard,
-            event,
-            PipelineObservation {
-                parent_image_name,
-                mutation_count_3s,
-                avg_entropy_3s,
-                opened_lsass_handle: false,
-                now,
-            },
-        )?
+        if exited {
+            crate::pipeline::process_historical_event(&mut guard, event, observation)?
+        } else {
+            process_event(&mut guard, event, observation)?
+        }
     };
 
     tracing::info!(
@@ -531,11 +590,14 @@ fn process_one_event(
         action = ?outcome.decision.action,
         fast_path = outcome.decision.fast_path_override,
         risk_score = outcome.risk_score,
+        scoring_failed = outcome.scoring_failed,
         tier2_recommended = outcome.tier2_recommended,
         contained = outcome.containment.is_some(),
         "Captured normalized telemetry event"
     );
-    Ok(())
+    Ok(EventResult::Processed {
+        scoring_failed: outcome.scoring_failed,
+    })
 }
 
 /// Open the baseline, start IPC and the collector, then drain on shutdown.
@@ -558,7 +620,9 @@ pub async fn run_service_with_shutdown_ready(
 
     let db_path = baseline_db_path();
     let vault_root = runtime_vault_root();
-    let runtime = ServiceRuntime::open(&db_path, &vault_root)?;
+    let mut runtime = ServiceRuntime::open(&db_path, &vault_root)?;
+    let tree = Arc::new(SharedProcessTreeGraph::new());
+    runtime.lineages.bind(&tree);
     runtime.store.verify_wal_mode()?;
     runtime.store.ensure_learning_mode_started(Utc::now())?;
     runtime.store.prune_expired_baseline(Utc::now())?;
@@ -581,7 +645,6 @@ pub async fn run_service_with_shutdown_ready(
         }
     });
 
-    let tree = Arc::new(SharedProcessTreeGraph::new());
     let (tx, rx) = mpsc::channel(4096);
     let collector_handle = tokio::spawn({
         let tree = Arc::clone(&tree);
@@ -1019,8 +1082,56 @@ mod tests {
         late.wait().await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stalled_review_times_out_without_holding_runtime_or_allowing_restart() {
+        let vault = std::env::temp_dir().join(format!("403-stall-{}", Uuid::new_v4().simple()));
+        let mut service = ServiceRuntime::open_in_memory(&vault).unwrap();
+        let factory = || inference::Tier2Engine::new(inference::MockTier2Backend::default());
+        // Hold the future without polling it to simulate a stalled executor.
+        let stalled = service.triage.review_worker(factory).unwrap();
+        let runtime = Arc::new(Mutex::new(service));
+        let shared = runtime.clone();
+        let shutdown = tokio::spawn(async move { stop_local_review(&shared).await });
+        tokio::task::yield_now().await;
+        assert!(!shutdown.is_finished());
+        {
+            let mut service = runtime.try_lock().expect("shutdown released runtime");
+            assert_eq!(service.triage.health().state, common::ipc::ReviewState::Off);
+            assert!(service.triage.review_worker(factory).is_none());
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let err = shutdown.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("local review did not stop"));
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .triage
+            .review_worker(factory)
+            .is_none());
+        drop(stalled);
+        stop_local_review(&runtime).await.unwrap();
+        let next = runtime
+            .lock()
+            .unwrap()
+            .triage
+            .review_worker(factory)
+            .unwrap();
+        drop(next);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
     #[tokio::test]
     async fn event_loop_exits_when_shutdown_fires() {
+        check_review_shutdown(false).await;
+    }
+
+    #[tokio::test]
+    async fn collector_eof_also_stops_review_with_runtime_still_shared() {
+        check_review_shutdown(true).await;
+    }
+
+    async fn check_review_shutdown(collector_eof: bool) {
         let vault = std::env::temp_dir().join(format!("403-scm-{}", Uuid::new_v4().simple()));
         let runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
         runtime
@@ -1028,15 +1139,41 @@ mod tests {
             .ensure_learning_mode_started(Utc::now())
             .unwrap();
         let runtime: SharedRuntime = Arc::new(Mutex::new(runtime));
+        let review = runtime
+            .lock()
+            .unwrap()
+            .triage
+            .review_worker(|| -> inference::Tier2Engine<inference::MockTier2Backend> {
+                panic!("idle shutdown must not instantiate a model")
+            })
+            .unwrap();
+        let review = tokio::spawn(review);
         let tree = Arc::new(SharedProcessTreeGraph::new());
-        let (_tx, rx) = mpsc::channel(4);
+        let (tx, rx) = mpsc::channel(4);
         let signal = ShutdownSignal::new();
         let waiter = signal.subscribe();
         let loop_runtime = Arc::clone(&runtime);
         let handle =
             tokio::spawn(async move { run_event_loop(loop_runtime, tree, rx, waiter).await });
-        signal.trigger();
-        handle.await.unwrap().unwrap();
+        if collector_eof {
+            drop(tx);
+        } else {
+            signal.trigger();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            runtime.lock().unwrap().triage.health().state,
+            common::ipc::ReviewState::Off
+        );
+        let stats = tokio::time::timeout(std::time::Duration::from_secs(1), review)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats, crate::triage::worker::WorkerStats::default());
         let _ = std::fs::remove_dir_all(vault);
     }
 
@@ -1050,13 +1187,24 @@ mod tests {
             .unwrap();
         let runtime: SharedRuntime = Arc::new(Mutex::new(runtime));
         let tree = Arc::new(SharedProcessTreeGraph::new());
+        let event = sample_event();
+        tree.with_graph_mut(|g| {
+            g.record_process_start(
+                event.process.pid,
+                event.process.ppid,
+                event.process.image_name.clone(),
+                event.process.image_path.clone(),
+                None,
+                event.timestamp_utc,
+            )
+        });
         let (tx, rx) = mpsc::channel(4);
         let signal = ShutdownSignal::new();
         let waiter = signal.subscribe();
         let loop_runtime = Arc::clone(&runtime);
         let handle =
             tokio::spawn(async move { run_event_loop(loop_runtime, tree, rx, waiter).await });
-        tx.send(sample_event()).await.unwrap();
+        tx.send(event).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         signal.trigger();
         handle.await.unwrap().unwrap();

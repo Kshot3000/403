@@ -59,6 +59,9 @@ export function parseRollbackRejected(message: string): IpcRollbackError | null 
 }
 
 export function formatRollbackBanner(error: IpcRollbackError): string {
+  if (error.code === "outcome_unknown") {
+    return "Rollback outcome unknown. Check the containment ledger before trying again.";
+  }
   const target = error.action_id ? ` ${error.action_id}` : "";
   return `Rollback rejected (${error.code})${target}: ${error.message}`;
 }

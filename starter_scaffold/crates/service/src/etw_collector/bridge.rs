@@ -13,12 +13,16 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
     Arc,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 /// Default bounded intake depth. Native callbacks drop rather than block
 /// once this many raw records are waiting for the worker.
 pub const QUEUE_CAPACITY: usize = 1024;
+
+// Additional FIFO space for compact lifecycle evidence only, never raw payloads.
+const STOP_RESERVE: usize = 16;
+const START_RESERVE: usize = 8;
 
 /// Raw ETW metadata copied out of a native callback. `version` is required
 /// by the packed decoders even though it is not part of the schema event.
@@ -47,7 +51,15 @@ pub enum Submit {
 pub struct IntakeCounts {
     pub submitted: u64,
     pub queued: u64,
+    /// Includes ordinary traffic refused at its admission limit.
     pub dropped_full: u64,
+    /// Subset of dropped_full with supported process start/stop metadata.
+    pub lifecycle_dropped_full: u64,
+    /// Subset of lifecycle_dropped_full processed as state-only stops.
+    /// Includes stale and orphan evidence, never forwarded events.
+    pub stop_hints_processed: u64,
+    /// Processed start hints, including stale and duplicate observations.
+    pub start_hints_processed: u64,
     pub dropped_closed: u64,
     pub dropped_oversize: u64,
     pub forwarded: u64,
@@ -67,6 +79,9 @@ struct Totals {
     submitted: AtomicU64,
     queued: AtomicU64,
     dropped_full: AtomicU64,
+    lifecycle_dropped_full: AtomicU64,
+    stop_hints_processed: AtomicU64,
+    start_hints_processed: AtomicU64,
     dropped_closed: AtomicU64,
     dropped_oversize: AtomicU64,
     forwarded: AtomicU64,
@@ -79,7 +94,10 @@ impl Totals {
         IntakeCounts {
             submitted: self.submitted.load(Relaxed),
             queued: self.queued.load(Relaxed),
+            start_hints_processed: self.start_hints_processed.load(Relaxed),
+            stop_hints_processed: self.stop_hints_processed.load(Relaxed),
             dropped_full: self.dropped_full.load(Relaxed),
+            lifecycle_dropped_full: self.lifecycle_dropped_full.load(Relaxed),
             dropped_closed: self.dropped_closed.load(Relaxed),
             dropped_oversize: self.dropped_oversize.load(Relaxed),
             forwarded: self.forwarded.load(Relaxed),
@@ -101,27 +119,59 @@ impl Stats {
     }
 }
 
+// A single FIFO preserves ordering across providers. Ordinary records
+// hold a permit only while waiting in the queue, including across clones.
+enum Queued {
+    Raw {
+        record: RawRecord,
+        ordinary: Option<OwnedSemaphorePermit>,
+        slot: OwnedSemaphorePermit,
+    },
+    StartHint {
+        _permit: OwnedSemaphorePermit,
+        pid: u32,
+        created: DateTime<Utc>,
+    },
+    StopHint {
+        _permit: OwnedSemaphorePermit,
+        pid: u32,
+        created: DateTime<Utc>,
+        exit: DateTime<Utc>,
+    },
+}
+
 /// Non-blocking producer handle for native ETW callbacks.
 #[derive(Clone)]
 pub struct Producer {
-    tx: mpsc::Sender<RawRecord>,
+    tx: mpsc::Sender<Queued>,
+    raw_slots: Arc<Semaphore>,
+    hints: Arc<Semaphore>,
+    start_hints: Arc<Semaphore>,
+    ordinary: Arc<Semaphore>,
     stats: Stats,
 }
 
 /// Serialized consumer that owns the dispatcher state.
 pub struct Worker {
-    rx: mpsc::Receiver<RawRecord>,
+    rx: mpsc::Receiver<Queued>,
     stats: Stats,
 }
 
-/// Create a bounded bridge. Drop every [`Producer`] clone to drain the worker.
+/// Reserve one sixteenth of the existing slots for process lifecycle
+/// records (64 at default depth). Smaller queues below 16 keep all slots
+/// shared. Lifecycle records can use the entire queue.
+/// Drop every [`Producer`] clone to drain the worker.
 pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
     let capacity = capacity.max(1);
-    let (tx, rx) = mpsc::channel(capacity);
+    let (tx, rx) = mpsc::channel(capacity + STOP_RESERVE + START_RESERVE);
     let stats = Stats::default();
     (
         Producer {
             tx,
+            start_hints: Arc::new(Semaphore::new(START_RESERVE)),
+            hints: Arc::new(Semaphore::new(STOP_RESERVE)),
+            raw_slots: Arc::new(Semaphore::new(capacity)),
+            ordinary: Arc::new(Semaphore::new(capacity - capacity / 16)),
             stats: stats.clone(),
         },
         Worker {
@@ -133,6 +183,54 @@ pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
 }
 
 impl Producer {
+    // Keep start pressure independent of the stop reserve. A missing
+    // path is never replaced with a guessed owner or an empty image.
+    fn try_start_hint(&self, record: &RawRecord) {
+        if record.user_data.len() > 512 {
+            return;
+        }
+        let Ok(permit) = self.start_hints.clone().try_acquire_owned() else {
+            return;
+        };
+        if let Ok(instance) = super::kernel_process::start_identity(
+            record.provider,
+            record.version,
+            &record.user_data,
+        ) {
+            let _ = self.tx.try_send(Queued::StartHint {
+                _permit: permit,
+                pid: instance.pid,
+                created: instance.created,
+            });
+        }
+    }
+
+    // On overflow only, validate short stops without allocating,
+    // looking up the graph, or retaining the raw image name.
+    fn try_stop_hint(&self, record: &RawRecord) {
+        if record.event_id != 2 || record.user_data.len() > 512 {
+            return;
+        }
+        let Ok(permit) = self.hints.clone().try_acquire_owned() else {
+            return;
+        };
+        if let Ok(super::kernel_process::Record::Stop { instance, exit }) =
+            super::kernel_process::decode(
+                record.provider,
+                record.event_id,
+                record.version,
+                &record.user_data,
+            )
+        {
+            let _ = self.tx.try_send(Queued::StopHint {
+                _permit: permit,
+                pid: instance.pid,
+                created: instance.created,
+                exit,
+            });
+        }
+    }
+
     /// Copy one raw record into the bounded queue. Never waits, never locks
     /// [`SharedProcessTreeGraph`], and never touches the telemetry output.
     pub fn try_submit(&self, record: RawRecord) -> Submit {
@@ -141,12 +239,57 @@ impl Producer {
             self.stats.totals.dropped_oversize.fetch_add(1, Relaxed);
             return Submit::Oversize;
         }
-        match self.tx.try_send(record) {
+        let lifecycle = super::kernel_process::supported_lifecycle(
+            record.provider,
+            record.event_id,
+            record.version,
+        );
+        let ordinary = if lifecycle {
+            None
+        } else if let Ok(permit) = self.ordinary.clone().try_acquire_owned() {
+            Some(permit)
+        } else if self.tx.is_closed() {
+            self.stats.totals.dropped_closed.fetch_add(1, Relaxed);
+            return Submit::Closed;
+        } else {
+            self.stats.totals.dropped_full.fetch_add(1, Relaxed);
+            return Submit::Full;
+        };
+        let Ok(slot) = self.raw_slots.clone().try_acquire_owned() else {
+            if self.tx.is_closed() {
+                self.stats.totals.dropped_closed.fetch_add(1, Relaxed);
+                return Submit::Closed;
+            }
+            if lifecycle {
+                self.stats
+                    .totals
+                    .lifecycle_dropped_full
+                    .fetch_add(1, Relaxed);
+                if record.event_id == 1 {
+                    self.try_start_hint(&record);
+                } else {
+                    self.try_stop_hint(&record);
+                }
+            }
+            self.stats.totals.dropped_full.fetch_add(1, Relaxed);
+            return Submit::Full;
+        };
+        match self.tx.try_send(Queued::Raw {
+            record,
+            ordinary,
+            slot,
+        }) {
             Ok(()) => {
                 self.stats.totals.queued.fetch_add(1, Relaxed);
                 Submit::Queued
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
+                if lifecycle {
+                    self.stats
+                        .totals
+                        .lifecycle_dropped_full
+                        .fetch_add(1, Relaxed);
+                }
                 self.stats.totals.dropped_full.fetch_add(1, Relaxed);
                 Submit::Full
             }
@@ -169,7 +312,36 @@ impl Worker {
         tx: &mpsc::Sender<TelemetryEvent>,
     ) -> Result<Report> {
         let mut dispatcher = Router::new();
-        while let Some(record) = self.rx.recv().await {
+        while let Some(item) = self.rx.recv().await {
+            let record = match item {
+                Queued::Raw {
+                    record,
+                    ordinary,
+                    slot,
+                } => {
+                    drop((ordinary, slot));
+                    record
+                }
+                Queued::StartHint { pid, created, .. } => {
+                    tree.with_graph_mut(|graph| dispatcher.apply_start_hint(graph, pid, created));
+                    self.stats
+                        .totals
+                        .start_hints_processed
+                        .fetch_add(1, Relaxed);
+                    continue;
+                }
+                Queued::StopHint {
+                    pid, created, exit, ..
+                } => {
+                    // Preserve FIFO order and all normal lifetime checks. No
+                    // event, score, or containment decision is synthesized.
+                    tree.with_graph_mut(|graph| {
+                        let _ = dispatcher.apply_stop(graph, pid, created, exit);
+                    });
+                    self.stats.totals.stop_hints_processed.fetch_add(1, Relaxed);
+                    continue;
+                }
+            };
             if let Ok(decoded) = dispatcher.decode(
                 record.provider,
                 record.event_id,
@@ -194,8 +366,11 @@ impl Worker {
                     Ok(event) => {
                         if tx.send(event).await.is_err() {
                             self.stats.totals.unfinished.fetch_add(1, Relaxed);
-                            while self.rx.try_recv().is_ok() {
-                                self.stats.totals.unfinished.fetch_add(1, Relaxed);
+                            self.rx.close();
+                            while let Some(item) = self.rx.recv().await {
+                                if matches!(item, Queued::Raw { .. }) {
+                                    self.stats.totals.unfinished.fetch_add(1, Relaxed);
+                                }
                             }
                             break;
                         }
@@ -249,6 +424,7 @@ fn process_from_node(node: &crate::process_tree::ProcessNode) -> ProcessInfo {
         image_name: node.image_name.clone(),
         image_path: node.image_path.clone(),
         command_line: node.command_line.clone(),
+        is_signed: node.pinned_signature,
         ..stub_process(node.pid)
     }
 }
@@ -687,6 +863,116 @@ mod tests {
         assert_eq!(report.dispatch.malformed, 5);
         assert_eq!(report.dispatch.decoded, 0);
         assert_eq!(report.intake.forwarded, 0);
+    }
+
+    #[tokio::test]
+    async fn mixed_pressure_preserves_fifo_and_capacity_for_start_and_stop() {
+        let (producer, worker, stats) = channel(32);
+        let other = producer.clone();
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(32);
+        let write = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+        for _ in 0..30 {
+            assert_eq!(producer.try_submit(write.clone()), Submit::Queued);
+        }
+        assert_eq!(other.try_submit(write.clone()), Submit::Full);
+        // Neither a different provider nor an unsupported version may
+        // spend the reserve simply by using the start event ID.
+        for (provider, version) in [(GUID_KERNEL_FILE, 0), (GUID_KERNEL_PROCESS, 4)] {
+            assert_eq!(
+                other.try_submit(raw(provider, 1, version, 4, vec![])),
+                Submit::Full
+            );
+        }
+        let start = raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(200, 100, r"C:\Synthetic\demo.exe"),
+        );
+        assert_eq!(other.try_submit(start.clone()), Submit::Queued);
+        let mut stop = 200u32.to_le_bytes().to_vec();
+        stop.extend(TIME.to_le_bytes());
+        stop.extend((TIME + 10).to_le_bytes());
+        stop.extend([0; 29]);
+        assert_eq!(
+            producer.try_submit(raw(GUID_KERNEL_PROCESS, 2, 0, 4, stop)),
+            Submit::Queued
+        );
+        assert_eq!(other.try_submit(start), Submit::Full);
+        drop(other);
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        assert_eq!(report.intake, stats.snapshot());
+        assert_eq!(report.intake.queued, 32);
+        assert_eq!(report.intake.dropped_full, 4);
+        assert_eq!(report.intake.lifecycle_dropped_full, 1);
+        // Earlier writes cannot be attributed to a later queued start.
+        assert_eq!(report.intake.normalize_failed, 30);
+        assert_eq!(report.intake.forwarded, 2);
+        assert_eq!(rx.try_recv().unwrap().event_type, EventType::ProcessStart);
+        assert_eq!(rx.try_recv().unwrap().event_type, EventType::ProcessStop);
+        assert!(tree.with_graph(|g| g.get(200).unwrap().stopped_at.is_some()));
+    }
+
+    #[tokio::test]
+    async fn admission_recovers_on_dequeue_with_slow_output() {
+        let (producer, worker, _) = channel(16);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel::<TelemetryEvent>(1);
+        let start = raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(200, 100, r"C:\Synthetic\demo.exe"),
+        );
+        let write = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+        assert_eq!(producer.try_submit(start), Submit::Queued);
+        for _ in 0..15 {
+            assert_eq!(producer.try_submit(write.clone()), Submit::Queued);
+        }
+        assert_eq!(producer.try_submit(write.clone()), Submit::Full);
+        let sender = async move {
+            assert_eq!(rx.recv().await.unwrap().event_type, EventType::ProcessStart);
+            assert_eq!(
+                rx.recv().await.unwrap().event_type,
+                EventType::FileWriteBurst
+            );
+            assert_eq!(producer.try_submit(write), Submit::Queued);
+            drop(producer);
+            for _ in 0..15 {
+                assert_eq!(
+                    rx.recv().await.unwrap().event_type,
+                    EventType::FileWriteBurst
+                );
+            }
+        };
+        let (report, ()) = tokio::join!(async move { worker.run(&tree, &tx).await }, sender);
+        let counts = report.unwrap().intake;
+        assert_eq!(counts.forwarded, 17);
+        assert_eq!(counts.lifecycle_dropped_full, 0);
+    }
+
+    #[test]
+    fn lifecycle_can_fill_queue_and_rejected_ordinary_records_return_permits() {
+        let (producer, _worker, _) = channel(QUEUE_CAPACITY);
+        let start = raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(200, 100, r"C:\Synthetic\demo.exe"),
+        );
+        for _ in 0..QUEUE_CAPACITY {
+            assert_eq!(producer.try_submit(start.clone()), Submit::Queued);
+        }
+        assert_eq!(
+            producer.try_submit(raw(GUID_KERNEL_FILE, 16, 1, 200, file_write())),
+            Submit::Full
+        );
+        assert_eq!(producer.ordinary.available_permits(), 960);
     }
 
     #[test]

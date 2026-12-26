@@ -10,6 +10,37 @@ use std::io::{self, Read, Write};
 /// Maximum accepted JSON payload size (1 MiB).
 pub const IPC_MAX_FRAME_BYTES: u32 = 1_048_576;
 
+/// Ephemeral display data only. Never interpret summary text as an action.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertAdvisory {
+    pub verdict: crate::VerdictLevel,
+    pub summary: String,
+}
+
+impl std::fmt::Debug for AlertAdvisory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AlertAdvisory([redacted])")
+    }
+}
+
+/// Source used for this particular alert, independent of current service status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoreSource {
+    Onnx,
+    Heuristic,
+    ErrorFallback,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertScore {
+    pub value: f32,
+    pub source: ScoreSource,
+}
+
 /// One persisted guardrail / baseline alert returned over IPC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertRecord {
@@ -24,6 +55,13 @@ pub struct AlertRecord {
     pub action_taken: ContainmentAction,
     pub learning_mode: bool,
     pub fast_path_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier1: Option<AlertScore>,
+    /// Observed ancestor names through the alert process. Absent on older services.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<AlertAdvisory>,
 }
 
 /// Quarantine vault metadata row. File bytes live under [`crate::QUARANTINE_VAULT_DIR`].
@@ -81,19 +119,106 @@ pub struct IpcRollbackError {
 pub enum IpcRequest {
     Ping,
     GetStatus,
-    ListAlerts { limit: u32 },
+    /// Read-only. Older services may not support this operation.
+    GetScoringHealth,
+    GetAlertTree {
+        alert_id: i64,
+        event_id: String,
+    },
+    ListAlerts {
+        limit: u32,
+    },
     ListQuarantine,
-    ListContainmentActions { limit: u32 },
-    RollbackContainment { action_id: String },
-    ResumeProcess { action_id: String },
-    RemoveFirewallRule { action_id: String },
-    RestoreQuarantine { action_id: String },
+    ListContainmentActions {
+        limit: u32,
+    },
+    RollbackContainment {
+        action_id: String,
+    },
+    ResumeProcess {
+        action_id: String,
+    },
+    RemoveFirewallRule {
+        action_id: String,
+    },
+    RestoreQuarantine {
+        action_id: String,
+    },
+}
+
+/// Selected backend only. This is independent of the last evaluation result
+/// and cannot establish whether endpoint protection is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoringBackend {
+    Onnx,
+    Heuristic,
+    Unknown,
+}
+
+/// Why the service selected the heuristic at startup. No paths or error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeuristicReason {
+    HeuristicOnly,
+    ModelMissing,
+    ModelUnavailable,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Read-only graph projection. Parent indices refer to earlier entries only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessBranch {
+    pub image_name: String,
+    pub parent: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertTree {
+    pub nodes: Vec<ProcessBranch>,
+    pub partial: bool,
+}
+
+/// Aggregate review activity only. This says nothing about model residency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    Off,
+    Waiting,
+    Reviewing,
+    Stopped,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Per-worker totals. A published advisory may still be waiting for the UI.
+/// These counters contain no alert identifiers, model text or runtime errors.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewOutcomes {
+    pub published: u64,
+    pub expired: u64,
+    pub unavailable: u64,
+    pub rejected: u64,
+    pub backpressure: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewHealth {
+    pub state: ReviewState,
+    pub queued: usize,
+    pub admission_drops: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<ReviewOutcomes>,
 }
 
 /// Service -> UI response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcResponse {
+    AlertTree {
+        tree: Option<AlertTree>,
+    },
     Pong {
         service_name: String,
     },
@@ -102,6 +227,18 @@ pub enum IpcResponse {
         learning_mode: bool,
         learning_remaining_secs: u64,
         alert_count: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_health: Option<ReviewHealth>,
+    },
+    /// Runtime-local totals for completed evaluations. A null last result
+    /// means no events have been scored since startup.
+    ScoringHealth {
+        backend: ScoringBackend,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heuristic_reason: Option<HeuristicReason>,
+        evaluations: u64,
+        scoring_failures: u64,
+        last_score_failed: Option<bool>,
     },
     Alerts {
         alerts: Vec<AlertRecord>,

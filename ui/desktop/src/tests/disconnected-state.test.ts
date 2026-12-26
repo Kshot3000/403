@@ -22,6 +22,15 @@ describe("disconnected service state", () => {
     resetMock();
   });
 
+  it("waits for scoring evidence on an empty connected feed", () => {
+    const preview = new MockBridge();
+    preview.incidents = [];
+    preview.containmentActions = [];
+    const snapshot = preview.snapshot();
+    expect(snapshot.tray_state).toBe("awaiting_score");
+    expect(snapshot.protection_label).toBe("Waiting for first score");
+  });
+
   it("returns an explicit disconnected snapshot with no fake alerts", async () => {
     sharedMock.connected = false;
     const snapshot = await getSnapshot();

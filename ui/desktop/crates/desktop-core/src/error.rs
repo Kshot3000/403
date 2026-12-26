@@ -18,6 +18,14 @@ pub enum DesktopError {
 }
 
 impl DesktopError {
+    pub(crate) fn rollback_unconfirmed(action_id: &str) -> Self {
+        Self::Rollback(IpcRollbackError {
+            action_id: Some(action_id.to_owned()),
+            code: "outcome_unknown".into(),
+            message: "Check the containment ledger before trying again.".into(),
+        })
+    }
+
     /// Frontend-facing payload. Rollback failures stay structured JSON so the
     /// React console can render `IpcRollbackError` banners without parsing prose.
     pub fn frontend_message(&self) -> String {
