@@ -1200,4 +1200,108 @@ mod tests {
         assert!(!replacement.process.is_signed);
         assert!(!tree.with_graph(|graph| graph.get(77).unwrap().pinned_signature));
     }
+
+    #[cfg(all(test, not(windows)))]
+    async fn start_event_with_signature(
+        signature: crate::etw_collector::kernel_process::Signature,
+        pid: u32,
+        path: &str,
+    ) -> common::TelemetryEvent {
+        live_trust::set_test_start_signature(Some(signature));
+        let (producer, worker, _) = channel(4);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        assert_eq!(
+            producer.try_submit(raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(pid, 1, path)
+            )),
+            Submit::Queued
+        );
+        drop(producer);
+        worker.run(&tree, &tx).await.unwrap();
+        drop(tx);
+        rx.recv().await.unwrap()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[tokio::test]
+    async fn pinned_start_verdict_flows_into_tier1_and_unsigned_guardrail() {
+        use crate::guardrails::GuardrailRule;
+        use crate::pipeline::{process_event, PipelineObservation};
+        use crate::runtime::ServiceRuntime;
+        use uuid::Uuid;
+
+        struct ResetTrust;
+        impl Drop for ResetTrust {
+            fn drop(&mut self) {
+                live_trust::set_test_start_signature(None);
+            }
+        }
+        let _reset = ResetTrust;
+        let path = r"C:\Users\Public\dropper.exe";
+        let vault = std::env::temp_dir().join(format!("403-pin-pipe-{}", Uuid::new_v4().simple()));
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+
+        let verified = start_event_with_signature(
+            crate::etw_collector::kernel_process::Signature::Verified,
+            88,
+            path,
+        )
+        .await;
+        assert!(verified.process.is_signed);
+        assert!(verified.process.signer_name.is_none());
+        let signed = process_event(
+            &mut runtime,
+            &verified,
+            PipelineObservation {
+                parent_image_name: Some("explorer.exe".into()),
+                mutation_count_3s: 0,
+                avg_entropy_3s: 0.0,
+                opened_lsass_handle: false,
+                now: verified.timestamp_utc,
+            },
+        )
+        .unwrap();
+        assert_eq!(signed.features[0], 1.0, "pinned Verified start is signed");
+        assert_eq!(
+            signed.features[1], 0.0,
+            "unified verifier does not infer a publisher"
+        );
+        assert!(!signed
+            .decision
+            .hits
+            .iter()
+            .any(|hit| hit.rule == GuardrailRule::UnsignedUserWritablePath));
+
+        let unknown = start_event_with_signature(
+            crate::etw_collector::kernel_process::Signature::Unknown,
+            89,
+            path,
+        )
+        .await;
+        assert!(!unknown.process.is_signed);
+        let unsigned = process_event(
+            &mut runtime,
+            &unknown,
+            PipelineObservation {
+                parent_image_name: Some("explorer.exe".into()),
+                mutation_count_3s: 0,
+                avg_entropy_3s: 0.0,
+                opened_lsass_handle: false,
+                now: unknown.timestamp_utc,
+            },
+        )
+        .unwrap();
+        assert_eq!(unsigned.features[0], 0.0, "Unknown stays unsigned");
+        assert!(unsigned
+            .decision
+            .hits
+            .iter()
+            .any(|hit| hit.rule == GuardrailRule::UnsignedUserWritablePath));
+        let _ = std::fs::remove_dir_all(vault);
+    }
 }
