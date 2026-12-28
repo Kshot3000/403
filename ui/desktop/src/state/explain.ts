@@ -30,6 +30,26 @@ export function explainAlert(alert: Pick<AlertRecord, "rule_id" | "summary">): E
       };
     case "credential_access":
       return explainCredentialAccess(alert.summary);
+    case "password_dump_command":
+      return {
+        what: "A command tried to copy the place where Windows keeps your passwords or sign-in details. Attackers do this to get into your accounts. Ordinary programs almost never do.",
+        advice: "If you didn't do this yourself, disconnect from the internet, then change your passwords from another device.",
+      };
+    case "backup_deletion_command":
+      return {
+        what: "A command tried to delete Windows' built-in backups or turn off its repair tools. Ransomware does this so that files can't be recovered.",
+        advice: "If you didn't do this yourself, disconnect from the internet and check that your own backups are safe.",
+      };
+    case "download_and_run":
+      return {
+        what: "A Windows command tool was told to fetch code or a script and run it right away. Attackers do this so that nothing is saved for a scanner to check. Some developer tools install this way too.",
+        advice: "If you weren't installing something from a command window, close the program that started it and run a virus scan.",
+      };
+    case "protection_turned_off":
+      return {
+        what: "A command tried to turn off or weaken part of Windows' protection, or clear its security records. Attackers do this before doing something worse. A few games and developer tools ask for it too.",
+        advice: "If you didn't ask for this, open Windows Security, turn protection back on, and run a scan.",
+      };
     case "tier1_risk_score":
       return {
         what: "No single action broke a rule, but several small signs together looked unusual for this PC.",

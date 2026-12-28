@@ -10,6 +10,7 @@
 use crate::allowlist::enforce_process_allowlist;
 use crate::error::{ContainmentError, Result};
 use common::{is_protected_containment_target, process_file_name};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Suspend, resume, and terminate process trees.
@@ -25,6 +26,14 @@ pub trait ProcessController {
     fn terminate_suspended_process(&mut self, pid: u32) -> Result<()>;
 
     fn is_suspended(&self, pid: u32) -> bool;
+
+    /// Identities this controller froze under `root`, to be stored with the
+    /// action so that it can still be undone after a service restart.
+    fn frozen_under(&self, root: u32) -> Vec<ProcessIdentity>;
+
+    /// Takes back processes that an earlier run of the service froze.
+    /// Processes this controller already tracks are left alone.
+    fn adopt_frozen(&mut self, root: u32, identities: &[ProcessIdentity]);
 
     /// True when the owner resumed this process and it is still the same
     /// process. A new process that reuses the PID, or a restart of the same
@@ -47,7 +56,7 @@ pub struct MockProcess {
 }
 
 /// Snapshot identity used to walk trees and pin a PID lifetime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
     pub parent_pid: u32,
@@ -217,11 +226,49 @@ impl ProcessController for RecordingProcessController {
         self.suspended.contains(&pid)
     }
 
+    fn frozen_under(&self, root: u32) -> Vec<ProcessIdentity> {
+        frozen_under(root, &self.suspended_targets)
+    }
+
+    fn adopt_frozen(&mut self, root: u32, identities: &[ProcessIdentity]) {
+        adopt_frozen(root, identities, &mut self.suspended_targets);
+        self.suspended = self.suspended_targets.keys().copied().collect();
+    }
+
     fn is_released(&mut self, pid: u32) -> bool {
         let live = self.live_identity(pid);
         self.released
             .get(&pid)
             .is_some_and(|released| identities_match(released, &live))
+    }
+}
+
+fn frozen_under(root: u32, targets: &HashMap<u32, SuspendedTarget>) -> Vec<ProcessIdentity> {
+    let mut found: Vec<_> = targets
+        .values()
+        .filter(|target| target.root_pid == root)
+        .map(|target| target.identity.clone())
+        .collect();
+    found.sort_by_key(|identity| identity.pid);
+    found
+}
+
+/// Without a start token a reused PID could pass for the frozen process.
+fn adopt_frozen(
+    root: u32,
+    identities: &[ProcessIdentity],
+    targets: &mut HashMap<u32, SuspendedTarget>,
+) {
+    for identity in identities
+        .iter()
+        .filter(|identity| identity.start_token != 0)
+    {
+        targets
+            .entry(identity.pid)
+            .or_insert_with(|| SuspendedTarget {
+                identity: identity.clone(),
+                root_pid: root,
+            });
     }
 }
 
@@ -421,6 +468,14 @@ impl ProcessController for WindowsProcessController {
 
     fn is_suspended(&self, pid: u32) -> bool {
         self.suspended.contains_key(&pid)
+    }
+
+    fn frozen_under(&self, root: u32) -> Vec<ProcessIdentity> {
+        frozen_under(root, &self.suspended)
+    }
+
+    fn adopt_frozen(&mut self, root: u32, identities: &[ProcessIdentity]) {
+        adopt_frozen(root, identities, &mut self.suspended);
     }
 
     fn is_released(&mut self, pid: u32) -> bool {
@@ -981,6 +1036,34 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none(), "must stay frozen");
         assert!(ctl.resume_process_tree(pid).unwrap().contains(&pid));
         assert!(ctl.is_released(pid));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("still frozen after resume");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_controller_can_undo_an_earlier_freeze() {
+        use std::time::{Duration, Instant};
+        let mut child = std::process::Command::new("ping.exe")
+            .args(["-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut before = WindowsProcessController::new();
+        before.suspend_process_tree(pid).unwrap();
+        let saved = before.frozen_under(pid);
+        drop(before);
+        let mut after = WindowsProcessController::new();
+        assert!(after.resume_process_tree(pid).unwrap().is_empty());
+        after.adopt_frozen(pid, &saved);
+        assert!(after.resume_process_tree(pid).unwrap().contains(&pid));
         let deadline = Instant::now() + Duration::from_secs(20);
         while child.try_wait().unwrap().is_none() {
             if Instant::now() > deadline {

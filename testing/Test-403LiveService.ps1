@@ -148,6 +148,10 @@ try {
         credential_access          = {
             & "$env:SystemRoot\System32\cmd.exe" /c "echo vssadmin delete shadows & ping -n 4 127.0.0.1" | Out-Null
         }
+        # Only echoes the text. No log is cleared.
+        protection_turned_off      = {
+            & "$env:SystemRoot\System32\cmd.exe" /c "echo wevtutil cl security & ping -n 4 127.0.0.1" | Out-Null
+        }
         # Writes random bytes to new files in a private temp folder, then checks
         # how many were written before 403 froze the writer.
         ransomware_fast_path       = {

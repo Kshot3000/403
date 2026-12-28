@@ -89,6 +89,13 @@
                 Source="Invoke-403UninstallCleanup.ps1"
                 KeyPath="yes" />
         </Component>
+
+        <Component Id="LicenseText" Guid="1a2b3c4d-4030-4e11-8a01-40304030403b" Bitness="always64">
+          <File Id="LicenseTxt"
+                Name="LICENSE.txt"
+                Source="..\LICENSE"
+                KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -203,6 +210,7 @@
       <ComponentRef Id="ServiceBinary" />
       <ComponentRef Id="DesktopBinary" />
       <ComponentRef Id="UninstallCleanupScript" />
+      <ComponentRef Id="LicenseText" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="DataRootDir" />
       <ComponentRef Id="VaultFolder" />

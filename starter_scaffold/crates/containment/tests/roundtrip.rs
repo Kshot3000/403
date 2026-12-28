@@ -84,7 +84,9 @@ fn ransomware_fast_path_suspends_without_waiting_on_tier2() {
         .unwrap();
     assert_eq!(receipt.action, ContainmentAction::SuspendProcessTree);
     match receipt.details {
-        RollbackDetails::Suspended { ref pids, root_pid } => {
+        RollbackDetails::Suspended {
+            ref pids, root_pid, ..
+        } => {
             assert_eq!(root_pid, 4242);
             assert_eq!(pids, &vec![4242, 4243]);
         }
