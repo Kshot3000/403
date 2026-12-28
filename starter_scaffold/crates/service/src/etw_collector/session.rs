@@ -407,7 +407,7 @@ mod tests {
         drop(worker);
         let data = start(42);
         assert_eq!(
-            session.ingest(provider(), 1, 4, &data, admit),
+            session.ingest(provider(), 1, 5, &data, admit),
             Err(Error::Unsupported)
         );
         assert_eq!(
