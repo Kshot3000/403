@@ -88,3 +88,17 @@ On Windows set the two environment variables in the test shell and point
 a classifier and fails if unavailable. It measures warm feature extraction and
 scoring of one repeated synthetic window. Startup, native Windows resource use
 and detection quality need separate measurements.
+
+## Do not ship a model trained only on synthetic windows
+
+The synthetic model scores a perfect 1.0 on its own holdout, because the same
+code writes the training and the holdout rows. On program starts from real
+Windows PCs it flags almost all normal programs:
+
+| Recorded starts (LLNL ACME4) | Flagged |
+|---|---|
+| Normal, distinct commands | 150,406 of 152,595 |
+| Attack, distinct commands | 2,273 of 2,646 |
+
+Run `evaluate_acme.py` on every candidate model before it goes into an
+installer. 403 uses its written rules until a model passes.
