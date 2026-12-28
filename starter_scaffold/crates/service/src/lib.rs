@@ -11,6 +11,7 @@ pub mod command_line;
 pub mod engine;
 pub mod etw_collector;
 pub mod guardrails;
+pub(crate) mod image_hash;
 pub mod ipc;
 pub mod pipeline;
 pub mod process_tree;
