@@ -7,6 +7,7 @@
 
 pub mod alert_lineage;
 pub mod baseline;
+pub mod command_line;
 pub mod engine;
 pub mod etw_collector;
 pub mod guardrails;
