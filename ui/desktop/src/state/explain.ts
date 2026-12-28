@@ -71,6 +71,9 @@ export function explainResponse(related: readonly ContainmentLedgerRecord[]): st
   if (active.has("quarantine_file")) done.push("moved the file to quarantine");
   if (active.has("block_outbound_ip")) done.push("blocked an internet address it was using");
   if (done.length > 0) return `403 ${done.join(" and ")}. You can undo this below.`;
+  if (related.some((action) => action.action_kind === "suspend_process_tree" && action.status === "rolled_back")) {
+    return "403 paused this program and you let it continue. 403 won't pause it again for changing files unless the program or 403 restarts.";
+  }
   if (related.length > 0) return "403 stepped in earlier. No action is active now.";
   return "403 recorded this and didn't stop anything.";
 }

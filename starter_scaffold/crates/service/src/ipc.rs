@@ -735,6 +735,35 @@ mod tests {
         }
         assert!(!runtime.engine.process().is_suspended(4242));
 
+        // The same burst must not freeze the program the owner just released.
+        let burst = |runtime: &mut ServiceRuntime| {
+            process_event(
+                runtime,
+                &event,
+                PipelineObservation {
+                    parent_image_name: None,
+                    mutation_count_3s: 80,
+                    avg_entropy_3s: 7.9,
+                    opened_lsass_handle: false,
+                    now: event.timestamp_utc,
+                },
+            )
+            .unwrap()
+        };
+        let again = burst(&mut runtime);
+        assert!(again.containment.is_none());
+        assert!(!again.decision.fast_path_override);
+        assert!(!runtime.engine.process().is_suspended(4242));
+
+        // A new run of the program is judged from scratch.
+        runtime.engine.process_mut().insert(MockProcess {
+            pid: 4242,
+            parent_pid: 1000,
+            image_name: "locker.exe".into(),
+            image_path: r"C:\Users\Public\locker.exe".into(),
+        });
+        assert!(burst(&mut runtime).containment.is_some());
+
         match handle_request(
             &mut runtime,
             IpcRequest::RollbackContainment {

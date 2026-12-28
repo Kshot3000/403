@@ -12,8 +12,35 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+// The controls exist only while a local AI review is running.
+function reviewIsRunning() {
+  const snapshot = sharedMock.snapshot.bind(sharedMock);
+  vi.spyOn(sharedMock, "snapshot").mockImplementation(() => ({
+    ...snapshot(),
+    review_health: { state: "waiting", queued: 0, admission_drops: 0 },
+  }));
+}
+
+it("shows no AI review controls while review is off", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<App />));
+    expect(container.textContent).not.toContain("AI review");
+    const privacy = Array.from(container.querySelectorAll<HTMLButtonElement>("nav button")).find(
+      (node) => node.textContent === "Privacy",
+    )!;
+    await act(async () => privacy.click());
+    expect(container.querySelector(".assessment-preference")).toBeNull();
+    expect(container.textContent).not.toContain("AI REVIEW");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("keeps assessments hidden across a late poll and restores them only on request", async () => {
   vi.useFakeTimers();
+  reviewIsRunning();
   const container = document.createElement("div");
   const root = createRoot(container);
   const tab = async (name: string) => {
@@ -30,7 +57,7 @@ it("keeps assessments hidden across a late poll and restores them only on reques
     const pending = new Promise<typeof old>((resolve) => { resolvePoll = resolve; });
     vi.spyOn(bridge, "getSnapshot").mockReturnValueOnce(pending);
     await act(async () => vi.advanceTimersByTimeAsync(SNAPSHOT_POLL_MS));
-    await tab("Offline / Models");
+    await tab("Privacy");
     await act(async () => toggle().click());
     expect(toggle().checked).toBe(true);
     await act(async () => resolvePoll(old));
@@ -41,8 +68,7 @@ it("keeps assessments hidden across a late poll and restores them only on reques
     expect(container.textContent).toContain(old.incidents[0]!.alert.summary);
     expect(container.querySelector(".ledger-row button")).not.toBeNull();
     expect(container.textContent).toContain("AI assessments are hidden");
-    expect(container.textContent).not.toContain("No local AI assessment available");
-    await tab("Offline / Models");
+    await tab("Privacy");
     await act(async () => toggle().click());
     await tab("Alerts & Rollback");
     expect(container.textContent).toContain(old.incidents[0]!.tier2_summary!);

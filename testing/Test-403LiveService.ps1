@@ -67,12 +67,36 @@ New-Item -ItemType Directory -Path $work | Out-Null
 
 $fileTotal = 3000
 $writes = @()
+$undo = 0
+
+# Undoes a freeze as the desktop app would. Returns how many more files the
+# program wrote, or zero when it stayed frozen or was frozen again.
+function Test-Undo($Child, $Action, [string]$Folder, [int]$Before) {
+    if (-not $Action) { return 0 }
+    $reply = Invoke-403 @{ op = "resume_process"; action_id = $Action.action_id }
+    Start-Sleep -Seconds 5
+    $more = @([IO.Directory]::GetFiles($Folder, '*.bin')).Count - $Before
+    $again = @((Invoke-403 @{ op = "list_containment_actions"; limit = 100 }).actions |
+        Where-Object { $_.target_pid -eq $Child.Id -and $_.status -eq "active" }).Count
+    Write-Host "UNDO      reply=$($reply | ConvertTo-Json -Compress -Depth 4)"
+    Write-Host "UNDO      wrote $more more files in 5 seconds; frozen again=$($again -gt 0); exited=$($Child.HasExited)"
+    if ($again -gt 0) { return 0 }
+    return $more
+}
 
 # Returns how many files the writer finished, or -1 when 403 never stopped it.
-function Measure-RansomwareStop([int]$Run) {
+# InPlace overwrites and renames existing documents, as most ransomware does.
+function Measure-RansomwareStop([int]$Run, [switch]$InPlace) {
     $folder = Join-Path $work $Run
     New-Item -ItemType Directory -Path $folder | Out-Null
     $script = "`$r = New-Object Random; `$b = New-Object byte[] 16384; 1..$fileTotal | % { `$r.NextBytes(`$b); [IO.File]::WriteAllBytes('$folder\' + `$_ + '.bin', `$b) }"
+    if ($InPlace) {
+        $text = "An ordinary document with ordinary words in it. " * 340
+        foreach ($n in 1..$fileTotal) { [IO.File]::WriteAllText("$folder\$n.txt", $text) }
+        # Let the setup writes age out of the three second window.
+        Start-Sleep -Seconds 4
+        $script = "`$r = New-Object Random; `$b = New-Object byte[] 16384; 1..$fileTotal | % { `$p = '$folder\' + `$_ + '.txt'; `$r.NextBytes(`$b); `$f = [IO.File]::Open(`$p, 'Open', 'ReadWrite'); `$f.Write(`$b, 0, `$b.Length); `$f.Close(); [IO.File]::Move(`$p, `$p + '.bin') }"
+    }
     $child = Start-Process $powershell -ArgumentList "-NoProfile", "-Command", $script -PassThru -WindowStyle Hidden
     try {
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -81,7 +105,7 @@ function Measure-RansomwareStop([int]$Run) {
         # A frozen writer is still running but adds no files for two seconds.
         while (-not $child.HasExited -and $steady -lt 8 -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 250
-            $now = @([IO.Directory]::GetFiles($folder)).Count
+            $now = @([IO.Directory]::GetFiles($folder, '*.bin')).Count
             if ($now -gt 0 -and $now -eq $count) { $steady++ } else { $steady = 0 }
             $count = $now
         }
@@ -98,6 +122,7 @@ function Measure-RansomwareStop([int]$Run) {
                 $froze = ([DateTimeOffset]$action.timestamp_utc).UtcDateTime
                 Write-Host ("TIMING    run {0}: deciding write {1:N0} ms after start, frozen {2:N0} ms after that write" -f $Run, ($write - $began).TotalMilliseconds, ($froze - $write).TotalMilliseconds)
             }
+            if ($InPlace) { $script:undo = Test-Undo $child $action $folder $count }
             return $count
         }
         # Say what 403 knew about this process, so a miss can be explained.
@@ -127,6 +152,7 @@ try {
         # how many were written before 403 froze the writer.
         ransomware_fast_path       = {
             foreach ($run in 1..$RansomwareRuns) { $script:writes += Measure-RansomwareStop $run }
+            $script:writes += Measure-RansomwareStop ($RansomwareRuns + 1) -InPlace
         }
     }
 
@@ -170,6 +196,8 @@ $process = Get-Process 403d
 Write-Host ("Service memory: {0:N0} MB; CPU time: {1:N1} s; events scored: {2}" -f ($process.WorkingSet64 / 1MB), $process.CPU, (Get-Evaluations))
 $health = Invoke-403 @{ op = "get_scoring_health" }
 Write-Host "Scoring backend: $($health.backend) ($($health.heuristic_reason)); failures: $($health.scoring_failures)"
+
+if ($undo -le 0) { throw "Undo did not let the frozen program carry on" }
 
 $total = $simulations.Count
 $summary = "Live detection: $($total - $missed.Count) of $total harmless simulations raised the expected alert."

@@ -56,7 +56,9 @@ describe("explainResponse", () => {
     expect(explainResponse([])).toBe("403 recorded this and didn't stop anything.");
     expect(explainResponse([action({})])).toContain("paused the program");
     const undone = explainResponse([action({ status: "rolled_back" })]);
-    expect(undone).not.toContain("paused");
-    expect(undone).toContain("No action is active");
+    expect(undone).toContain("you let it continue");
+    expect(undone).not.toContain("undo this below");
+    const unblocked = explainResponse([action({ action_kind: "block_outbound_ip", status: "rolled_back" })]);
+    expect(unblocked).toContain("No action is active");
   });
 });
