@@ -58,3 +58,12 @@ local-ai-pc-security-starter/
    python train_tier1_onnx.py
    ```
 5. **Set up the isolated test VM** following `testing/atomic_red_team_test_plan.md` before running any simulated attack chains.
+
+---
+
+## License
+
+403 is free software under the [MIT License](LICENSE). Anyone may use, change,
+share or sell it, as long as they keep the license notice.
+
+Libraries and AI models that 403 uses keep their own licenses.
