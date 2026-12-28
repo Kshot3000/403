@@ -6,6 +6,7 @@
 
 use crate::baseline::{BaselineStore, NewAlert, NewContainmentAction};
 use crate::engine::{ingest_observation, ObservationMode};
+use crate::guardrails::is_ransomware_burst;
 use crate::guardrails::GuardrailDecision;
 use crate::guardrails::GuardrailObservation;
 use crate::runtime::ServiceRuntime;
@@ -127,7 +128,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
     scorer: &mut S,
     engine: &mut ContainmentEngine<P, F>,
     event: &TelemetryEvent,
-    observation: PipelineObservation,
+    mut observation: PipelineObservation,
     owner: ObservationMode,
 ) -> Result<PipelineOutcome> {
     // Stops and disconnects are lifecycle bookkeeping. Do not replay stale burst
@@ -150,6 +151,14 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
             containment_blocked: None,
         });
     }
+    // The owner looked at this program's file changes and let it continue.
+    // Judging the same burst again would freeze it right back.
+    let released = is_ransomware_burst(observation.mutation_count_3s, observation.avg_entropy_3s)
+        && engine.process_mut().is_released(event.process.pid);
+    if released {
+        observation.mutation_count_3s = 0;
+        observation.avg_entropy_3s = 0.0;
+    }
     // Kernel-Process payloads have no image hash. Attach one before feature
     // 12 (`seen_in_7day_baseline`) and the SQLite binary table. A caller-supplied
     // digest is kept. Unreadable images stay empty.
@@ -170,7 +179,7 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
         .transpose()?
         .unwrap_or(true);
 
-    let window = feature_window(
+    let mut window = feature_window(
         event,
         observation.parent_image_name.as_deref(),
         observation.mutation_count_3s,
@@ -178,6 +187,11 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
         seen_binary,
         seen_domain,
     );
+    if let (true, Some(metrics)) = (released, window.metrics_window_60s.as_mut()) {
+        metrics.files_modified_count = 0.0;
+        metrics.files_renamed_count = 0.0;
+        metrics.avg_written_file_entropy = 0.0;
+    }
     let features = extract_features(&window);
     // Never expose backend diagnostics (which may contain local paths).
     // Retry the configured scorer on the next event, without reloading it.

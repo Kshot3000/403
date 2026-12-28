@@ -26,6 +26,11 @@ pub trait ProcessController {
 
     fn is_suspended(&self, pid: u32) -> bool;
 
+    /// True when the owner resumed this process and it is still the same
+    /// process. A new process that reuses the PID, or a restart of the same
+    /// program, is never treated as released.
+    fn is_released(&mut self, pid: u32) -> bool;
+
     /// Immediate ransomware fast-path: suspend now, do not wait on Tier 2.
     fn ransomware_fast_path_suspend(&mut self, pid: u32) -> Result<Vec<u32>> {
         self.suspend_process_tree(pid)
@@ -68,6 +73,7 @@ pub struct RecordingProcessController {
     next_generation: u64,
     suspended: HashSet<u32>,
     suspended_targets: HashMap<u32, SuspendedTarget>,
+    released: HashMap<u32, ProcessIdentity>,
     terminated: HashSet<u32>,
     pub operations: Vec<String>,
 }
@@ -180,6 +186,7 @@ impl ProcessController for RecordingProcessController {
                 }
             }
             self.clear_suspended(member);
+            self.released.insert(member, recorded.identity);
             resumed.push(member);
         }
         self.operations
@@ -208,6 +215,13 @@ impl ProcessController for RecordingProcessController {
 
     fn is_suspended(&self, pid: u32) -> bool {
         self.suspended.contains(&pid)
+    }
+
+    fn is_released(&mut self, pid: u32) -> bool {
+        let live = self.live_identity(pid);
+        self.released
+            .get(&pid)
+            .is_some_and(|released| identities_match(released, &live))
     }
 }
 
@@ -366,6 +380,7 @@ fn plan_resume_pids(
 #[cfg(windows)]
 pub struct WindowsProcessController {
     suspended: HashMap<u32, SuspendedTarget>,
+    released: HashMap<u32, ProcessIdentity>,
 }
 
 #[cfg(windows)]
@@ -373,6 +388,7 @@ impl WindowsProcessController {
     pub fn new() -> Self {
         Self {
             suspended: HashMap::new(),
+            released: HashMap::new(),
         }
     }
 }
@@ -391,7 +407,7 @@ impl ProcessController for WindowsProcessController {
     }
 
     fn resume_process_tree(&mut self, pid: u32) -> Result<Vec<u32>> {
-        windows_imp::resume_tree(pid, &mut self.suspended)
+        windows_imp::resume_tree(pid, &mut self.suspended, &mut self.released)
     }
 
     fn terminate_suspended_process(&mut self, pid: u32) -> Result<()> {
@@ -405,6 +421,17 @@ impl ProcessController for WindowsProcessController {
 
     fn is_suspended(&self, pid: u32) -> bool {
         self.suspended.contains_key(&pid)
+    }
+
+    fn is_released(&mut self, pid: u32) -> bool {
+        let Some(released) = self.released.get(&pid) else {
+            return false;
+        };
+        let same = windows_imp::is_same_process(released);
+        if !same {
+            self.released.remove(&pid);
+        }
+        same
     }
 
     fn ransomware_fast_path_suspend(&mut self, pid: u32) -> Result<Vec<u32>> {
@@ -497,6 +524,7 @@ mod windows_imp {
     pub fn resume_tree(
         root: u32,
         suspended: &mut HashMap<u32, SuspendedTarget>,
+        released: &mut HashMap<u32, ProcessIdentity>,
     ) -> Result<Vec<u32>> {
         let snapshot = snapshot_processes().unwrap_or_default();
         let planned = plan_resume_pids(root, &snapshot, suspended);
@@ -509,6 +537,7 @@ mod windows_imp {
                 Ok(live) if identities_match(&recorded.identity, &live) => {
                     nt_resume_verified(&live)?;
                     suspended.remove(&pid);
+                    released.insert(pid, live);
                     resumed.push(pid);
                 }
                 Ok(_) => {
@@ -555,6 +584,14 @@ mod windows_imp {
             let _ = CloseHandle(handle);
             result
         }
+    }
+
+    /// Requires a creation time, so a reused PID can never pass.
+    pub fn is_same_process(expected: &ProcessIdentity) -> bool {
+        expected.start_token != 0
+            && pin_live_identity(expected).is_ok_and(|live| {
+                live.start_token == expected.start_token && identities_match(expected, &live)
+            })
     }
 
     fn nt_suspend_verified(expected: &ProcessIdentity) -> Result<()> {
@@ -809,6 +846,21 @@ mod tests {
     }
 
     #[test]
+    fn release_lasts_only_for_the_resumed_process() {
+        let mut ctl = RecordingProcessController::new();
+        ctl.insert(proc(400, 1, "backup.exe"));
+        assert!(!ctl.is_released(400));
+        ctl.suspend_process_tree(400).unwrap();
+        assert!(!ctl.is_released(400));
+        ctl.resume_process_tree(400).unwrap();
+        assert!(ctl.is_released(400));
+
+        // The same program started again under the same PID.
+        ctl.insert(proc(400, 1, "backup.exe"));
+        assert!(!ctl.is_released(400));
+    }
+
+    #[test]
     fn pid_reuse_does_not_resume_or_terminate_the_replacement() {
         let mut ctl = RecordingProcessController::new();
         ctl.insert(proc(600, 1, "locker.exe"));
@@ -924,9 +976,11 @@ mod tests {
         let mut ctl = WindowsProcessController::new();
         assert_eq!(ctl.suspend_process_tree(pid).unwrap().first(), Some(&pid));
         assert!(ctl.suspend_process_tree(pid).unwrap().is_empty());
+        assert!(!ctl.is_released(pid));
         std::thread::sleep(Duration::from_secs(4));
         assert!(child.try_wait().unwrap().is_none(), "must stay frozen");
         assert!(ctl.resume_process_tree(pid).unwrap().contains(&pid));
+        assert!(ctl.is_released(pid));
         let deadline = Instant::now() + Duration::from_secs(20);
         while child.try_wait().unwrap().is_none() {
             if Instant::now() > deadline {

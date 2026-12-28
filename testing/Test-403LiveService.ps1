@@ -70,7 +70,7 @@ $writes = @()
 $undo = 0
 
 # Undoes a freeze as the desktop app would. Returns how many more files the
-# program wrote, which is zero when it stayed frozen.
+# program wrote, or zero when it stayed frozen or was frozen again.
 function Test-Undo($Child, $Action, [string]$Folder, [int]$Before) {
     if (-not $Action) { return 0 }
     $reply = Invoke-403 @{ op = "resume_process"; action_id = $Action.action_id }
@@ -80,6 +80,7 @@ function Test-Undo($Child, $Action, [string]$Folder, [int]$Before) {
         Where-Object { $_.target_pid -eq $Child.Id -and $_.status -eq "active" }).Count
     Write-Host "UNDO      reply=$($reply | ConvertTo-Json -Compress -Depth 4)"
     Write-Host "UNDO      wrote $more more files in 5 seconds; frozen again=$($again -gt 0); exited=$($Child.HasExited)"
+    if ($again -gt 0) { return 0 }
     return $more
 }
 
@@ -196,7 +197,7 @@ Write-Host ("Service memory: {0:N0} MB; CPU time: {1:N1} s; events scored: {2}" 
 $health = Invoke-403 @{ op = "get_scoring_health" }
 Write-Host "Scoring backend: $($health.backend) ($($health.heuristic_reason)); failures: $($health.scoring_failures)"
 
-if ($undo -le 0) { throw "Undo did not let the frozen program continue" }
+if ($undo -le 0) { throw "Undo did not let the frozen program carry on" }
 
 $total = $simulations.Count
 $summary = "Live detection: $($total - $missed.Count) of $total harmless simulations raised the expected alert."
