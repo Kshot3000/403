@@ -3,7 +3,7 @@
 use crate::allowlist::{enforce_file_allowlist, enforce_process_allowlist};
 use crate::error::{ContainmentError, Result};
 use crate::firewall::{validate_rule_name, FirewallController, RecordingFirewallController};
-use crate::process::{ProcessController, RecordingProcessController};
+use crate::process::{ProcessController, ProcessIdentity, RecordingProcessController};
 use crate::vault::QuarantineVault;
 use chrono::{DateTime, Utc};
 use common::ContainmentAction;
@@ -33,6 +33,10 @@ pub enum RollbackDetails {
     Suspended {
         pids: Vec<u32>,
         root_pid: u32,
+        /// Lets a restarted service find the frozen processes again. Missing
+        /// in actions stored by older versions.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        frozen: Vec<ProcessIdentity>,
     },
     Firewall {
         rule_name: String,
@@ -189,7 +193,10 @@ impl<P: ProcessController, F: FirewallController> ContainmentEngine<P, F> {
         }
         match &receipt.details {
             RollbackDetails::Logged | RollbackDetails::Prompted => {}
-            RollbackDetails::Suspended { root_pid, .. } => {
+            RollbackDetails::Suspended {
+                root_pid, frozen, ..
+            } => {
+                self.process.adopt_frozen(*root_pid, frozen);
                 self.process.resume_process_tree(*root_pid)?;
             }
             RollbackDetails::Firewall { rule_name } => {
@@ -228,11 +235,13 @@ impl<P: ProcessController, F: FirewallController> ContainmentEngine<P, F> {
                 "pid {pid} is already suspended"
             )));
         }
+        let frozen = self.process.frozen_under(pid);
         self.record(
             request,
             RollbackDetails::Suspended {
                 pids,
                 root_pid: pid,
+                frozen,
             },
         )
     }
@@ -388,6 +397,38 @@ mod tests {
         });
         let err = engine.rollback("tampered").unwrap_err();
         assert!(matches!(err, ContainmentError::InvalidRuleName(_)));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_freeze_can_be_undone_after_a_service_restart() {
+        let locker = |parent| MockProcess {
+            pid: 4242,
+            parent_pid: parent,
+            image_name: "locker.exe".into(),
+            image_path: r"C:\Users\Public\locker.exe".into(),
+        };
+        let (root, mut before) = engine();
+        before.process_mut().insert(locker(1000));
+        let receipt = before
+            .ransomware_fast_path_suspend("e", 4242, "locker.exe", r"C:\Users\Public\locker.exe")
+            .unwrap();
+        let stored = serde_json::to_string(&receipt).unwrap();
+
+        let resumed_by_new_run = |reused: bool| {
+            let (root, mut after) = engine();
+            after.process_mut().insert(locker(1000));
+            if reused {
+                after.process_mut().insert(locker(1));
+            }
+            after.remember_receipt(serde_json::from_str(&stored).unwrap());
+            after.rollback(&receipt.action_id).unwrap();
+            let _ = fs::remove_dir_all(root);
+            after.process().operations.last().cloned().unwrap()
+        };
+        assert_eq!(resumed_by_new_run(false), "resume_tree:4242:4242");
+        // Another process has taken the PID since.
+        assert_eq!(resumed_by_new_run(true), "resume_tree:4242:");
         let _ = fs::remove_dir_all(root);
     }
 }
