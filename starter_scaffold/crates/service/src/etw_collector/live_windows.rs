@@ -2,8 +2,9 @@
 //! into the bounded intake bridge; decoding stays on the serialized worker.
 
 use super::bridge::{self, Producer, RawRecord, QUEUE_CAPACITY};
+use super::kernel_file;
 use super::session::{Loss, LossTracker};
-use super::PROVIDERS;
+use super::{GUID_KERNEL_FILE, PROVIDERS};
 use crate::SharedProcessTreeGraph;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
@@ -135,8 +136,18 @@ fn start_session(producer: Producer) -> Result<UserTrace> {
     for provider in PROVIDERS {
         let producer = producer.clone();
         let guid = provider.guid;
+        let is_file = guid == GUID_KERNEL_FILE;
+        let own_pid = std::process::id();
         let enabled = Provider::by_guid(guid)
             .add_callback(move |record: &EventRecord, _locator: &SchemaLocator| {
+                // Skip unused file events, and the files 403 opens to measure
+                // them, before they take a queue slot.
+                if is_file
+                    && (!kernel_file::is_tracked(record.event_id())
+                        || record.process_id() == own_pid)
+                {
+                    return;
+                }
                 if let Some(raw) = raw_from_record(record) {
                     let _ = producer.try_submit(raw);
                 }

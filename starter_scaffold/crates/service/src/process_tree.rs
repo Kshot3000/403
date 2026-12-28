@@ -51,6 +51,13 @@ impl<T> Samples<T> {
     }
 }
 
+/// Writes in one burst that are all measured. Above the ransomware threshold, so
+/// the first decision never rests on a partial sample.
+const FULLY_MEASURED_WRITES: usize = 64;
+/// After that, measure one write in this many. Reading files is slow, and a
+/// backlog delays the freeze while more files are lost.
+const MEASURE_ONE_IN: usize = 4;
+
 /// Measured writes needed before unmeasured ones are left out of the average.
 const MIN_MEASURED_WRITES: usize = 10;
 
@@ -361,7 +368,19 @@ impl ProcessTreeGraph {
         });
     }
 
-    /// Count a write whose contents could not be read.
+    /// Whether the next write by `pid` is worth opening the file for.
+    pub(crate) fn wants_measurement(&self, pid: u32, now: DateTime<Utc>) -> bool {
+        let Some(node) = self.nodes.get(&pid) else {
+            return false;
+        };
+        let recent = node
+            .file_writes
+            .between(now - Duration::seconds(3), now)
+            .len();
+        recent < FULLY_MEASURED_WRITES || recent.is_multiple_of(MEASURE_ONE_IN)
+    }
+
+    /// Count a write whose contents were not read.
     pub fn record_unmeasured_write(&mut self, pid: u32, now: DateTime<Utc>) {
         self.prune(now);
         self.update_active(pid, now, |node| node.file_writes.record(now, None));
@@ -1213,5 +1232,25 @@ mod tests {
         assert!(average < 2.0, "too few measurements: {average}");
         g.record_file_write(1, 8.0, now);
         assert_eq!(g.file_writes_in(1, now, burst), (40, 8.0));
+    }
+
+    #[test]
+    fn a_long_burst_is_sampled_but_its_start_is_fully_measured() {
+        let now = Utc::now();
+        let mut g = ProcessTreeGraph::new();
+        g.record_process_start(1, 0, "a.exe", "a.exe", None, now);
+        let mut measured = 0;
+        for n in 0..1064 {
+            if g.wants_measurement(1, now) {
+                measured += 1;
+                g.record_file_write(1, 8.0, now);
+            } else {
+                assert!(n >= FULLY_MEASURED_WRITES);
+                g.record_unmeasured_write(1, now);
+            }
+        }
+        assert_eq!(measured, 64 + 1000 / MEASURE_ONE_IN);
+        assert_eq!(g.file_writes_in(1, now, Duration::seconds(3)), (1064, 8.0));
+        assert!(g.wants_measurement(1, now + Duration::seconds(4)));
     }
 }

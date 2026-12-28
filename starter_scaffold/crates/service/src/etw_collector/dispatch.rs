@@ -481,7 +481,14 @@ impl Dispatcher {
                 file_key,
                 ..
             }) => {
-                match self.write_sample_entropy(file_object, file_key, ctx.sample) {
+                let entropy = if ctx.sample.is_some()
+                    || graph.wants_measurement(process.pid, ctx.timestamp)
+                {
+                    self.write_sample_entropy(file_object, file_key, ctx.sample)
+                } else {
+                    None
+                };
+                match entropy {
                     Some(entropy) => {
                         graph.record_file_write(process.pid, entropy, ctx.timestamp);
                     }
