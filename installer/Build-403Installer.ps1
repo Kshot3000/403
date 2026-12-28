@@ -52,7 +52,7 @@ try {
 }
 
 $serviceExe = Join-Path $scaffold "target\release\403d.exe"
-$uiExe = Join-Path $desktop "src-tauri\target\release\403.exe"
+$uiExe = Join-Path $desktop "target\release\403.exe"
 if (-not (Test-Path $serviceExe)) { throw "Missing $serviceExe" }
 if (-not (Test-Path $uiExe)) { throw "Missing $uiExe" }
 

@@ -79,7 +79,7 @@
 
         <Component Id="DesktopBinary" Guid="1a2b3c4d-4030-4e11-8a01-403040304032" Bitness="always64">
           <File Id="DesktopExe"
-                Source="..\ui\desktop\src-tauri\target\release\403.exe"
+                Source="..\ui\desktop\target\release\403.exe"
                 KeyPath="yes" />
         </Component>
 
