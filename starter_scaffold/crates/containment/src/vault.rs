@@ -392,8 +392,15 @@ mod windows_dacl {
     };
 
     pub fn apply_system_only_dacl(path: &Path) -> Result<()> {
-        // SYSTEM-only, protected DACL. Requires a Windows 10/11 test machine.
-        let sddl: Vec<u16> = "D:P(A;;FA;;;SY)\0".encode_utf16().collect();
+        // SYSTEM-only, protected DACL. The directory entry must be inheritable:
+        // otherwise Windows strips every inherited entry from files already in
+        // the vault and even SYSTEM can no longer read them.
+        let sddl = if path.is_dir() {
+            "D:P(A;OICI;FA;;;SY)\0"
+        } else {
+            "D:P(A;;FA;;;SY)\0"
+        };
+        let sddl: Vec<u16> = sddl.encode_utf16().collect();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
