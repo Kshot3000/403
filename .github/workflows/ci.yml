@@ -53,13 +53,19 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
-      - name: Service tests
-        working-directory: starter_scaffold
-        run: cargo test --workspace --locked
-      - name: Desktop core tests
+      - name: Build tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace --locked --no-run --manifest-path starter_scaffold/Cargo.toml
+          cargo test --workspace --locked --no-run --manifest-path ui/desktop/Cargo.toml
+      - name: Service tests, as SYSTEM
+        shell: pwsh
+        run: ./.github/scripts/Invoke-CargoTestAsSystem.ps1 -WorkingDirectory starter_scaffold
+      - name: Desktop core tests, as SYSTEM
         if: ${{ !cancelled() }}
-        working-directory: ui/desktop
-        run: cargo test --workspace --locked
+        shell: pwsh
+        run: ./.github/scripts/Invoke-CargoTestAsSystem.ps1 -WorkingDirectory ui/desktop
       - name: Receipt script tests
         if: ${{ !cancelled() }}
         shell: pwsh
