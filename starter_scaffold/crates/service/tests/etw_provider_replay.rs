@@ -58,8 +58,12 @@ fn wide(data: &mut Vec<u8>, text: &str) {
 }
 
 fn kernel_start(pid: u32, parent: u32, path: &str) -> Vec<u8> {
+    kernel_start_at(pid, parent, path, TIME)
+}
+
+fn kernel_start_at(pid: u32, parent: u32, path: &str, created: u64) -> Vec<u8> {
     let mut data = pid.to_le_bytes().to_vec();
-    data.extend(TIME.to_le_bytes());
+    data.extend(created.to_le_bytes());
     data.extend(parent.to_le_bytes());
     data.extend(1u32.to_le_bytes());
     wide(&mut data, path);
@@ -149,6 +153,84 @@ fn high_entropy_sample() -> Vec<u8> {
 }
 
 const ENCODED_PS: &str = "powershell.exe -NoP -W Hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIABOAGUAdAAuAFcAZQBiAEMAbABpAGUAbgB0ACkALgBEAG8AdwBuAGwAbwBhAGQAUwB0AHIAaQBuAGcAKAAnAGgAdAB0AHAAOgAvAC8AZQB4AGEAbQBwAGwAZQAuAHQAZQBzAHQALwBhACcAKQA=";
+
+#[test]
+fn delayed_parent_matches_ordered_tier1_inputs_at_window_boundaries() {
+    use common::tier1_feature_index::CHILD_SPAWN_RATE_60S;
+    use inference::{extract_features, FeatureWindow};
+
+    let t = DateTime::<Utc>::from_timestamp(1_704_067_200, 100).unwrap();
+    let parent = process(100, 4, "editor.exe", r"C:\Synthetic\editor.exe", None);
+    let child = process(200, 100, "viewer.exe", r"C:\Synthetic\viewer.exe", None);
+    let replay = |late: bool| {
+        let mut graph = ProcessTreeGraph::new();
+        let mut dispatcher = Dispatcher::new();
+        let mut starts = [(&parent, 0), (&child, 2)];
+        if late {
+            starts.reverse();
+        }
+        for (info, seconds) in starts {
+            let payload = kernel_start_at(
+                info.pid,
+                info.ppid,
+                &info.image_path,
+                TIME + seconds * 10_000_000,
+            );
+            let decoded = dispatcher
+                .decode(guid(GUID_KERNEL_PROCESS), 1, 0, &payload)
+                .unwrap();
+            let event = dispatcher
+                .normalize(
+                    &mut graph,
+                    decoded,
+                    Context {
+                        timestamp: t + Duration::seconds(seconds as i64),
+                        process: info.clone(),
+                        sample: None,
+                    },
+                )
+                .unwrap();
+            assert_schema(&event);
+            // A late parent start must not include a future child in its snapshot.
+            assert_eq!(event.metrics_window_60s.unwrap().child_processes_spawned, 0);
+        }
+
+        // Packed DNS records exercise the next scoreable event without a lookup.
+        [(&child, 3, 0.0), (&parent, 62, 1.0), (&parent, 63, 0.0)].map(
+            |(info, seconds, expected)| {
+                let decoded = dispatcher
+                    .decode(
+                        guid(GUID_DNS_CLIENT),
+                        3006,
+                        0,
+                        &dns_query("example.test", 1),
+                    )
+                    .unwrap();
+                let event = dispatcher
+                    .normalize(
+                        &mut graph,
+                        decoded,
+                        Context {
+                            timestamp: t + Duration::seconds(seconds),
+                            process: info.clone(),
+                            sample: None,
+                        },
+                    )
+                    .unwrap();
+                assert_schema(&event);
+                if info.pid == child.pid {
+                    assert_eq!(event.process.lineage, ["editor.exe", "viewer.exe"]);
+                }
+                let window: FeatureWindow =
+                    serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap();
+                let features = extract_features(&window);
+                assert_eq!(features[CHILD_SPAWN_RATE_60S], expected);
+                features
+            },
+        )
+    };
+    assert_eq!(replay(false), replay(true));
+}
 
 #[test]
 fn decoded_provider_events_validate_and_trip_guardrails() {
