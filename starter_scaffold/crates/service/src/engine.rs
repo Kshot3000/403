@@ -95,6 +95,11 @@ pub(crate) fn ingest_observation(
     let mut ids = Vec::with_capacity(decision.hits.len());
     if decision.triggered() {
         for hit in &decision.hits {
+            if hit.rule.is_attack_command()
+                && store.already_alerted(event, hit.rule.id(), &hit.summary)?
+            {
+                continue;
+            }
             ids.push(store.insert_scored_alert(
                 NewAlert {
                     event_id: &event.event_id.to_string(),
@@ -169,5 +174,25 @@ mod tests {
         assert_eq!(decision.action, ContainmentAction::SuspendProcessTree);
         let alerts = store.list_alerts(10).unwrap();
         assert!(alerts.iter().any(|alert| alert.fast_path_override));
+    }
+
+    #[test]
+    fn an_attack_command_alerts_once_per_process() {
+        let store = BaselineStore::open_in_memory().unwrap();
+        let mut event = sample_event(
+            r"C:\Windows\reg.exe",
+            true,
+            Some(r"reg save hklm\sam s.dat"),
+        );
+        let ingest = |event: &TelemetryEvent| {
+            ingest_event(&store, event, None, 0, 0.0, false, event.timestamp_utc).unwrap();
+            store.alert_count().unwrap()
+        };
+        assert_eq!(ingest(&event), 1);
+        event.event_type = EventType::FileWriteBurst;
+        assert_eq!(ingest(&event), 1);
+        // A new process that reuses the PID.
+        event.event_type = EventType::ProcessStart;
+        assert_eq!(ingest(&event), 2);
     }
 }

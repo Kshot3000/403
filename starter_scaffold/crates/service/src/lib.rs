@@ -6,6 +6,7 @@
 //! for Windows targets.
 
 pub mod alert_lineage;
+mod attack_commands;
 pub mod baseline;
 pub mod command_line;
 pub mod engine;

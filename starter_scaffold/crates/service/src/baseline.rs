@@ -14,6 +14,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// The same alert about the same process is stored once in this time.
+const REPEAT_ALERT_MINUTES: i64 = 10;
 const META_LEARNING_STARTED: &str = "learning_mode_started_utc";
 
 /// Observed signed/unsigned binary recorded during baseline collection.
@@ -211,6 +213,8 @@ impl BaselineStore {
                 ON baseline_binaries(last_seen_utc);
             CREATE INDEX IF NOT EXISTS idx_baseline_domains_last_seen
                 ON baseline_domains(last_seen_utc);
+            CREATE INDEX IF NOT EXISTS idx_alerts_repeat
+                ON alerts(pid, rule_id, timestamp_utc);
             CREATE INDEX IF NOT EXISTS idx_alerts_timestamp
                 ON alerts(timestamp_utc);
             CREATE INDEX IF NOT EXISTS idx_containment_actions_timestamp
@@ -420,6 +424,41 @@ impl BaselineStore {
         )
         .context("failed to insert alert")?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// True when this process already has the same alert from the last few
+    /// minutes. Rules run again on every file and network event of a program.
+    pub(crate) fn already_alerted(
+        &self,
+        event: &common::TelemetryEvent,
+        rule_id: &str,
+        summary: &str,
+    ) -> Result<bool> {
+        // A start is a new process, even when it reuses a PID.
+        if event.event_type == common::EventType::ProcessStart {
+            return Ok(false);
+        }
+        let since = event.timestamp_utc - Duration::minutes(REPEAT_ALERT_MINUTES);
+        self.lock()?
+            .query_row(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM alerts
+                    WHERE pid = ?1 AND rule_id = ?2 AND image_name = ?3 AND summary = ?4
+                      AND timestamp_utc BETWEEN ?5 AND ?6
+                )
+                "#,
+                params![
+                    event.process.pid as i64,
+                    rule_id,
+                    event.process.image_name,
+                    summary,
+                    since.to_rfc3339(),
+                    event.timestamp_utc.to_rfc3339(),
+                ],
+                |row| row.get(0),
+            )
+            .context("failed to look up earlier alert")
     }
 
     pub fn list_alerts(&self, limit: u32) -> Result<Vec<AlertRecord>> {

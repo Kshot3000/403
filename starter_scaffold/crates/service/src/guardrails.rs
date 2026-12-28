@@ -1,4 +1,4 @@
-//! Five deterministic high-signal guardrail rules with a ransomware fast-path.
+//! Deterministic high-signal guardrail rules with a ransomware fast-path.
 //!
 //! Learning Mode logs anomalies without aggressive auto-blocking, except rule 4
 //! which always marks an immediate `SuspendProcessTree` override before Tier 2.
@@ -32,6 +32,10 @@ pub enum GuardrailRule {
     UnsignedUserWritablePath,
     RansomwareFastPath,
     CredentialAccess,
+    PasswordDumpCommand,
+    BackupDeletionCommand,
+    DownloadAndRun,
+    ProtectionTurnedOff,
 }
 
 impl GuardrailRule {
@@ -42,13 +46,34 @@ impl GuardrailRule {
             Self::UnsignedUserWritablePath => "unsigned_user_writable_path",
             Self::RansomwareFastPath => "ransomware_fast_path",
             Self::CredentialAccess => "credential_access",
+            Self::PasswordDumpCommand => "password_dump_command",
+            Self::BackupDeletionCommand => "backup_deletion_command",
+            Self::DownloadAndRun => "download_and_run",
+            Self::ProtectionTurnedOff => "protection_turned_off",
         }
+    }
+
+    /// Rules that judge a command line, which stays the same for a process.
+    pub(crate) fn is_attack_command(self) -> bool {
+        matches!(
+            self,
+            Self::PasswordDumpCommand
+                | Self::BackupDeletionCommand
+                | Self::DownloadAndRun
+                | Self::ProtectionTurnedOff
+        )
     }
 
     pub fn severity(self) -> &'static str {
         match self {
-            Self::RansomwareFastPath | Self::CredentialAccess => "critical",
-            Self::EncodedPowershellEntropy | Self::OfficeBrowserLolbinSpawn => "high",
+            Self::RansomwareFastPath
+            | Self::CredentialAccess
+            | Self::PasswordDumpCommand
+            | Self::BackupDeletionCommand => "critical",
+            Self::EncodedPowershellEntropy
+            | Self::OfficeBrowserLolbinSpawn
+            | Self::DownloadAndRun
+            | Self::ProtectionTurnedOff => "high",
             Self::UnsignedUserWritablePath => "medium",
         }
     }
@@ -87,7 +112,7 @@ impl GuardrailDecision {
     }
 }
 
-/// Evaluates all five rules against `observation`.
+/// Evaluates every rule against `observation`.
 pub fn evaluate(observation: &GuardrailObservation, learning_mode: bool) -> GuardrailDecision {
     let mut hits = Vec::new();
 
@@ -105,6 +130,14 @@ pub fn evaluate(observation: &GuardrailObservation, learning_mode: bool) -> Guar
     }
     if let Some(hit) = rule_credential_access(observation) {
         hits.push(hit);
+    }
+    if let Some(command) = observation.process.command_line.as_deref() {
+        let found = crate::attack_commands::matches(&observation.process.image_name, command);
+        hits.extend(found.into_iter().map(|(rule, summary)| GuardrailHit {
+            rule,
+            summary: summary.to_string(),
+            fast_path_override: false,
+        }));
     }
 
     let ransomware = hits
