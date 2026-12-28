@@ -5,10 +5,11 @@
 use super::dispatch::Error as DispatchError;
 use super::dispatch::{Context, Counts as DispatchCounts, Decoded, ProcessRecord, Router};
 use super::packed::MAX_RECORD_BYTES;
+use crate::process_tree::Lane;
 use crate::{ProcessTreeGraph, SharedProcessTreeGraph};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use common::{ProcessInfo, TelemetryEvent};
+use common::{EventType, ProcessInfo, TelemetryEvent};
 use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
     Arc,
@@ -67,6 +68,9 @@ pub struct IntakeCounts {
     pub dropped_closed: u64,
     pub dropped_oversize: u64,
     pub forwarded: u64,
+    /// File events counted in the graph but not scored on their own, because
+    /// the burst was already reported or the telemetry queue was full.
+    pub coalesced: u64,
     pub normalize_failed: u64,
     pub unfinished: u64,
 }
@@ -89,6 +93,7 @@ struct Totals {
     dropped_closed: AtomicU64,
     dropped_oversize: AtomicU64,
     forwarded: AtomicU64,
+    coalesced: AtomicU64,
     normalize_failed: AtomicU64,
     unfinished: AtomicU64,
 }
@@ -105,6 +110,7 @@ impl Totals {
             dropped_closed: self.dropped_closed.load(Relaxed),
             dropped_oversize: self.dropped_oversize.load(Relaxed),
             forwarded: self.forwarded.load(Relaxed),
+            coalesced: self.coalesced.load(Relaxed),
             normalize_failed: self.normalize_failed.load(Relaxed),
             unfinished: self.unfinished.load(Relaxed),
         }
@@ -366,8 +372,8 @@ impl Worker {
                 };
                 // Resolve and apply against the same process lifetime. Release
                 // the lock before awaiting the downstream telemetry queue.
-                let normalized: Result<TelemetryEvent, DispatchError> =
-                    tree.with_graph_mut(|graph| {
+                let normalized: Result<(TelemetryEvent, Lane), DispatchError> = tree
+                    .with_graph_mut(|graph| {
                         let (process, timestamp) = resolve_context(graph, &record, &decoded)?;
                         #[cfg(any(windows, test))]
                         let process = {
@@ -395,11 +401,16 @@ impl Worker {
                                 graph.mark_pinned_start(pid, created);
                             }
                         }
-                        Ok(event)
+                        let lane = if event.event_type == EventType::FileWriteBurst {
+                            graph.file_event_lane(event.process.pid, event.timestamp_utc)
+                        } else {
+                            Lane::Ordinary
+                        };
+                        Ok((event, lane))
                     });
                 match normalized {
-                    Ok(event) => {
-                        if tx.send(event).await.is_err() {
+                    Ok((event, lane)) => {
+                        if !deliver(tree, tx, event, lane, &self.stats).await {
                             self.stats.totals.unfinished.fetch_add(1, Relaxed);
                             self.rx.close();
                             while let Some(item) = self.rx.recv().await {
@@ -409,7 +420,6 @@ impl Worker {
                             }
                             break;
                         }
-                        self.stats.totals.forwarded.fetch_add(1, Relaxed);
                     }
                     Err(_) => {
                         self.stats.totals.normalize_failed.fetch_add(1, Relaxed);
@@ -422,6 +432,52 @@ impl Worker {
             dispatch: dispatcher.counts(),
         })
     }
+}
+
+/// Hand one event to the scoring loop. Returns false once the loop is gone.
+///
+/// A file event is dropped instead of waiting for a full queue. Its write is
+/// already in the graph, so the process's next event carries the same evidence,
+/// while waiting here would delay noticing a burst.
+async fn deliver(
+    tree: &SharedProcessTreeGraph,
+    tx: &mpsc::Sender<TelemetryEvent>,
+    event: TelemetryEvent,
+    lane: Lane,
+    stats: &Stats,
+) -> bool {
+    if tx.is_closed() {
+        return false;
+    }
+    let is_file = event.event_type == EventType::FileWriteBurst;
+    let event = match lane {
+        Lane::Repeat => {
+            stats.totals.coalesced.fetch_add(1, Relaxed);
+            return true;
+        }
+        Lane::Urgent => match tree.send_urgent(event) {
+            Ok(()) => {
+                stats.totals.forwarded.fetch_add(1, Relaxed);
+                return true;
+            }
+            Err(event) => *event,
+        },
+        Lane::Ordinary => event,
+    };
+    if is_file {
+        match tx.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                stats.totals.coalesced.fetch_add(1, Relaxed);
+                return true;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    } else if tx.send(event).await.is_err() {
+        return false;
+    }
+    stats.totals.forwarded.fetch_add(1, Relaxed);
+    true
 }
 
 fn stub_process(pid: u32) -> ProcessInfo {
@@ -971,23 +1027,75 @@ mod tests {
         assert_eq!(producer.try_submit(write.clone()), Submit::Full);
         let sender = async move {
             assert_eq!(rx.recv().await.unwrap().event_type, EventType::ProcessStart);
-            assert_eq!(
-                rx.recv().await.unwrap().event_type,
-                EventType::FileWriteBurst
-            );
             assert_eq!(producer.try_submit(write), Submit::Queued);
             drop(producer);
-            for _ in 0..15 {
-                assert_eq!(
-                    rx.recv().await.unwrap().event_type,
-                    EventType::FileWriteBurst
-                );
+            let mut writes = 0;
+            while let Some(event) = rx.recv().await {
+                assert_eq!(event.event_type, EventType::FileWriteBurst);
+                writes += 1;
             }
+            writes
         };
-        let (report, ()) = tokio::join!(async move { worker.run(&tree, &tx).await }, sender);
+        let (report, writes) = tokio::join!(async move { worker.run(&tree, &tx).await }, sender);
         let counts = report.unwrap().intake;
-        assert_eq!(counts.forwarded, 17);
+        // File events never wait for a full output queue. All are accounted for.
+        assert_eq!(counts.forwarded, 1 + writes);
+        assert_eq!(counts.forwarded + counts.coalesced, 17);
         assert_eq!(counts.lifecycle_dropped_full, 0);
+    }
+
+    #[tokio::test]
+    async fn a_ransomware_burst_skips_a_full_telemetry_queue() {
+        let path = std::env::temp_dir().join(format!("403-lane-{}", Uuid::new_v4()));
+        std::fs::write(&path, (0..=255u8).cycle().take(4096).collect::<Vec<_>>()).unwrap();
+        let mut create = vec![0; 8];
+        create.extend(0x33u64.to_le_bytes());
+        create.extend([0; 16]);
+        create.extend(
+            path.to_str()
+                .unwrap()
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes),
+        );
+        let mut write = vec![0; 16];
+        write.extend(0x33u64.to_le_bytes());
+        write.extend([0; 24]);
+
+        let (producer, worker, _) = channel(QUEUE_CAPACITY);
+        let tree = SharedProcessTreeGraph::new();
+        // Room for the start only. Nothing reads this queue.
+        let (tx, mut rx) = mpsc::channel::<TelemetryEvent>(1);
+        producer.try_submit(raw(
+            GUID_KERNEL_PROCESS,
+            1,
+            0,
+            4,
+            kernel_start(200, 100, r"C:\Synthetic\locker.exe"),
+        ));
+        producer.try_submit(raw(GUID_KERNEL_FILE, 12, 1, 200, create));
+        for _ in 0..300 {
+            assert_eq!(
+                producer.try_submit(raw(GUID_KERNEL_FILE, 16, 1, 200, write.clone())),
+                Submit::Queued
+            );
+        }
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let urgent = tree.next_urgent().await;
+        assert_eq!(urgent.process.pid, 200);
+        // The same burst is not reported again while its events share a time.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), tree.next_urgent())
+                .await
+                .is_err()
+        );
+        assert_eq!(rx.try_recv().unwrap().event_type, EventType::ProcessStart);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(report.intake.forwarded, 2);
+        assert_eq!(report.intake.coalesced, 300);
     }
 
     #[test]

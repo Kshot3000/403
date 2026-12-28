@@ -119,6 +119,7 @@ pub async fn run(
     }
     tracing::info!(
         forwarded = report.intake.forwarded,
+        coalesced = report.intake.coalesced,
         dropped_full = report.intake.dropped_full,
         lifecycle_dropped_full = report.intake.lifecycle_dropped_full,
         start_hints_processed = report.intake.start_hints_processed,

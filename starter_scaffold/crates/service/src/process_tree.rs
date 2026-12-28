@@ -51,6 +51,21 @@ impl<T> Samples<T> {
     }
 }
 
+/// A continuing burst is reported again after this long, in case the first
+/// attempt to freeze the process failed.
+const BURST_REPORT_MS: i64 = 250;
+
+/// How a file event travels from the collector to the scoring loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// Scored in turn.
+    Ordinary,
+    /// A ransomware burst. Scored before everything already queued.
+    Urgent,
+    /// Same burst as a report just sent. Already counted in the graph.
+    Repeat,
+}
+
 /// Writes in one burst that are all measured. Above the ransomware threshold, so
 /// the first decision never rests on a partial sample.
 const FULLY_MEASURED_WRITES: usize = 64;
@@ -98,6 +113,8 @@ pub struct ProcessNode {
     pub stopped_at: Option<DateTime<Utc>>,
     // Reset on every PID replacement. No publisher or path-based cache.
     pub(crate) pinned_signature: bool,
+    // Event time of the last burst reported through the urgent lane.
+    burst_reported: Option<DateTime<Utc>>,
     file_writes: Samples<Option<f32>>,
     file_renames: Samples<()>,
     child_spawns: Samples<()>,
@@ -139,6 +156,7 @@ impl ProcessNode {
             started_at,
             stopped_at: None,
             pinned_signature: false,
+            burst_reported: None,
             file_writes: Samples::default(),
             file_renames: Samples::default(),
             child_spawns: Samples::default(),
@@ -368,6 +386,25 @@ impl ProcessTreeGraph {
         });
     }
 
+    /// Classify a file event for delivery. See [`Lane`].
+    pub(crate) fn file_event_lane(&mut self, pid: u32, now: DateTime<Utc>) -> Lane {
+        let (count, entropy) = self.file_mutations_in(pid, now, Duration::seconds(3));
+        if !crate::guardrails::is_ransomware_burst(count, entropy) {
+            return Lane::Ordinary;
+        }
+        let Some(node) = self.nodes.get_mut(&pid) else {
+            return Lane::Ordinary;
+        };
+        if node
+            .burst_reported
+            .is_some_and(|last| now < last + Duration::milliseconds(BURST_REPORT_MS))
+        {
+            return Lane::Repeat;
+        }
+        node.burst_reported = Some(now);
+        Lane::Urgent
+    }
+
     /// Whether the next write by `pid` is worth opening the file for.
     pub(crate) fn wants_measurement(&self, pid: u32, now: DateTime<Utc>) -> bool {
         let Some(node) = self.nodes.get(&pid) else {
@@ -547,12 +584,58 @@ impl ProcessTreeGraph {
 #[derive(Debug, Default)]
 pub struct SharedProcessTreeGraph {
     inner: RwLock<ProcessTreeGraph>,
+    urgent: UrgentLane,
+}
+
+/// Events that must not wait behind the ordinary telemetry queue. Bounded by
+/// [`BURST_REPORT_MS`] per process, and by `MAX` overall.
+#[derive(Debug, Default)]
+struct UrgentLane {
+    events: std::sync::Mutex<VecDeque<common::TelemetryEvent>>,
+    ready: tokio::sync::Notify,
+}
+
+impl UrgentLane {
+    const MAX: usize = 256;
+
+    fn events(&self) -> std::sync::MutexGuard<'_, VecDeque<common::TelemetryEvent>> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 impl SharedProcessTreeGraph {
     pub fn new() -> Self {
         Self {
             inner: RwLock::new(ProcessTreeGraph::new()),
+            urgent: UrgentLane::default(),
+        }
+    }
+
+    /// Returns the event when the lane is full, so the caller can queue it.
+    pub(crate) fn send_urgent(
+        &self,
+        event: common::TelemetryEvent,
+    ) -> Result<(), Box<common::TelemetryEvent>> {
+        let mut events = self.urgent.events();
+        if events.len() >= UrgentLane::MAX {
+            return Err(Box::new(event));
+        }
+        events.push_back(event);
+        drop(events);
+        self.urgent.ready.notify_one();
+        Ok(())
+    }
+
+    /// Wait for the next urgent event. Cancel safe: an event is removed only
+    /// when it is returned.
+    pub async fn next_urgent(&self) -> common::TelemetryEvent {
+        loop {
+            if let Some(event) = self.urgent.events().pop_front() {
+                return event;
+            }
+            self.urgent.ready.notified().await;
         }
     }
 

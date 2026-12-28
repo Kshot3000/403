@@ -397,33 +397,15 @@ pub async fn run_event_loop_with_maintenance(
                 tracing::info!(service = SERVICE_NAME, "Shutdown requested; leaving telemetry loop");
                 break;
             }
+            // Ransomware must not wait behind ordinary telemetry.
+            mut event = tree.next_urgent() => {
+                handle_event(&runtime, &tree, &mut event, &mut command_lines, &mut health);
+            }
             event = rx.recv() => {
                 let Some(mut event) = event else {
                     break;
                 };
-                match process_one_event(&runtime, &tree, &mut event, &mut command_lines) {
-                    Ok(EventResult::OwnershipRejected) => {
-                        health.ownership_rejected = health.ownership_rejected.saturating_add(1);
-                    }
-                    Ok(EventResult::Processed { scoring_failed }) => {
-                        if scoring_failed {
-                            health.scoring_failures = health.scoring_failures.saturating_add(1);
-                            if health.scoring_failures.is_power_of_two() {
-                                tracing::warn!(scoring_failures = health.scoring_failures, "Tier 1 score unavailable, using log-only heuristic for affected events");
-                            }
-                        }
-                        health.events_processed = health.events_processed.saturating_add(1);
-                    }
-                    Err(err) => {
-                        health.event_errors = health.event_errors.saturating_add(1);
-                        tracing::warn!(
-                            event_id = %event.event_id,
-                            error = %err,
-                            event_errors = health.event_errors,
-                            "Telemetry event failed; continuing 403Service protection loop"
-                        );
-                    }
-                }
+                handle_event(&runtime, &tree, &mut event, &mut command_lines, &mut health);
             }
             _ = baseline_tick.tick() => {
                 run_maintenance_tick(&runtime, &tree, Utc::now(), true, &mut health);
@@ -535,6 +517,41 @@ fn prune_process_tree(tree: &SharedProcessTreeGraph, now: DateTime<Utc>) {
 enum EventResult {
     Processed { scoring_failed: bool },
     OwnershipRejected,
+}
+
+fn handle_event(
+    runtime: &SharedRuntime,
+    tree: &SharedProcessTreeGraph,
+    event: &mut TelemetryEvent,
+    command_lines: &mut CommandLineCache,
+    health: &mut RuntimeHealthSnapshot,
+) {
+    match process_one_event(runtime, tree, event, command_lines) {
+        Ok(EventResult::OwnershipRejected) => {
+            health.ownership_rejected = health.ownership_rejected.saturating_add(1);
+        }
+        Ok(EventResult::Processed { scoring_failed }) => {
+            if scoring_failed {
+                health.scoring_failures = health.scoring_failures.saturating_add(1);
+                if health.scoring_failures.is_power_of_two() {
+                    tracing::warn!(
+                        scoring_failures = health.scoring_failures,
+                        "Tier 1 score unavailable, using log-only heuristic for affected events"
+                    );
+                }
+            }
+            health.events_processed = health.events_processed.saturating_add(1);
+        }
+        Err(err) => {
+            health.event_errors = health.event_errors.saturating_add(1);
+            tracing::warn!(
+                event_id = %event.event_id,
+                error = %err,
+                event_errors = health.event_errors,
+                "Telemetry event failed; continuing 403Service protection loop"
+            );
+        }
+    }
 }
 
 fn process_one_event(
