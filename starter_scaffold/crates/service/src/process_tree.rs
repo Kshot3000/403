@@ -51,15 +51,31 @@ impl<T> Samples<T> {
     }
 }
 
-impl Samples<f32> {
+/// Measured writes needed before unmeasured ones are left out of the average.
+const MIN_MEASURED_WRITES: usize = 10;
+
+impl Samples<Option<f32>> {
+    /// Write count and average entropy. A file that is locked, deleted or empty
+    /// cannot be measured, and counting it as zero would let a program hide by
+    /// locking its output. With too few measurements it still counts as zero,
+    /// so a couple of readable files cannot stand in for a whole burst.
     fn summary(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> (u32, f32) {
         let writes = self.between(from, to);
         let count = writes.len();
         if count == 0 {
             return (0, 0.0);
         }
-        let sum: f64 = writes.map(|&entropy| f64::from(entropy)).sum();
-        (count as u32, (sum / count as f64) as f32)
+        let (mut sum, mut measured) = (0.0f64, 0usize);
+        for entropy in writes.flatten() {
+            sum += f64::from(*entropy);
+            measured += 1;
+        }
+        let divisor = if measured >= MIN_MEASURED_WRITES {
+            measured
+        } else {
+            count
+        };
+        (count as u32, (sum / divisor as f64) as f32)
     }
 }
 
@@ -75,7 +91,7 @@ pub struct ProcessNode {
     pub stopped_at: Option<DateTime<Utc>>,
     // Reset on every PID replacement. No publisher or path-based cache.
     pub(crate) pinned_signature: bool,
-    file_writes: Samples<f32>,
+    file_writes: Samples<Option<f32>>,
     file_renames: Samples<()>,
     child_spawns: Samples<()>,
     connections: Samples<(String, u64)>,
@@ -341,8 +357,14 @@ impl ProcessTreeGraph {
             } else {
                 0.0
             };
-            node.file_writes.record(now, entropy);
+            node.file_writes.record(now, Some(entropy));
         });
+    }
+
+    /// Count a write whose contents could not be read.
+    pub fn record_unmeasured_write(&mut self, pid: u32, now: DateTime<Utc>) {
+        self.prune(now);
+        self.update_active(pid, now, |node| node.file_writes.record(now, None));
     }
 
     pub fn record_file_write_buffer(&mut self, pid: u32, data: &[u8], now: DateTime<Utc>) {
@@ -1171,5 +1193,25 @@ mod tests {
         let chain = deep.alert_tree(1, at, "node").unwrap();
         assert!(chain.partial);
         assert_eq!(chain.nodes.len(), MAX_LINEAGE_DEPTH);
+    }
+
+    #[test]
+    fn unmeasured_writes_count_without_hiding_a_burst() {
+        let now = Utc::now();
+        let burst = Duration::seconds(3);
+        let mut g = ProcessTreeGraph::new();
+        g.record_process_start(1, 0, "a.exe", "a.exe", None, now);
+        for _ in 0..30 {
+            g.record_unmeasured_write(1, now);
+        }
+        assert_eq!(g.file_writes_in(1, now, burst), (30, 0.0));
+        for _ in 0..9 {
+            g.record_file_write(1, 8.0, now);
+        }
+        let (count, average) = g.file_writes_in(1, now, burst);
+        assert_eq!(count, 39);
+        assert!(average < 2.0, "too few measurements: {average}");
+        g.record_file_write(1, 8.0, now);
+        assert_eq!(g.file_writes_in(1, now, burst), (40, 8.0));
     }
 }

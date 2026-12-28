@@ -76,7 +76,7 @@ pub fn written_entropy(sample: &[u8]) -> f32 {
 /// Accepts DOS paths (`C:\...`), NT prefixes (`\??\C:\...`, `\\?\C:\...`), and
 /// Linux absolute paths used by offline tests. `\Device\HarddiskVolumeN\...`
 /// names are mapped to a drive letter on Windows. Unrecognized or oversized
-/// paths return `None` so entropy stays fail-closed at 0.0.
+/// paths return `None`, so the write counts as unmeasured.
 pub fn resolve_sample_path(etw_path: &str) -> Option<PathBuf> {
     let trimmed = etw_path.trim();
     if trimmed.is_empty()
@@ -104,9 +104,8 @@ pub fn resolve_sample_path(etw_path: &str) -> Option<PathBuf> {
 
 /// Read up to [`MAX_SAMPLE_BYTES`] from `etw_path` and return Shannon entropy.
 ///
-/// Missing, unreadable, or non-file targets return `None`. Empty files score
-/// 0.0. Callers record 0.0 when sampling fails so a failed read cannot trip
-/// the ransomware fast-path (`average entropy > 7.2`).
+/// Missing, unreadable, empty, or non-file targets return `None`. A file is
+/// empty here when it is sampled before the write that raised the event lands.
 pub fn sample_written_entropy(etw_path: &str) -> Option<f32> {
     let path = resolve_sample_path(etw_path)?;
     let metadata = fs::metadata(&path).ok()?;
@@ -123,7 +122,7 @@ pub fn sample_written_entropy(etw_path: &str) -> Option<f32> {
             Err(_) => return None,
         }
     }
-    Some(written_entropy(&buf[..filled]))
+    (filled > 0).then(|| written_entropy(&buf[..filled]))
 }
 
 fn strip_nt_prefix(path: &str) -> &str {
