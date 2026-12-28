@@ -85,7 +85,21 @@ function Measure-RansomwareStop([int]$Run) {
             if ($now -gt 0 -and $now -eq $count) { $steady++ } else { $steady = 0 }
             $count = $now
         }
-        if (-not $child.HasExited -and $steady -ge 8) { return $count }
+        if (-not $child.HasExited -and $steady -ge 8) {
+            # The alert carries the time of the write that raised it, and the
+            # action carries the time 403 froze the writer.
+            $action = (Invoke-403 @{ op = "list_containment_actions"; limit = 100 }).actions |
+                Where-Object { $_.target_pid -eq $child.Id } | Select-Object -Last 1
+            $trigger = (Invoke-403 @{ op = "list_alerts"; limit = 500 }).alerts |
+                Where-Object { $action -and $_.id -eq $action.alert_id } | Select-Object -First 1
+            if ($trigger) {
+                $began = $child.StartTime.ToUniversalTime()
+                $write = ([DateTimeOffset]$trigger.timestamp_utc).UtcDateTime
+                $froze = ([DateTimeOffset]$action.timestamp_utc).UtcDateTime
+                Write-Host ("TIMING    run {0}: deciding write {1:N0} ms after start, frozen {2:N0} ms after that write" -f $Run, ($write - $began).TotalMilliseconds, ($froze - $write).TotalMilliseconds)
+            }
+            return $count
+        }
         # Say what 403 knew about this process, so a miss can be explained.
         $exited = $child.HasExited
         Start-Sleep -Seconds 2
