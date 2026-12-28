@@ -135,7 +135,7 @@ jobs:
       - name: Check that live events reach the scorer
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
-        run: ./testing/Test-403LiveService.ps1
+        run: ./testing/Test-403LiveService.ps1 -RequireDetections
       - name: Uninstall
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
