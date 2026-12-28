@@ -98,9 +98,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $placeholders = "../starter_scaffold/target/release/403d.exe", "../ui/desktop/target/release/403.exe"
           $placeholders | ForEach-Object { New-Item -ItemType File -Force $_ | Out-Null }
-          wix build 403.wxs -ext WixToolset.Util.wixext -o "$env:RUNNER_TEMP/check/403.msi"
+          wix build 403.wxs -arch x64 -ext WixToolset.Util.wixext -o "$env:RUNNER_TEMP/check/403.msi"
           Remove-Item $placeholders
-      - uses: actions/cache@v5
+      - uses: actions/cache/restore@v5
+        id: cache
         with:
           path: |
             starter_scaffold/target
@@ -110,6 +111,12 @@ jobs:
       - name: Build the MSI
         shell: pwsh
         run: ./installer/Build-403Installer.ps1
+      - uses: actions/cache/save@v5
+        with:
+          path: |
+            starter_scaffold/target
+            ui/desktop/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Synthetic self-test
         shell: pwsh
         run: |

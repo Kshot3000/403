@@ -115,10 +115,9 @@
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="DataRoot" Name="403">
         <Component Id="DataRootDir" Guid="1a2b3c4d-4030-4e11-8a01-403040304034" Permanent="yes" NeverOverwrite="yes">
+          <!-- Protected: ProgramData otherwise lets every user add files here. -->
           <CreateFolder>
-            <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-            <util:PermissionEx User="Administrators" GenericAll="yes" />
-            <util:PermissionEx User="Users" GenericRead="yes" GenericExecute="yes" />
+            <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" />
           </CreateFolder>
           <RegistryValue Root="HKLM"
                          Key="Software\Kshot\403"
@@ -143,10 +142,9 @@
         </Directory>
         <Directory Id="ModelsDir" Name="models">
           <Component Id="ModelsFolder" Guid="1a2b3c4d-4030-4e11-8a01-403040304036" Permanent="yes" NeverOverwrite="yes">
+            <!-- Protected: ProgramData otherwise lets every user add files here. -->
             <CreateFolder>
-              <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-              <util:PermissionEx User="Administrators" GenericAll="yes" />
-              <util:PermissionEx User="Users" GenericRead="yes" GenericExecute="yes" />
+              <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" />
             </CreateFolder>
             <RegistryValue Root="HKLM"
                            Key="Software\Kshot\403"
@@ -158,10 +156,9 @@
         </Directory>
         <Directory Id="DataDir" Name="data">
           <Component Id="AppDataFolder" Guid="1a2b3c4d-4030-4e11-8a01-403040304037" Permanent="yes" NeverOverwrite="yes">
+            <!-- Protected: ProgramData otherwise lets every user add files here. -->
             <CreateFolder>
-              <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-              <util:PermissionEx User="Administrators" GenericAll="yes" />
-              <util:PermissionEx User="Users" GenericRead="yes" GenericExecute="yes" />
+              <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" />
             </CreateFolder>
             <RegistryValue Root="HKLM"
                            Key="Software\Kshot\403"

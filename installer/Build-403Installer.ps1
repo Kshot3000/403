@@ -63,7 +63,7 @@ Write-Host "Running wix build"
 # File paths in 403.wxs are relative to the installer folder.
 Push-Location $PSScriptRoot
 try {
-    & wix build $wxs -ext WixToolset.Util.wixext -o $msi
+    & wix build $wxs -arch x64 -ext WixToolset.Util.wixext -o $msi
 } finally {
     Pop-Location
 }
