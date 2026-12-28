@@ -91,6 +91,21 @@ jobs:
           cargo fetch --locked --manifest-path starter_scaffold/Cargo.toml
           cargo fetch --locked --manifest-path ui/desktop/Cargo.toml
           npm ci --prefix ui/desktop
+      - name: Check the installer definition with placeholder binaries
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $placeholders = "starter_scaffold/target/release/403d.exe", "ui/desktop/target/release/403.exe"
+          $placeholders | ForEach-Object { New-Item -ItemType File -Force $_ | Out-Null }
+          wix build installer/403.wxs -ext WixToolset.Util.wixext -o "$env:RUNNER_TEMP/check/403.msi"
+          Remove-Item $placeholders
+      - uses: actions/cache@v5
+        with:
+          path: |
+            starter_scaffold/target
+            ui/desktop/target
+          key: windows-release-${{ hashFiles('starter_scaffold/Cargo.lock', 'ui/desktop/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: windows-release-${{ hashFiles('starter_scaffold/Cargo.lock', 'ui/desktop/Cargo.lock') }}-
       - name: Build the MSI
         shell: pwsh
         run: ./installer/Build-403Installer.ps1
@@ -100,6 +115,7 @@ jobs:
           ./starter_scaffold/target/release/403d.exe --self-test
           exit $LASTEXITCODE
       - name: Install
+        id: install
         shell: pwsh
         run: |
           $msi = Resolve-Path installer/out/403.msi
@@ -109,18 +125,18 @@ jobs:
         shell: powershell
         run: ./installer/Verify-403Install.ps1
       - name: Check that live events reach the scorer
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: ./testing/Test-403LiveService.ps1
       - name: Uninstall
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: |
           $msi = Resolve-Path installer/out/403.msi
           $p = Start-Process msiexec -ArgumentList "/x `"$msi`" /qn /norestart /l*v uninstall.log" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content uninstall.log -Tail 120; throw "msiexec exited with $($p.ExitCode)" }
       - name: Check the uninstall
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: powershell
         run: ./installer/Verify-403Uninstall.ps1
       - uses: actions/upload-artifact@v7

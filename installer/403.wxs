@@ -31,6 +31,7 @@
                            Target="403.exe"
                            CloseMessage="yes"
                            TerminateProcess="5"
+                           RebootPrompt="no"
                            Timeout="8" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
