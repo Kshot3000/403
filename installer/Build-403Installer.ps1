@@ -52,7 +52,7 @@ try {
 }
 
 $serviceExe = Join-Path $scaffold "target\release\403d.exe"
-$uiExe = Join-Path $desktop "src-tauri\target\release\403.exe"
+$uiExe = Join-Path $desktop "target\release\403.exe"
 if (-not (Test-Path $serviceExe)) { throw "Missing $serviceExe" }
 if (-not (Test-Path $uiExe)) { throw "Missing $uiExe" }
 
@@ -60,7 +60,13 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $msi = Join-Path $OutDir "403.msi"
 
 Write-Host "Running wix build"
-& wix build $wxs -ext WixToolset.Util.wixext -o $msi
+# File paths in 403.wxs are relative to the installer folder.
+Push-Location $PSScriptRoot
+try {
+    & wix build $wxs -arch x64 -ext WixToolset.Util.wixext -o $msi
+} finally {
+    Pop-Location
+}
 if ($LASTEXITCODE -ne 0) {
     throw "wix build failed with exit code $LASTEXITCODE"
 }

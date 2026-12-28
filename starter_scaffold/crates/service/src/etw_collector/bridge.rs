@@ -878,7 +878,7 @@ mod tests {
         assert_eq!(other.try_submit(write.clone()), Submit::Full);
         // Neither a different provider nor an unsupported version may
         // spend the reserve simply by using the start event ID.
-        for (provider, version) in [(GUID_KERNEL_FILE, 0), (GUID_KERNEL_PROCESS, 4)] {
+        for (provider, version) in [(GUID_KERNEL_FILE, 0), (GUID_KERNEL_PROCESS, 5)] {
             assert_eq!(
                 other.try_submit(raw(provider, 1, version, 4, vec![])),
                 Submit::Full

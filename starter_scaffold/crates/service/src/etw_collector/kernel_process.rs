@@ -2,6 +2,8 @@
 //! header timestamp assumptions, filesystem lookup or signature inference.
 //! Layout reference (ProcessStartArgs, ProcessRundownArgs_V1, ProcessStopArgs):
 //! https://github.com/repnz/etw-providers-docs/blob/d5f68e8acda5da154ab44e405b610dd8c2ba1164/Manifests-Win10-18990/Microsoft-Windows-Kernel-Process.xml
+//! Start version 4 is what Windows build 26100 sends. Its layout comes from that
+//! build's own manifest: version 3 plus a trailing SecurityMitigations u32.
 
 #[cfg(any(windows, test))]
 mod binding;
@@ -21,7 +23,7 @@ const PROVIDER: Uuid = match Uuid::try_parse(GUID_KERNEL_PROCESS) {
 
 /// Metadata check only. Full payload validation stays on the decoder worker.
 pub(super) fn supported_lifecycle(provider: Uuid, id: u16, version: u8) -> bool {
-    provider == PROVIDER && matches!((id, version), (1, 0..=3) | (2, 0..=2))
+    provider == PROVIDER && matches!((id, version), (1, 0..=4) | (2, 0..=2))
 }
 
 /// Creation time is the payload FILETIME, including its 100 ns precision.
@@ -191,7 +193,7 @@ fn parse(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Parsed<'_>
     }
     let mut f = Fields(data);
     let pid = f.u32()?;
-    let sequence = if matches!((id, version), (1, 3) | (2, 2)) {
+    let sequence = if matches!((id, version), (1, 3 | 4) | (2, 2)) {
         Some(f.u64()?)
     } else {
         None
@@ -219,14 +221,14 @@ fn parse(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Parsed<'_>
     }
 
     let parent_pid = f.u32()?;
-    if version == 3 {
+    if version >= 3 {
         f.take(8)?;
     } // parent sequence
     f.take(4)?; // session
     if version >= 1 {
         f.take(4)?;
     } // flags
-    if version == 3 {
+    if version >= 3 {
         f.take(8)?; // elevation fields
         let sid = f.take(8)?;
         if sid[0] != 1 || sid[1] > 15 {
@@ -239,6 +241,9 @@ fn parse(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Parsed<'_>
         f.take(8)?; // checksum, timestamp
         f.wide()?; // package full name
         f.wide()?; // package relative app ID
+    }
+    if version >= 4 {
+        f.take(4)?; // security mitigations (Windows build 26100 and later)
     }
     f.finish()?;
     // Validate lengths before allocation. Keep room for name and enrichment
@@ -419,19 +424,19 @@ mod tests {
 
     fn start(version: u8) -> Vec<u8> {
         let mut b = 42u32.to_le_bytes().to_vec();
-        if version == 3 {
+        if version >= 3 {
             b.extend(77u64.to_le_bytes());
         }
         b.extend(TIME.to_le_bytes());
         b.extend(7u32.to_le_bytes());
-        if version == 3 {
+        if version >= 3 {
             b.extend(55u64.to_le_bytes());
         }
         b.extend(1u32.to_le_bytes());
         if version >= 1 {
             b.extend(0u32.to_le_bytes());
         }
-        if version == 3 {
+        if version >= 3 {
             b.extend([0; 8]);
             b.extend([1, 1, 0, 0, 0, 0, 0, 16, 0, 32, 0, 0]);
         }
@@ -440,6 +445,9 @@ mod tests {
             b.extend([0; 8]);
             wide(&mut b, "fixture");
             wide(&mut b, "");
+        }
+        if version >= 4 {
+            b.extend(0u32.to_le_bytes());
         }
         b
     }
@@ -463,7 +471,7 @@ mod tests {
 
     #[test]
     fn all_supported_layouts_preserve_instance_time() {
-        for v in 0..=3 {
+        for v in 0..=4 {
             let Record::Start {
                 instance,
                 parent_pid,
@@ -476,7 +484,7 @@ mod tests {
             assert_eq!(instance.pid, 42);
             assert_eq!(instance.created.timestamp(), 1_704_067_200);
             assert_eq!(instance.created.timestamp_subsec_nanos(), 100);
-            assert_eq!(instance.sequence, (v == 3).then_some(77));
+            assert_eq!(instance.sequence, (v >= 3).then_some(77));
             assert_eq!(parent_pid, 7);
             assert_eq!(image_path, PATH);
         }
@@ -492,7 +500,7 @@ mod tests {
 
     #[test]
     fn rejects_every_truncated_prefix_and_trailing_data() {
-        for (id, v, mut bytes) in (0..=3)
+        for (id, v, mut bytes) in (0..=4)
             .map(|v| (1, v, start(v)))
             .chain((0..=2).map(|v| (2, v, stop(v))))
         {
@@ -513,7 +521,7 @@ mod tests {
             decode(Uuid::nil(), 1, 0, &start(0)).err(),
             Some(Error::Unsupported)
         );
-        for (id, version) in [(1, 4), (2, 3), (3, 0)] {
+        for (id, version) in [(1, 5), (2, 3), (3, 0)] {
             assert_eq!(
                 decode(PROVIDER, id, version, &[]).err(),
                 Some(Error::Unsupported)

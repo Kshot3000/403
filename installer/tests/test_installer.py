@@ -116,15 +116,16 @@ class InstallerManifestTests(unittest.TestCase):
 
         for component_id in ("DataRootDir", "ModelsFolder", "AppDataFolder"):
             component = _component(self.root, component_id)
+            permission = component.find("w:CreateFolder/w:PermissionEx", WIX_NS)
+            self.assertIsNotNone(permission, component_id)
+            assert permission is not None
+            # Protected, so the write access ProgramData grants Users is not
+            # inherited. Users only get read and execute (0x1200a9).
             self.assertEqual(
-                _permission_users(component),
-                {"SYSTEM", "Administrators", "Users"},
+                permission.attrib.get("Sddl"),
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
                 component_id,
             )
-            for node in component.findall(".//util:PermissionEx", WIX_NS):
-                if node.attrib.get("User") == "Users":
-                    self.assertNotEqual(node.attrib.get("GenericWrite"), "yes")
-                    self.assertNotEqual(node.attrib.get("GenericAll"), "yes")
 
     def test_upgrade_preserves_programdata_and_blocks_downgrade(self) -> None:
         upgrade = self.root.find("w:Package/w:MajorUpgrade", WIX_NS)
