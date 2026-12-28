@@ -14,6 +14,7 @@
 [CmdletBinding()]
 param(
     [int]$TimeoutSeconds = 30,
+    [int]$RansomwareRuns = 10,
     [switch]$RequireDetections
 )
 
@@ -64,6 +65,54 @@ $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($harmless
 $work = Join-Path $env:TEMP ("403-live-" + [Guid]::NewGuid().ToString("n"))
 New-Item -ItemType Directory -Path $work | Out-Null
 
+$fileTotal = 3000
+$writes = @()
+
+# Returns how many files the writer finished, or -1 when 403 never stopped it.
+function Measure-RansomwareStop([int]$Run) {
+    $folder = Join-Path $work $Run
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    $script = "`$r = New-Object Random; `$b = New-Object byte[] 16384; 1..$fileTotal | % { `$r.NextBytes(`$b); [IO.File]::WriteAllBytes('$folder\' + `$_ + '.bin', `$b) }"
+    $child = Start-Process $powershell -ArgumentList "-NoProfile", "-Command", $script -PassThru -WindowStyle Hidden
+    try {
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        $count = 0
+        $steady = 0
+        # A frozen writer is still running but adds no files for two seconds.
+        while (-not $child.HasExited -and $steady -lt 8 -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+            $now = @([IO.Directory]::GetFiles($folder)).Count
+            if ($now -gt 0 -and $now -eq $count) { $steady++ } else { $steady = 0 }
+            $count = $now
+        }
+        if (-not $child.HasExited -and $steady -ge 8) {
+            # The alert carries the time of the write that raised it, and the
+            # action carries the time 403 froze the writer.
+            $action = (Invoke-403 @{ op = "list_containment_actions"; limit = 100 }).actions |
+                Where-Object { $_.target_pid -eq $child.Id } | Select-Object -Last 1
+            $trigger = (Invoke-403 @{ op = "list_alerts"; limit = 500 }).alerts |
+                Where-Object { $action -and $_.id -eq $action.alert_id } | Select-Object -First 1
+            if ($trigger) {
+                $began = $child.StartTime.ToUniversalTime()
+                $write = ([DateTimeOffset]$trigger.timestamp_utc).UtcDateTime
+                $froze = ([DateTimeOffset]$action.timestamp_utc).UtcDateTime
+                Write-Host ("TIMING    run {0}: deciding write {1:N0} ms after start, frozen {2:N0} ms after that write" -f $Run, ($write - $began).TotalMilliseconds, ($froze - $write).TotalMilliseconds)
+            }
+            return $count
+        }
+        # Say what 403 knew about this process, so a miss can be explained.
+        $exited = $child.HasExited
+        Start-Sleep -Seconds 2
+        $alerts = @((Invoke-403 @{ op = "list_alerts"; limit = 500 }).alerts | Where-Object { $_.pid -eq $child.Id })
+        $actions = @((Invoke-403 @{ op = "list_containment_actions"; limit = 100 }).actions | Where-Object { $_.target_pid -eq $child.Id })
+        Write-Host "UNSTOPPED detail: run $Run pid $($child.Id) wrote $count files, exited=$exited, alerts=$($alerts.Count), actions=$($actions.Count)"
+        $alerts | Group-Object rule_id, action_taken | ForEach-Object { Write-Host "    $($_.Count) x $($_.Name)" }
+        return -1
+    } finally {
+        if (-not $child.HasExited) { $child.Kill(); $child.WaitForExit() }
+    }
+}
+
 try {
     $simulations = [ordered]@{
         # Prints a line and exits.
@@ -74,11 +123,10 @@ try {
         credential_access          = {
             & "$env:SystemRoot\System32\cmd.exe" /c "echo vssadmin delete shadows & ping -n 4 127.0.0.1" | Out-Null
         }
-        # Writes random bytes to new files in a private temp folder.
+        # Writes random bytes to new files in a private temp folder, then checks
+        # how many were written before 403 froze the writer.
         ransomware_fast_path       = {
-            $script = "`$r = New-Object Random; `$b = New-Object byte[] 65536; 1..150 | % { `$r.NextBytes(`$b); [IO.File]::WriteAllBytes('$work\' + `$_ + '.bin', `$b) }"
-            $child = Start-Process $powershell -ArgumentList "-NoProfile", "-Command", $script -PassThru -WindowStyle Hidden
-            if (-not $child.WaitForExit(20000)) { $child.Kill() }
+            foreach ($run in 1..$RansomwareRuns) { $script:writes += Measure-RansomwareStop $run }
         }
     }
 
@@ -90,8 +138,9 @@ try {
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
         while (-not $hit -and (Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 1
+            # Alerts are listed newest first. Report the one that was raised first.
             $hit = (Invoke-403 @{ op = "list_alerts"; limit = 500 }).alerts |
-                Where-Object { $_.id -notin $known -and $_.rule_id -match $rule } | Select-Object -First 1
+                Where-Object { $_.id -notin $known -and $_.rule_id -match $rule } | Select-Object -Last 1
         }
         if ($hit) {
             Write-Host "DETECTED  $rule -> $($hit.action_taken): $($hit.summary)"
@@ -104,6 +153,17 @@ try {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+$run = 0
+foreach ($count in $writes) {
+    $run++
+    if ($count -ge 0) {
+        Write-Host "STOPPED   ransomware run $run after $count of $fileTotal files"
+    } else {
+        Write-Host "UNSTOPPED ransomware run $run wrote files without being frozen"
+    }
+}
+$stopped = @($writes | Where-Object { $_ -ge 0 })
+
 $service = Get-Service 403Service
 if ($service.Status -ne "Running") { throw "403Service is $($service.Status) after the live test" }
 $process = Get-Process 403d
@@ -114,9 +174,12 @@ Write-Host "Scoring backend: $($health.backend) ($($health.heuristic_reason)); f
 $total = $simulations.Count
 $summary = "Live detection: $($total - $missed.Count) of $total harmless simulations raised the expected alert."
 if ($missed) { $summary += " Missed: $($missed -join ', ')." }
+$summary += " Ransomware frozen in $($stopped.Count) of $($writes.Count) runs"
+if ($stopped) { $summary += " after $($stopped -join ', ') files" }
+$summary += "."
 Write-Host $summary
 if ($env:GITHUB_STEP_SUMMARY) { Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary }
-if ($missed) {
+if ($missed -or $stopped.Count -lt $writes.Count) {
     if ($env:GITHUB_ACTIONS) { Write-Host "::warning::$summary" }
     if ($RequireDetections) { exit 1 }
 }

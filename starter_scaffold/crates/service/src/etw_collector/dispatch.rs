@@ -87,6 +87,9 @@ pub struct Dispatcher {
     by_time: BTreeSet<(DateTime<Utc>, u64)>,
     evictions: u64,
     names: HashMap<u64, String>,
+    // Previous generation of `names`. Files are opened constantly, so a full
+    // table must drop its oldest names, never refuse new ones.
+    older_names: HashMap<u64, String>,
 }
 
 struct Connection {
@@ -176,28 +179,36 @@ impl Dispatcher {
         }
     }
 
-    fn remember_name(&mut self, key: u64, name: String) -> Result<(), Error> {
+    /// Keep at least the latest [`MAX_TRACKED`] names, and at most twice that.
+    fn remember_name(&mut self, key: u64, name: String) {
         if key == 0 {
-            return Ok(());
+            return;
         }
         if !self.names.contains_key(&key) && self.names.len() >= MAX_TRACKED {
-            return Err(Error::Capacity);
+            self.older_names = std::mem::take(&mut self.names);
         }
         self.names.insert(key, name);
-        Ok(())
+    }
+
+    fn tracked_name(&self, key: u64) -> Option<&String> {
+        self.names.get(&key).or_else(|| self.older_names.get(&key))
     }
 
     /// Prefer an explicit replay/test sample. Live Kernel-File Write events
     /// carry no payload, so sample the tracked path when the caller has none.
-    fn write_sample_entropy(&self, file_object: u64, file_key: u64, sample: Option<&[u8]>) -> f32 {
+    /// `None` means the write could not be measured.
+    fn write_sample_entropy(
+        &self,
+        file_object: u64,
+        file_key: u64,
+        sample: Option<&[u8]>,
+    ) -> Option<f32> {
         if let Some(bytes) = sample {
-            return kernel_file::written_entropy(bytes);
+            return Some(kernel_file::written_entropy(bytes));
         }
-        self.names
-            .get(&file_object)
-            .or_else(|| self.names.get(&file_key))
+        self.tracked_name(file_object)
+            .or_else(|| self.tracked_name(file_key))
             .and_then(|path| kernel_file::sample_written_entropy(path))
-            .unwrap_or(0.0)
     }
 
     /// Count capacity evictions separately from raw decoder outcomes.
@@ -372,14 +383,14 @@ impl Dispatcher {
                     kernel_file::Record::Create {
                         file_object,
                         file_name,
-                    } => self.remember_name(*file_object, file_name.clone())?,
+                    } => self.remember_name(*file_object, file_name.clone()),
                     kernel_file::Record::Rename {
                         file_object,
                         file_key,
                         path: Some(path),
                     } => {
-                        self.remember_name(*file_object, path.clone())?;
-                        self.remember_name(*file_key, path.clone())?;
+                        self.remember_name(*file_object, path.clone());
+                        self.remember_name(*file_key, path.clone());
                     }
                     _ => {}
                 }
@@ -470,8 +481,19 @@ impl Dispatcher {
                 file_key,
                 ..
             }) => {
-                let entropy = self.write_sample_entropy(file_object, file_key, ctx.sample);
-                graph.record_file_write(process.pid, entropy, ctx.timestamp);
+                let entropy = if ctx.sample.is_some()
+                    || graph.wants_measurement(process.pid, ctx.timestamp)
+                {
+                    self.write_sample_entropy(file_object, file_key, ctx.sample)
+                } else {
+                    None
+                };
+                match entropy {
+                    Some(entropy) => {
+                        graph.record_file_write(process.pid, entropy, ctx.timestamp);
+                    }
+                    None => graph.record_unmeasured_write(process.pid, ctx.timestamp),
+                }
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
             }
             Decoded::File(kernel_file::Record::Rename { .. }) => {
@@ -1019,5 +1041,58 @@ mod tests {
         for key in [1, next] {
             d.normalize(&mut g, send(key), context(7, 11)).unwrap();
         }
+    }
+
+    #[test]
+    fn ransomware_is_still_measured_after_thousands_of_opened_files() {
+        let dir = std::env::temp_dir().join(format!("403-names-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("locked.bin");
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        std::fs::write(&path, bytes).unwrap();
+
+        let file = |id: u16, object: u64, tail: &dyn Fn(&mut Vec<u8>)| {
+            // Version 1 layouts from kernel_file.
+            let mut data = Vec::new();
+            if id == 16 {
+                data.extend(0u64.to_le_bytes()); // ByteOffset
+            }
+            data.extend(0x11u64.to_le_bytes()); // Irp
+            data.extend(object.to_le_bytes());
+            tail(&mut data);
+            data
+        };
+        let create = |object: u64, name: &str| {
+            file(12, object, &|data| {
+                data.extend([0; 16]); // Thread, then 12 option bytes
+                data.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            })
+        };
+        let write = |object: u64| {
+            file(16, object, &|data| {
+                data.extend(0u64.to_le_bytes()); // FileKey
+                data.extend([0; 16]); // Thread, IOSize, IOFlags, ExtraFlags
+            })
+        };
+
+        let mut d = Dispatcher::new();
+        let mut g = ProcessTreeGraph::new();
+        start(&mut g, 7, 0);
+        let guid = provider(GUID_KERNEL_FILE);
+        for object in 1..=3 * MAX_TRACKED as u64 {
+            d.decode(guid, 12, 1, &create(object, r"C:\Synthetic\ordinary.txt"))
+                .unwrap();
+        }
+        assert!(d.names.len() + d.older_names.len() <= 2 * MAX_TRACKED);
+        for object in 1_000_000..1_000_060u64 {
+            d.decode(guid, 12, 1, &create(object, path.to_str().unwrap()))
+                .unwrap();
+            let decoded = d.decode(guid, 16, 1, &write(object)).unwrap();
+            d.normalize(&mut g, decoded, context(7, 1)).unwrap();
+        }
+        let (_, count, entropy) = g.guardrail_context(7, 1, context(7, 1).timestamp);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(count, 60);
+        assert!(entropy > 7.2, "entropy {entropy}");
     }
 }

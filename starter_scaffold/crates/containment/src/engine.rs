@@ -222,6 +222,12 @@ impl<P: ProcessController, F: FirewallController> ContainmentEngine<P, F> {
         } else {
             self.process.suspend_process_tree(pid)?
         };
+        if pids.is_empty() {
+            // The first freeze already has a ledger entry that can undo it.
+            return Err(ContainmentError::Platform(format!(
+                "pid {pid} is already suspended"
+            )));
+        }
         self.record(
             request,
             RollbackDetails::Suspended {

@@ -443,30 +443,55 @@ mod windows_imp {
         let planned = plan_suspend_tree(root, &snapshot)?;
         let mut frozen = Vec::new();
         for planned_identity in planned {
-            let live = pin_live_identity(&planned_identity)?;
-            if is_protected_identity(&live) {
-                if live.pid == root {
-                    enforce_identity_allowlist(&live)?;
-                }
-                continue;
+            match suspend_one(root, &planned_identity, suspended) {
+                Ok(Some(pid)) => frozen.push(pid),
+                Ok(None) => {}
+                Err(err) if planned_identity.pid == root => return Err(err),
+                // A child can exit first. The root is already frozen and must
+                // still be recorded, or it could not be resumed.
+                Err(_) => {}
             }
-            if !identities_match(&planned_identity, &live) {
-                return Err(ContainmentError::Platform(format!(
-                    "pid {} identity changed before suspend",
-                    live.pid
-                )));
-            }
-            nt_suspend_verified(&live)?;
-            suspended.insert(
-                live.pid,
-                SuspendedTarget {
-                    identity: live.clone(),
-                    root_pid: root,
-                },
-            );
-            frozen.push(live.pid);
         }
         Ok(frozen)
+    }
+
+    /// Returns the PID when this call froze it, and `None` when it is protected
+    /// or already frozen. Windows counts suspensions, so freezing a process
+    /// twice would leave it frozen after one resume.
+    fn suspend_one(
+        root: u32,
+        planned: &ProcessIdentity,
+        suspended: &mut HashMap<u32, SuspendedTarget>,
+    ) -> Result<Option<u32>> {
+        let live = pin_live_identity(planned)?;
+        if is_protected_identity(&live) {
+            if live.pid == root {
+                enforce_identity_allowlist(&live)?;
+            }
+            return Ok(None);
+        }
+        if !identities_match(planned, &live) {
+            return Err(ContainmentError::Platform(format!(
+                "pid {} identity changed before suspend",
+                live.pid
+            )));
+        }
+        let already = suspended.get(&live.pid).is_some_and(|target| {
+            live.start_token != 0 && target.identity.start_token == live.start_token
+        });
+        if already {
+            return Ok(None);
+        }
+        nt_suspend_verified(&live)?;
+        let pid = live.pid;
+        suspended.insert(
+            pid,
+            SuspendedTarget {
+                identity: live,
+                root_pid: root,
+            },
+        );
+        Ok(Some(pid))
     }
 
     pub fn resume_tree(
@@ -884,5 +909,31 @@ mod tests {
             identity(11, 10, "c.exe", r"C:\c.exe", 1),
         ];
         assert_eq!(walk_process_tree(10, &snapshot), vec![10, 11, 12]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn one_resume_undoes_repeated_suspends() {
+        use std::time::{Duration, Instant};
+        let mut child = std::process::Command::new("ping.exe")
+            .args(["-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut ctl = WindowsProcessController::new();
+        assert_eq!(ctl.suspend_process_tree(pid).unwrap().first(), Some(&pid));
+        assert!(ctl.suspend_process_tree(pid).unwrap().is_empty());
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(child.try_wait().unwrap().is_none(), "must stay frozen");
+        assert!(ctl.resume_process_tree(pid).unwrap().contains(&pid));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("still frozen after resume");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }

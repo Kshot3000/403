@@ -76,7 +76,7 @@ pub fn written_entropy(sample: &[u8]) -> f32 {
 /// Accepts DOS paths (`C:\...`), NT prefixes (`\??\C:\...`, `\\?\C:\...`), and
 /// Linux absolute paths used by offline tests. `\Device\HarddiskVolumeN\...`
 /// names are mapped to a drive letter on Windows. Unrecognized or oversized
-/// paths return `None` so entropy stays fail-closed at 0.0.
+/// paths return `None`, so the write counts as unmeasured.
 pub fn resolve_sample_path(etw_path: &str) -> Option<PathBuf> {
     let trimmed = etw_path.trim();
     if trimmed.is_empty()
@@ -104,9 +104,8 @@ pub fn resolve_sample_path(etw_path: &str) -> Option<PathBuf> {
 
 /// Read up to [`MAX_SAMPLE_BYTES`] from `etw_path` and return Shannon entropy.
 ///
-/// Missing, unreadable, or non-file targets return `None`. Empty files score
-/// 0.0. Callers record 0.0 when sampling fails so a failed read cannot trip
-/// the ransomware fast-path (`average entropy > 7.2`).
+/// Missing, unreadable, empty, or non-file targets return `None`. A file is
+/// empty here when it is sampled before the write that raised the event lands.
 pub fn sample_written_entropy(etw_path: &str) -> Option<f32> {
     let path = resolve_sample_path(etw_path)?;
     let metadata = fs::metadata(&path).ok()?;
@@ -123,7 +122,7 @@ pub fn sample_written_entropy(etw_path: &str) -> Option<f32> {
             Err(_) => return None,
         }
     }
-    Some(written_entropy(&buf[..filled]))
+    (filled > 0).then(|| written_entropy(&buf[..filled]))
 }
 
 fn strip_nt_prefix(path: &str) -> &str {
@@ -155,9 +154,15 @@ fn open_sample_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// Every write is resolved, so drive letters are looked up at most once per
+/// [`DRIVE_MAP_TTL`]. A drive mounted since then is found on the next refresh.
 #[cfg(windows)]
 fn map_nt_device_path(nt_path: &str) -> Option<String> {
-    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const DRIVE_MAP_TTL: Duration = Duration::from_secs(5);
+    static DRIVES: Mutex<Option<(Instant, Vec<(String, char)>)>> = Mutex::new(None);
 
     let rest = nt_path.strip_prefix(r"\Device\")?;
     let (volume, suffix) = rest.split_once('\\').unwrap_or((rest, ""));
@@ -165,9 +170,32 @@ fn map_nt_device_path(nt_path: &str) -> Option<String> {
         return None;
     }
     let device = format!(r"\Device\{volume}");
-    for letter in b'A'..=b'Z' {
-        let drive = format!("{}:", letter as char);
-        let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut drives = DRIVES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if drives
+        .as_ref()
+        .is_none_or(|(read_at, _)| read_at.elapsed() >= DRIVE_MAP_TTL)
+    {
+        *drives = Some((Instant::now(), query_drives()));
+    }
+    let (_, known) = drives.as_ref()?;
+    let (_, letter) = known
+        .iter()
+        .find(|(target, _)| target.eq_ignore_ascii_case(&device))?;
+    Some(format!(r"{letter}:\{suffix}"))
+}
+
+#[cfg(windows)]
+fn query_drives() -> Vec<(String, char)> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    let mut drives = Vec::new();
+    for letter in 'A'..='Z' {
+        let wide: Vec<u16> = format!("{letter}:")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let mut target = [0u16; 512];
         let written =
             unsafe { QueryDosDeviceW(wide.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
@@ -178,16 +206,9 @@ fn map_nt_device_path(nt_path: &str) -> Option<String> {
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(target.len());
-        let mapped = String::from_utf16_lossy(&target[..end]);
-        if mapped.eq_ignore_ascii_case(&device) {
-            return Some(if suffix.is_empty() {
-                format!(r"{drive}\")
-            } else {
-                format!(r"{drive}\{suffix}")
-            });
-        }
+        drives.push((String::from_utf16_lossy(&target[..end]), letter));
     }
-    None
+    drives
 }
 
 fn name(fields: &mut Fields<'_>) -> Result<String, Error> {
@@ -210,6 +231,12 @@ fn skip_v1_thread(fields: &mut Fields<'_>, version: u8) -> Result<(), Error> {
         fields.u32()?;
     }
     Ok(())
+}
+
+/// True for the events [`decode`] understands. The provider also reports every
+/// read, close and query, which would crowd writes out of the bounded intake.
+pub fn is_tracked(id: u16) -> bool {
+    matches!(id, 12 | 16 | 19 | 27 | 30)
 }
 
 /// Accept only the listed create/write/rename layouts. Unknown versions fail
@@ -520,5 +547,18 @@ mod tests {
         blank.extend([0; 12]);
         wide(&mut blank, "");
         assert_eq!(decode(PROVIDER, 12, 1, &blank).err(), Some(Error::Name));
+    }
+
+    #[test]
+    fn tracked_ids_match_the_decoder() {
+        for id in 0..=64 {
+            let known = (0..=1).any(|version| {
+                !matches!(
+                    decode(PROVIDER, id, version, &[0; 8]),
+                    Err(Error::Unsupported)
+                )
+            });
+            assert_eq!(is_tracked(id), known, "event {id}");
+        }
     }
 }

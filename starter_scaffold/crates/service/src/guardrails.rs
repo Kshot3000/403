@@ -191,11 +191,14 @@ fn rule_unsigned_user_writable(observation: &GuardrailObservation) -> Option<Gua
     })
 }
 
+/// The ransomware rule itself, shared with the collector's urgent lane.
+pub(crate) fn is_ransomware_burst(mutation_count_3s: u32, avg_entropy_3s: f32) -> bool {
+    mutation_count_3s > RANSOMWARE_MUTATION_THRESHOLD
+        && avg_entropy_3s > RANSOMWARE_ENTROPY_THRESHOLD
+}
+
 fn rule_ransomware_fast_path(observation: &GuardrailObservation) -> Option<GuardrailHit> {
-    if observation.mutation_count_3s <= RANSOMWARE_MUTATION_THRESHOLD {
-        return None;
-    }
-    if observation.avg_entropy_3s <= RANSOMWARE_ENTROPY_THRESHOLD {
+    if !is_ransomware_burst(observation.mutation_count_3s, observation.avg_entropy_3s) {
         return None;
     }
     Some(GuardrailHit {
