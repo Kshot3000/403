@@ -14,7 +14,7 @@
 [CmdletBinding()]
 param(
     [int]$TimeoutSeconds = 30,
-    [int]$RansomwareRuns = 3,
+    [int]$RansomwareRuns = 10,
     [switch]$RequireDetections
 )
 
@@ -85,8 +85,15 @@ function Measure-RansomwareStop([int]$Run) {
             if ($now -gt 0 -and $now -eq $count) { $steady++ } else { $steady = 0 }
             $count = $now
         }
-        if ($child.HasExited -or $steady -lt 8) { return -1 }
-        return $count
+        if (-not $child.HasExited -and $steady -ge 8) { return $count }
+        # Say what 403 knew about this process, so a miss can be explained.
+        $exited = $child.HasExited
+        Start-Sleep -Seconds 2
+        $alerts = @((Invoke-403 @{ op = "list_alerts"; limit = 500 }).alerts | Where-Object { $_.pid -eq $child.Id })
+        $actions = @((Invoke-403 @{ op = "list_containment_actions"; limit = 100 }).actions | Where-Object { $_.target_pid -eq $child.Id })
+        Write-Host "UNSTOPPED detail: run $Run pid $($child.Id) wrote $count files, exited=$exited, alerts=$($alerts.Count), actions=$($actions.Count)"
+        $alerts | Group-Object rule_id, action_taken | ForEach-Object { Write-Host "    $($_.Count) x $($_.Name)" }
+        return -1
     } finally {
         if (-not $child.HasExited) { $child.Kill(); $child.WaitForExit() }
     }
