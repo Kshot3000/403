@@ -160,6 +160,34 @@ impl EmbeddedCache {
     }
 }
 
+/// Read the stable file ID from an already pinned local image. Callers must
+/// keep write/delete sharing denied for the lifetime of the handle.
+#[cfg(windows)]
+pub fn file_identity(file: &std::fs::File) -> Option<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: the borrowed file outlives this call and the output matches FileIdInfo.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut id as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+    Some(FileIdentity {
+        volume: id.VolumeSerialNumber,
+        id: id.FileId.Identifier,
+    })
+}
+
 #[cfg(windows)]
 fn verify(
     file: &std::fs::File,

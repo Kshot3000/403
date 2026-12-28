@@ -16,6 +16,10 @@ use std::sync::{
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+#[cfg(any(windows, test))]
+#[path = "live_trust.rs"]
+mod live_trust;
+
 /// Default bounded intake depth. Native callbacks drop rather than block
 /// once this many raw records are waiting for the worker.
 pub const QUEUE_CAPACITY: usize = 1024;
@@ -312,6 +316,8 @@ impl Worker {
         tx: &mpsc::Sender<TelemetryEvent>,
     ) -> Result<Report> {
         let mut dispatcher = Router::new();
+        #[cfg(any(windows, test))]
+        let mut trust_cache = crate::etw_collector::authenticode::EmbeddedCache::default();
         while let Some(item) = self.rx.recv().await {
             let record = match item {
                 Queued::Raw {
@@ -348,20 +354,49 @@ impl Worker {
                 record.version,
                 &record.user_data,
             ) {
+                // Pin and verify before taking the graph lock. ETW callbacks
+                // never open process or image handles.
+                #[cfg(any(windows, test))]
+                let start_trust = live_trust::inspect_start(&record, &mut trust_cache);
+                let start_lifetime = match &decoded {
+                    Decoded::Process(ProcessRecord::Start { pid, created, .. }) => {
+                        Some((*pid, *created))
+                    }
+                    _ => None,
+                };
                 // Resolve and apply against the same process lifetime. Release
                 // the lock before awaiting the downstream telemetry queue.
-                let normalized = tree.with_graph_mut(|graph| {
-                    let (process, timestamp) = resolve_context(graph, &record, &decoded)?;
-                    dispatcher.normalize(
-                        graph,
-                        decoded,
-                        Context {
-                            timestamp,
-                            process,
-                            sample: None,
-                        },
-                    )
-                });
+                let normalized: Result<TelemetryEvent, DispatchError> =
+                    tree.with_graph_mut(|graph| {
+                        let (process, timestamp) = resolve_context(graph, &record, &decoded)?;
+                        #[cfg(any(windows, test))]
+                        let process = {
+                            let mut process = process;
+                            if let Some(signature) = start_trust {
+                                live_trust::apply_start_signature(
+                                    &mut process.is_signed,
+                                    signature,
+                                );
+                            }
+                            process
+                        };
+                        let pinned = process.is_signed;
+                        let event = dispatcher.normalize(
+                            graph,
+                            decoded,
+                            Context {
+                                timestamp,
+                                process,
+                                sample: None,
+                            },
+                        )?;
+                        if pinned {
+                            if let Some((pid, created)) = start_lifetime {
+                                graph.mark_pinned_start(pid, created);
+                            }
+                        }
+                        Ok(event)
+                    });
                 match normalized {
                     Ok(event) => {
                         if tx.send(event).await.is_err() {
@@ -1093,5 +1128,180 @@ mod tests {
         );
         assert_eq!(stats.snapshot().dropped_oversize, 1);
         assert_eq!(stats.snapshot().queued, 0);
+    }
+
+    #[cfg(any(windows, test))]
+    fn kernel_stop(pid: u32) -> Vec<u8> {
+        let mut data = pid.to_le_bytes().to_vec();
+        data.extend(TIME.to_le_bytes());
+        data.extend((TIME + 1).to_le_bytes());
+        data.extend([0; 29]);
+        data
+    }
+
+    #[cfg(any(windows, test))]
+    #[tokio::test]
+    async fn verified_start_pins_followup_events_until_pid_reuse() {
+        struct ResetTrust;
+        impl Drop for ResetTrust {
+            fn drop(&mut self) {
+                live_trust::set_test_start_signature(None);
+            }
+        }
+        let _reset = ResetTrust;
+        live_trust::set_test_start_signature(Some(
+            crate::etw_collector::kernel_process::Signature::Verified,
+        ));
+        let (producer, worker, _) = channel(8);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let path = r"C:\Users\Public\dropper.exe";
+
+        assert_eq!(
+            producer.try_submit(raw(GUID_KERNEL_PROCESS, 1, 0, 4, kernel_start(77, 1, path),)),
+            Submit::Queued
+        );
+        assert_eq!(
+            producer.try_submit(raw(GUID_DNS_CLIENT, 3006, 0, 77, dns_query("signed.test"),)),
+            Submit::Queued
+        );
+        drop(producer);
+        worker.run(&tree, &tx).await.unwrap();
+        drop(tx);
+
+        let start = rx.recv().await.unwrap();
+        let dns = rx.recv().await.unwrap();
+        assert!(start.process.is_signed);
+        assert!(dns.process.is_signed);
+        assert!(tree.with_graph(|graph| graph.get(77).unwrap().pinned_signature));
+
+        live_trust::set_test_start_signature(Some(
+            crate::etw_collector::kernel_process::Signature::Unknown,
+        ));
+        let (producer, worker, _) = channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
+        assert_eq!(
+            producer.try_submit(raw(GUID_KERNEL_PROCESS, 2, 0, 77, kernel_stop(77))),
+            Submit::Queued
+        );
+        let mut reused = kernel_start(77, 1, path);
+        reused[4..12].copy_from_slice(&(TIME + 10).to_le_bytes());
+        assert_eq!(
+            producer.try_submit(raw(GUID_KERNEL_PROCESS, 1, 0, 4, reused)),
+            Submit::Queued
+        );
+        drop(producer);
+        worker.run(&tree, &tx).await.unwrap();
+        drop(tx);
+
+        let stop = rx.recv().await.unwrap();
+        let replacement = rx.recv().await.unwrap();
+        assert!(stop.process.is_signed);
+        assert!(!replacement.process.is_signed);
+        assert!(!tree.with_graph(|graph| graph.get(77).unwrap().pinned_signature));
+    }
+
+    #[cfg(all(test, not(windows)))]
+    async fn start_event_with_signature(
+        signature: crate::etw_collector::kernel_process::Signature,
+        pid: u32,
+        path: &str,
+    ) -> common::TelemetryEvent {
+        live_trust::set_test_start_signature(Some(signature));
+        let (producer, worker, _) = channel(4);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        assert_eq!(
+            producer.try_submit(raw(
+                GUID_KERNEL_PROCESS,
+                1,
+                0,
+                4,
+                kernel_start(pid, 1, path)
+            )),
+            Submit::Queued
+        );
+        drop(producer);
+        worker.run(&tree, &tx).await.unwrap();
+        drop(tx);
+        rx.recv().await.unwrap()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    #[tokio::test]
+    async fn pinned_start_verdict_flows_into_tier1_and_unsigned_guardrail() {
+        use crate::guardrails::GuardrailRule;
+        use crate::pipeline::{process_event, PipelineObservation};
+        use crate::runtime::ServiceRuntime;
+        use uuid::Uuid;
+
+        struct ResetTrust;
+        impl Drop for ResetTrust {
+            fn drop(&mut self) {
+                live_trust::set_test_start_signature(None);
+            }
+        }
+        let _reset = ResetTrust;
+        let path = r"C:\Users\Public\dropper.exe";
+        let vault = std::env::temp_dir().join(format!("403-pin-pipe-{}", Uuid::new_v4().simple()));
+        let mut runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+
+        let verified = start_event_with_signature(
+            crate::etw_collector::kernel_process::Signature::Verified,
+            88,
+            path,
+        )
+        .await;
+        assert!(verified.process.is_signed);
+        assert!(verified.process.signer_name.is_none());
+        let signed = process_event(
+            &mut runtime,
+            &verified,
+            PipelineObservation {
+                parent_image_name: Some("explorer.exe".into()),
+                mutation_count_3s: 0,
+                avg_entropy_3s: 0.0,
+                opened_lsass_handle: false,
+                now: verified.timestamp_utc,
+            },
+        )
+        .unwrap();
+        assert_eq!(signed.features[0], 1.0, "pinned Verified start is signed");
+        assert_eq!(
+            signed.features[1], 0.0,
+            "unified verifier does not infer a publisher"
+        );
+        assert!(!signed
+            .decision
+            .hits
+            .iter()
+            .any(|hit| hit.rule == GuardrailRule::UnsignedUserWritablePath));
+
+        let unknown = start_event_with_signature(
+            crate::etw_collector::kernel_process::Signature::Unknown,
+            89,
+            path,
+        )
+        .await;
+        assert!(!unknown.process.is_signed);
+        let unsigned = process_event(
+            &mut runtime,
+            &unknown,
+            PipelineObservation {
+                parent_image_name: Some("explorer.exe".into()),
+                mutation_count_3s: 0,
+                avg_entropy_3s: 0.0,
+                opened_lsass_handle: false,
+                now: unknown.timestamp_utc,
+            },
+        )
+        .unwrap();
+        assert_eq!(unsigned.features[0], 0.0, "Unknown stays unsigned");
+        assert!(unsigned
+            .decision
+            .hits
+            .iter()
+            .any(|hit| hit.rule == GuardrailRule::UnsignedUserWritablePath));
+        let _ = std::fs::remove_dir_all(vault);
     }
 }
