@@ -150,6 +150,11 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
             containment_blocked: None,
         });
     }
+    // Kernel-Process payloads have no image hash. Attach one before feature
+    // 12 (`seen_in_7day_baseline`) and the SQLite binary table. A caller-supplied
+    // digest is kept. Unreadable images stay empty.
+    let prepared = crate::image_hash::event_with_image_sha256(event);
+    let event = prepared.as_ref();
     let seen_binary = event
         .process
         .sha256

@@ -16,6 +16,10 @@ pub fn ingest_event(
     opened_lsass_handle: bool,
     now: DateTime<Utc>,
 ) -> Result<GuardrailDecision> {
+    // Live starts omit SHA-256. Fill it before the baseline lookup so a
+    // repeated image can be recognized. Missing files stay unhashed.
+    let prepared = crate::image_hash::event_with_image_sha256(event);
+    let event = prepared.as_ref();
     let observation = GuardrailObservation {
         process: event.process.clone(),
         parent_image_name,
