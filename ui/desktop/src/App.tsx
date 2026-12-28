@@ -1,6 +1,6 @@
 import { ReviewOutcomes } from "./ReviewOutcomes";
 import { AlertTreeView } from "./AlertTreeView";
-import { reviewSummary, scoringSummary } from "./state/scoring";
+import { reviewEnabled, reviewSummary, scoringSummary } from "./state/scoring";
 import { useEffect, useRef, useState } from "react";
 import {
   getSnapshot,
@@ -152,7 +152,7 @@ export default function App() {
             ["dashboard", "Dashboard"],
             ["alerts", "Alerts & Rollback"],
             ["quarantine", "Quarantine Vault"],
-            ["settings", "Offline / Models"],
+            ["settings", "Privacy"],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -173,7 +173,7 @@ export default function App() {
       ) : null}
       {visibilityError && (
         <p className="error" role="alert">
-          Could not confirm assessment visibility. Retry in Offline / Models before sharing your screen.
+          Could not confirm assessment visibility. Retry in Privacy before sharing your screen.
         </p>
       )}
       {error ? <p className="error">{error}</p> : null}
@@ -245,11 +245,15 @@ function Dashboard({
         <p className={snapshot.scoring_health?.last_score_failed ? "banner" : "meta"} role="status">
           {scoringSummary(snapshot)}
         </p>
-        <h2>Local AI review</h2>
-        <p className={snapshot.review_health?.state === "stopped" ? "banner" : "meta"}>
-          {reviewSummary(snapshot)}
-        </p>
-        <ReviewOutcomes snapshot={snapshot} />
+        {reviewEnabled(snapshot) && (
+          <>
+            <h2>Local AI review</h2>
+            <p className={snapshot.review_health?.state === "stopped" ? "banner" : "meta"}>
+              {reviewSummary(snapshot)}
+            </p>
+            <ReviewOutcomes snapshot={snapshot} />
+          </>
+        )}
       </section>
       <section className="panel">
         <h2>Live shield</h2>
@@ -342,7 +346,7 @@ function Alerts({
       <section className="panel">
         <h2>Alerts and 1-click rollback</h2>
         {hideAssessments && (
-          <p className="meta">AI assessments are hidden. Change visibility in Offline / Models.</p>
+          <p className="meta">AI assessments are hidden. Change visibility in Privacy.</p>
         )}
         {snapshot.incidents.map((incident) => {
           const pending = pendingLedgerRollback(incident, snapshot.containment_actions);
@@ -369,9 +373,7 @@ function Alerts({
                   <p><bdi>{incident.tier2_summary}</bdi></p>
                   <small>Advisory only. Review the original alert before acting.</small>
                 </aside>
-              ) : (
-                <p className="meta">No local AI assessment available.</p>
-              )}
+              ) : null}
               {related.map((action) => (
                 <p className="meta" key={action.action_id}>
                   Ledger {action.action_id} · {action.action_kind.replaceAll("_", " ")} ·{" "}
@@ -450,18 +452,20 @@ function Settings({ snapshot, saving, onHide }: {
 }) {
   return (
     <section className="panel">
-      <h2>Offline and local models</h2>
-      <div className="assessment-preference">
-        <label>
-          <input type="checkbox" checked={!!snapshot.assessments_hidden} disabled={saving}
-            aria-describedby="assessment-help" onChange={(event) => onHide(event.currentTarget.checked)} />
-          Hide AI assessments for this session
-        </label>
-        <p className="meta" id="assessment-help">
-          Hides AI verdicts and summaries until you uncheck this box or restart the app.
-          Original alerts and rollback controls stay visible. Local review continues if enabled.
-        </p>
-      </div>
+      <h2>Privacy</h2>
+      {(reviewEnabled(snapshot) || snapshot.assessments_hidden || saving) && (
+        <div className="assessment-preference">
+          <label>
+            <input type="checkbox" checked={!!snapshot.assessments_hidden} disabled={saving}
+              aria-describedby="assessment-help" onChange={(event) => onHide(event.currentTarget.checked)} />
+            Hide AI assessments for this session
+          </label>
+          <p className="meta" id="assessment-help">
+            Hides AI verdicts and summaries until you uncheck this box or restart the app.
+            Original alerts and rollback controls stay visible. Local review continues if enabled.
+          </p>
+        </div>
+      )}
       <dl className="status-grid">
         <div>
           <dt>OFFLINE</dt>
@@ -472,21 +476,20 @@ function Settings({ snapshot, saving, onHide }: {
           <dd>{snapshot.model.cloud_calls ? "Enabled" : "None"}</dd>
         </div>
         <div>
-          <dt>TIER 1</dt>
+          <dt>SCORING</dt>
           <dd>
             {scoringSummary(snapshot)}
           </dd>
         </div>
-        <div>
-          <dt>TIER 2</dt>
-          <dd>
-            {reviewSummary(snapshot)}
-          </dd>
-        </div>
+        {reviewEnabled(snapshot) && (
+          <div>
+            <dt>AI REVIEW</dt>
+            <dd>{reviewSummary(snapshot)}</dd>
+          </div>
+        )}
       </dl>
       <p className="banner">
-        Models stay in {snapshot.model.models_dir}. 403 does not download, phone home, or load
-        remote fonts.
+        403 works offline. It sends nothing from this PC and downloads nothing.
       </p>
     </section>
   );

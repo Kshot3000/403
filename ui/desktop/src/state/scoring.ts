@@ -38,6 +38,12 @@ export function scoringSummary(snapshot: Pick<DesktopSnapshot, "connected" | "sc
   return `${selection} ${result} Since service start, ${failures} of ${evaluations} evaluations failed.`;
 }
 
+/** AI review is optional and off by default. Hide its controls unless it is running. */
+export function reviewEnabled(snapshot: Pick<DesktopSnapshot, "review_health">): boolean {
+  const state = snapshot.review_health?.state;
+  return state === "waiting" || state === "reviewing" || state === "stopped";
+}
+
 export function reviewSummary(snapshot: Pick<DesktopSnapshot, "connected" | "review_health">): string {
   const health = snapshot.review_health;
   const unavailable = "Local AI review status unavailable.";

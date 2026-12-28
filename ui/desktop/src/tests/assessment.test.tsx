@@ -25,7 +25,8 @@ it("keeps alert evidence visible and model text inert, with no false pending sta
     const note = rows[0]!.querySelector(".advisory")!;
     expect(note.textContent).toContain(text);
     expect(note.querySelector("button")).toBeNull();
-    expect(rows[1]!.textContent).toContain("No local AI assessment available");
+    expect(rows[1]!.querySelector(".advisory")).toBeNull();
+    expect(rows[1]!.textContent).not.toContain("AI");
     expect(rows[1]!.textContent).not.toContain("pending");
   } finally {
     await act(async () => root.unmount());
