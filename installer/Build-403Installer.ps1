@@ -60,7 +60,13 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $msi = Join-Path $OutDir "403.msi"
 
 Write-Host "Running wix build"
-& wix build $wxs -ext WixToolset.Util.wixext -o $msi
+# File paths in 403.wxs are relative to the installer folder.
+Push-Location $PSScriptRoot
+try {
+    & wix build $wxs -ext WixToolset.Util.wixext -o $msi
+} finally {
+    Pop-Location
+}
 if ($LASTEXITCODE -ne 0) {
     throw "wix build failed with exit code $LASTEXITCODE"
 }

@@ -93,11 +93,12 @@ jobs:
           npm ci --prefix ui/desktop
       - name: Check the installer definition with placeholder binaries
         shell: pwsh
+        working-directory: installer
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $placeholders = "starter_scaffold/target/release/403d.exe", "ui/desktop/target/release/403.exe"
+          $placeholders = "../starter_scaffold/target/release/403d.exe", "../ui/desktop/target/release/403.exe"
           $placeholders | ForEach-Object { New-Item -ItemType File -Force $_ | Out-Null }
-          wix build installer/403.wxs -ext WixToolset.Util.wixext -o "$env:RUNNER_TEMP/check/403.msi"
+          wix build 403.wxs -ext WixToolset.Util.wixext -o "$env:RUNNER_TEMP/check/403.msi"
           Remove-Item $placeholders
       - uses: actions/cache@v5
         with:
