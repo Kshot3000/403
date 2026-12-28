@@ -18,6 +18,7 @@ import type {
   DesktopSnapshot,
   IpcRollbackError,
 } from "./ipc/types";
+import { explainAlert, explainResponse } from "./state/explain";
 import { formatRisk, pendingLedgerRollback } from "./state/alerts";
 import {
   actionForQuarantine,
@@ -346,6 +347,7 @@ function Alerts({
         {snapshot.incidents.map((incident) => {
           const pending = pendingLedgerRollback(incident, snapshot.containment_actions);
           const related = actionsForAlert(snapshot.containment_actions, incident.alert.id);
+          const explanation = explainAlert(incident.alert);
           return (
             <article className="incident" key={incident.alert.id}>
               <header>
@@ -354,8 +356,12 @@ function Alerts({
                 </strong>
                 <span>{formatRisk(incident)}</span>
               </header>
-              <p>{incident.alert.summary}</p>
-              <p className="meta">{incident.alert.rule_id}</p>
+              <p>{explanation.what}</p>
+              <p>{explainResponse(related)}</p>
+              <p><strong>What to do:</strong> {explanation.advice}</p>
+              <p className="meta">
+                Technical detail: {incident.alert.summary} ({incident.alert.rule_id})
+              </p>
               <ProcessChain alert={incident.alert} />
               {hideAssessments ? null : incident.tier2_verdict && incident.tier2_summary ? (
                 <aside className="advisory" aria-label="Local AI assessment">
