@@ -7,6 +7,7 @@
 pub use tier1_onnx::Tier1BackendStatus;
 
 pub mod features;
+pub mod file_model;
 pub mod tier1_onnx;
 pub mod tier2_slm;
 

@@ -1,5 +1,8 @@
 # Tier 1 ML pipeline
 
+This folder is about the behavior model, which does not ship yet. The model that
+ships scores program files: see [file_model](file_model/README.md).
+
 Zero-skew 20-feature extraction, LightGBM + Isolation Forest training, and ONNX export.
 All steps are offline. Do not download Mordor datasets at runtime; copy JSONL onto disk first.
 
@@ -101,4 +104,4 @@ Windows PCs it flags almost all normal programs:
 | Attack, distinct commands | 2,273 of 2,646 |
 
 Run `evaluate_acme.py` on every candidate model before it goes into an
-installer. 403 uses its written rules until a model passes.
+installer. 403 judges behavior with its written rules until a model passes.

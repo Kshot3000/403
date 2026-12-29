@@ -3,9 +3,12 @@
 ## Overview
 This starter kit provides the complete architectural blueprint, interface contracts, schemas, GBNF grammars, and starter code to build a **local-first, privacy-preserving AI Endpoint Security (EDR) application for Windows consumer PCs**.
 
-Instead of relying on cloud lookups or static antivirus signatures, the system uses a **two-tier local AI architecture**:
-1. **Tier 1 (Always-On Behavioral Classifier):** A sub-millisecond ONNX model (LightGBM / Isolation Forest) embedded directly in a Rust Windows Service. Scores process trees, file-write velocity, and network activity in `<1 ms` using `<2% CPU` and `<150 MB RAM`.
-2. **Tier 2 (On-Demand Local Reasoning SLM):** A quantized 3B–4B parameter model (`Q4_K_M`, ~2–2.5 GB) via `llama.cpp` (Vulkan/DirectML with AVX2 CPU fallback). Loads **only** when Tier 1 flags an anomaly, evaluates the full process lineage using grammar-constrained JSON output, and auto-unloads after 2–3 minutes of idle time.
+Everything runs on the PC, and nothing is sent to a cloud service:
+1. **Rules** watch what programs do. They freeze a program that scrambles many files quickly, and warn about password theft, deleted backups and other attack commands.
+2. **A detection model** checks the file of each unsigned program when it starts, and warns when it looks like known malware. On newer programs than it was trained on, it caught 87.5% of the harmful ones and flagged 0.3% of the safe ones. See [the full results and limits](starter_scaffold/ml_pipeline/file_model/README.md).
+3. **Written explanations** say what each alert means and what to do.
+
+A model that scores behavior (`tier1_onnx.rs`) and one that reviews alerts (`tier2_slm.rs`) are in the code, but no model for either ships yet.
 
 ---
 

@@ -32,6 +32,7 @@ export function formatRisk({ alert, risk_score: score }: IncidentRecord): string
     onnx: "Tier 1 ONNX",
     heuristic: "Tier 1 heuristic",
     error_fallback: "Fallback heuristic",
+    file_model: "File model",
     other: "Tier 1",
   };
   const source = labels[alert.tier1?.source ?? "other"];

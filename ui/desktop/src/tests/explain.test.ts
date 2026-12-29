@@ -30,8 +30,9 @@ describe("explainAlert", () => {
     const rules = [
       ...readFileSync(`${service}/guardrails.rs`, "utf8").matchAll(/Self::\w+ => "([a-z_]+_[a-z_]+)"/g),
       ...readFileSync(`${service}/pipeline.rs`, "utf8").matchAll(/rule_id: "([a-z0-9_]+)"/g),
+      ...readFileSync(`${service}/file_scan.rs`, "utf8").matchAll(/RULE_ID: &str = "([a-z_]+)"/g),
     ].map((match) => match[1]!);
-    expect(rules.length).toBeGreaterThanOrEqual(6);
+    expect(rules.length).toBeGreaterThanOrEqual(7);
     for (const rule_id of rules) {
       expect(explainAlert({ rule_id, summary: "" }).what, rule_id).not.toBe(fallback.what);
     }

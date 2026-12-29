@@ -84,6 +84,68 @@ function Test-Undo($Child, $Action, [string]$Folder, [int]$Before) {
     return $more
 }
 
+# Writes a program that only exits, shaped like the packed programs that much
+# malware ships as: random data where the code should be and four loader imports.
+function New-PackedLookingProgram([string]$Path) {
+    $image = New-Object byte[] 0x2600
+    $write = {
+        param([int]$At, $Values, [int]$Size = 4)
+        foreach ($value in $Values) {
+            [Array]::Copy([BitConverter]::GetBytes([uint32]$value), 0, $image, $At, $Size)
+            $At += $Size
+        }
+    }
+    $text = { param([int]$At, [string]$Value) [Text.Encoding]::ASCII.GetBytes($Value).CopyTo($image, $At) }
+
+    # Body at 0x400, loaded at 0x21000: "xor eax, eax; ret", then random bytes.
+    $random = New-Object byte[] 8000
+    (New-Object Random 403).NextBytes($random)
+    $random.CopyTo($image, 0x410)
+    [byte[]](0x31, 0xC0, 0xC3).CopyTo($image, 0x400)
+
+    # DOS, file and optional headers.
+    & $text 0 "MZ"
+    & $write 2 (0x90, 3, 0, 4, 0, 0xFFFF, 0, 0xB8, 0, 0, 0, 0x40) 2
+    & $write 0x3C 0x80
+    & $text 0x4E "This program cannot be run in DOS mode."
+    & $text 0x80 "PE"
+    & $write 0x84 (0x14C, 3) 2
+    & $write 0x88 0x66000000
+    & $write 0x94 (224, 0x10F, 0x10B, 6) 2
+    & $write 0x9C (0x2000, 0x200, 0x20000, 0x21000, 0x21000, 0x23000, 0x400000, 0x1000, 0x200)
+    & $write 0xC0 (4, 0, 0, 0, 4, 0) 2
+    & $write 0xD0 (0x24000, 0x400)
+    & $write 0xDC 2 2
+    & $write 0xE0 (0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+
+    # Sections: name, memory size, address, file size, file offset, flags.
+    $at = 0x178
+    foreach ($section in @(
+            @("UPX0", 0x20000, 0x1000, 0, 0, 0xE0000080L),
+            @("UPX1", 0x2000, 0x21000, 0x2000, 0x400, 0xE0000040L),
+            @(".rsrc", 0x100, 0x23000, 0x200, 0x2400, 0xC0000040L))) {
+        & $text $at $section[0]
+        & $write ($at + 8) $section[1..4]
+        & $write ($at + 36) $section[5]
+        $at += 40
+    }
+
+    # One library and four functions, at 0x2400 in the file and 0x23000 in memory.
+    & $write 0x100 (0x23000, 40)
+    & $write 0x2400 (0x23030, 0, 0, 0x230B0, 0x23050)
+    & $text 0x24B0 "KERNEL32.DLL"
+    $name = 0x72
+    $slot = 0
+    foreach ($function in "LoadLibraryA", "GetProcAddress", "ExitProcess", "Sleep") {
+        & $text (0x2402 + $name) $function
+        & $write (0x2430 + $slot) (0x23000 + $name)
+        & $write (0x2450 + $slot) (0x23000 + $name)
+        $name += $function.Length + 3 - ($function.Length + 1) % 2
+        $slot += 4
+    }
+    [IO.File]::WriteAllBytes($Path, $image)
+}
+
 # Returns how many files the writer finished, or -1 when 403 never stopped it.
 # InPlace overwrites and renames existing documents, as most ransomware does.
 function Measure-RansomwareStop([int]$Run, [switch]$InPlace) {
@@ -151,6 +213,14 @@ try {
         # Only echoes the text. No log is cleared.
         protection_turned_off      = {
             & "$env:SystemRoot\System32\cmd.exe" /c "echo wevtutil cl security & ping -n 4 127.0.0.1" | Out-Null
+        }
+        # Only exits. The file model should dislike the shape of its file.
+        harmful_file_model         = {
+            $program = Join-Path $work "packed.exe"
+            New-PackedLookingProgram $program
+            $child = Start-Process $program -PassThru -WindowStyle Hidden
+            $child.WaitForExit(5000) | Out-Null
+            Write-Host "PACKED    exited=$($child.HasExited) code=$($child.ExitCode)"
         }
         # Writes random bytes to new files in a private temp folder, then checks
         # how many were written before 403 froze the writer.

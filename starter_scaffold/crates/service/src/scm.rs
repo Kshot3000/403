@@ -8,6 +8,7 @@
 
 use crate::baseline::{BaselinePruneReport, WalCheckpointReport};
 use crate::command_line::CommandLineCache;
+use crate::file_scan::FileScanner;
 use crate::ipc::start_ipc_server_with_shutdown;
 use crate::runtime::{runtime_vault_root, ServiceRuntime, SharedRuntime};
 use crate::{
@@ -387,6 +388,7 @@ pub async fn run_event_loop_with_maintenance(
     let config = config.sanitized();
     let mut health = RuntimeHealthSnapshot::default();
     let mut command_lines = CommandLineCache::new();
+    let scanner = FileScanner::start(Arc::clone(&runtime));
     let mut baseline_tick = maintenance_ticker(config.baseline_interval);
     let mut tree_tick = maintenance_ticker(config.process_tree_interval);
 
@@ -399,13 +401,13 @@ pub async fn run_event_loop_with_maintenance(
             }
             // Ransomware must not wait behind ordinary telemetry.
             mut event = tree.next_urgent() => {
-                handle_event(&runtime, &tree, &mut event, &mut command_lines, &mut health);
+                handle_event(&runtime, &tree, &mut event, &mut command_lines, &scanner, &mut health);
             }
             event = rx.recv() => {
                 let Some(mut event) = event else {
                     break;
                 };
-                handle_event(&runtime, &tree, &mut event, &mut command_lines, &mut health);
+                handle_event(&runtime, &tree, &mut event, &mut command_lines, &scanner, &mut health);
             }
             _ = baseline_tick.tick() => {
                 run_maintenance_tick(&runtime, &tree, Utc::now(), true, &mut health);
@@ -415,6 +417,7 @@ pub async fn run_event_loop_with_maintenance(
             }
         }
     }
+    drop(scanner);
     stop_local_review(&runtime).await?;
     tracing::info!(
         events_processed = health.events_processed,
@@ -524,6 +527,7 @@ fn handle_event(
     tree: &SharedProcessTreeGraph,
     event: &mut TelemetryEvent,
     command_lines: &mut CommandLineCache,
+    scanner: &FileScanner,
     health: &mut RuntimeHealthSnapshot,
 ) {
     match process_one_event(runtime, tree, event, command_lines) {
@@ -531,6 +535,7 @@ fn handle_event(
             health.ownership_rejected = health.ownership_rejected.saturating_add(1);
         }
         Ok(EventResult::Processed { scoring_failed }) => {
+            scanner.offer(event);
             if scoring_failed {
                 health.scoring_failures = health.scoring_failures.saturating_add(1);
                 if health.scoring_failures.is_power_of_two() {

@@ -121,6 +121,23 @@ fn hash_image_limited(image_path: &str, max_bytes: u64, cache_cap: usize) -> Opt
     Some(HashSource::Fresh(sha256))
 }
 
+/// Size and change time of a program file that is small enough to read.
+pub(crate) fn image_stamp(image_path: &str) -> Option<(u64, SystemTime)> {
+    let path = crate::etw_collector::kernel_file::resolve_sample_path(image_path)?;
+    let found = fs::symlink_metadata(path).ok()?;
+    (found.file_type().is_file() && found.len() <= MAX_IMAGE_BYTES)
+        .then_some((found.len(), found.modified().ok()?))
+}
+
+/// The bytes of a program file. `None` when it is missing or too large.
+pub(crate) fn read_image(image_path: &str) -> Option<Vec<u8>> {
+    let path = crate::etw_collector::kernel_file::resolve_sample_path(image_path)?;
+    let file = open_image(&path)?;
+    let mut data = Vec::new();
+    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= MAX_IMAGE_BYTES).then_some(data)
+}
+
 fn cache_hit(key: &str, len: u64, modified: SystemTime) -> Option<String> {
     let guard = cache()
         .lock()
