@@ -101,7 +101,7 @@ function New-PackedLookingProgram([string]$Path) {
     $random = New-Object byte[] 8000
     (New-Object Random 403).NextBytes($random)
     $random.CopyTo($image, 0x410)
-    [byte[]](0x31, 0xC0, 0xC3).CopyTo($image, 0x400)
+    ([byte[]](0x31, 0xC0, 0xC3)).CopyTo($image, 0x400)
 
     # DOS, file and optional headers.
     & $text 0 "MZ"
