@@ -235,3 +235,23 @@ button.ghost {
 .assessment-preference input { accent-color: var(--accent); width: 18px; height: 18px; margin: 0; }
 .assessment-preference input:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .assessment-preference p { margin: 6px 0 0 28px; line-height: 1.5; }
+
+.alert-chat { margin: 0.75rem 0; }
+.alert-chat .conversation { margin-top: 0.75rem; }
+.alert-chat form { display: flex; gap: 8px; margin-top: 10px; }
+.alert-chat input {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 12px;
+  color: inherit;
+  font: inherit;
+  background: var(--bg);
+  border: 1px solid #424954;
+  border-radius: 8px;
+}
+.alert-chat button:disabled, .chat-model button:disabled { opacity: 0.5; cursor: default; }
+.alert-chat .advisory p { white-space: pre-line; }
+.alert-chat .advisory button { margin-bottom: 0.5rem; }
+.alert-chat progress, .chat-model progress { width: 100%; accent-color: var(--accent); }
+.chat-model { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 16px; }

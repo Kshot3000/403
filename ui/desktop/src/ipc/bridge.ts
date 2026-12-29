@@ -2,6 +2,8 @@ import { parseInvokeError } from "./errors";
 import { sharedMock } from "./mock";
 import type {
   AlertTree,
+  ChatAction,
+  ChatStatus,
   ContainmentLedgerRecord,
   DesktopSnapshot,
   RollbackResult,
@@ -115,4 +117,13 @@ export function isTauriRuntime(): boolean {
 
 export async function getAlertTree(id: number, event: string): Promise<AlertTree | null> {
   return (await dispatch("get_alert_tree", { alert_id: id, event_id: event })) as AlertTree | null;
+}
+
+export async function chatCommand(
+  action: ChatAction,
+  question?: { system: string; user: string },
+): Promise<ChatStatus> {
+  const invoke = tauriInvoke();
+  if (invoke) return (await invoke("chat_command", { action, question })) as ChatStatus;
+  return sharedMock.chat(action);
 }

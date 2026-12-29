@@ -98,13 +98,14 @@ jobs:
           wix extension add --global "WixToolset.Util.wixext/$env:WIX_VERSION"
           cargo fetch --locked --manifest-path starter_scaffold/Cargo.toml
           cargo fetch --locked --manifest-path ui/desktop/Cargo.toml
+          cargo fetch --locked --manifest-path ask/Cargo.toml
           npm ci --prefix ui/desktop
       - name: Check the installer definition with placeholder binaries
         shell: pwsh
         working-directory: installer
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $placeholders = "../starter_scaffold/target/release/403d.exe", "../ui/desktop/target/release/403.exe"
+          $placeholders = "../starter_scaffold/target/release/403d.exe", "../ui/desktop/target/release/403.exe", "../ask/target/release/403-ask.exe"
           $placeholders | ForEach-Object { New-Item -ItemType File -Force $_ | Out-Null }
           wix build 403.wxs -arch x64 -ext WixToolset.Util.wixext -o "$env:RUNNER_TEMP/check/403.msi"
           Remove-Item $placeholders
@@ -114,8 +115,9 @@ jobs:
           path: |
             starter_scaffold/target
             ui/desktop/target
-          key: windows-release-${{ hashFiles('starter_scaffold/Cargo.lock', 'ui/desktop/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: windows-release-${{ hashFiles('starter_scaffold/Cargo.lock', 'ui/desktop/Cargo.lock') }}-
+            ask/target
+          key: windows-release-${{ hashFiles('starter_scaffold/Cargo.lock', 'ui/desktop/Cargo.lock', 'ask/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: windows-release-${{ hashFiles('starter_scaffold/Cargo.lock', 'ui/desktop/Cargo.lock', 'ask/Cargo.lock') }}-
       - name: Build the MSI
         shell: pwsh
         run: ./installer/Build-403Installer.ps1
@@ -124,6 +126,7 @@ jobs:
           path: |
             starter_scaffold/target
             ui/desktop/target
+            ask/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Synthetic self-test
         shell: pwsh

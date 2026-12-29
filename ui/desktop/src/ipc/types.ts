@@ -138,3 +138,13 @@ export interface AlertTree {
   nodes: { image_name: string; parent: number | null }[];
   partial: boolean;
 }
+
+export type ChatAction = "status" | "download" | "stop_download" | "remove" | "ask" | "stop_answer";
+
+export interface ChatStatus {
+  phase: "unsupported" | "missing" | "downloading" | "checking" | "ready";
+  done_bytes: number;
+  total_bytes: number;
+  problem: "download" | "damaged" | "disk" | "answer" | null;
+  answer: { id: number; text: string; running: boolean };
+}

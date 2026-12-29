@@ -18,6 +18,7 @@ pub const UI_COMMANDS: &[&str] = &[
     "restore_from_tray",
 ];
 
+pub mod chat;
 #[cfg(feature = "tauri-runtime")]
 pub mod runtime;
 

@@ -1,5 +1,6 @@
 //! Tauri v2 window, tray, and invoke wiring for `403.exe`.
 
+use crate::chat::{Chat, ChatStatus, Question};
 use desktop_core::{DesktopBackend, DesktopLaunchOptions, TrayState};
 use serde_json::Value;
 use std::sync::Mutex;
@@ -7,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 const TRAY_ID: &str = "403-tray";
 const TRAY_POLL: Duration = Duration::from_secs(2);
@@ -69,6 +70,15 @@ fn ui_command(
     result
 }
 
+#[tauri::command]
+fn chat_command(
+    chat: tauri::State<Chat>,
+    action: String,
+    question: Option<Question>,
+) -> Result<ChatStatus, String> {
+    chat.dispatch(&action, question)
+}
+
 pub fn run() {
     let options = DesktopLaunchOptions::from_env();
     let mut backend = DesktopBackend::from_options(&options);
@@ -82,7 +92,8 @@ pub fn run() {
         .manage(AppState {
             backend: Mutex::new(backend),
         })
-        .invoke_handler(tauri::generate_handler![ui_command])
+        .manage(Chat::for_this_pc())
+        .invoke_handler(tauri::generate_handler![ui_command, chat_command])
         .setup(move |app| {
             let show = MenuItem::with_id(app, "show", "Open 403", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -134,6 +145,11 @@ pub fn run() {
                 sync_tray(window.app_handle());
             }
         })
-        .run(tauri::generate_context!())
-        .expect("failed to start 403 desktop");
+        .build(tauri::generate_context!())
+        .expect("failed to start 403 desktop")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<Chat>().stop_all();
+            }
+        });
 }
