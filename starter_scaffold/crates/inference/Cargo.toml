@@ -22,6 +22,8 @@ jsonschema.workspace = true
 # Unicode NFKC so fullwidth / lookalike angle brackets cannot bypass sanitization.
 # Unicode-3.0 license (MIT-compatible).
 unicode-normalization = "0.1"
+# Text patterns for the file model. MIT OR Apache-2.0.
+regex = "1"
 
 [dev-dependencies]
 serde_json.workspace = true

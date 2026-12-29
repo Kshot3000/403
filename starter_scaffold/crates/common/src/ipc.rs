@@ -31,6 +31,7 @@ pub enum ScoreSource {
     Onnx,
     Heuristic,
     ErrorFallback,
+    FileModel,
     Other,
 }
 

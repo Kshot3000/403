@@ -1,5 +1,8 @@
 # Tier 1 ML pipeline
 
+This folder is about the behavior model, which does not ship yet. The model that
+ships scores program files: see [file_model](file_model/README.md).
+
 Zero-skew 20-feature extraction, LightGBM + Isolation Forest training, and ONNX export.
 All steps are offline. Do not download Mordor datasets at runtime; copy JSONL onto disk first.
 
@@ -101,4 +104,22 @@ Windows PCs it flags almost all normal programs:
 | Attack, distinct commands | 2,273 of 2,646 |
 
 Run `evaluate_acme.py` on every candidate model before it goes into an
-installer. 403 uses its written rules until a model passes.
+installer. 403 judges behavior with its written rules until a model passes.
+
+### Behavior model trained on real recordings: not good enough yet
+
+Trained on the ACME4 training split, on each command with its folder, its two
+parents and the programs started on that PC in the ten minutes before. Tested on the
+later split: 85 PC-hours with attacks, and 36 PC-weeks of normal use.
+
+| False alarms per PC-week | Attack hours caught by the rules | Rules and model |
+|---|---|---|
+| 0.1 | 21 of 85 | 27 of 85 |
+| 0.3 | 21 of 85 | 30 of 85 |
+| 1 | 21 of 85 | 36 of 85 |
+
+- It caught 74 of 501 attack commands that were not in training, at 0.3 false alarms.
+- It does very well on held-back PCs that ran the same attack scripts as the training
+  PCs. That does not carry over to other attacks.
+- The gain is small for one false alarm every three weeks on every PC, from one lab.
+  More kinds of recorded attacks are needed first.

@@ -50,6 +50,11 @@ export function explainAlert(alert: Pick<AlertRecord, "rule_id" | "summary">): E
         what: "A command tried to turn off or weaken part of Windows' protection, or clear its security records. Attackers do this before doing something worse. A few games and developer tools ask for it too.",
         advice: "If you didn't ask for this, open Windows Security, turn protection back on, and run a scan.",
       };
+    case "harmful_file_model":
+      return {
+        what: "403's detection model compared this program's file with hundreds of thousands of harmful and safe programs. It looks much more like the harmful ones, and nobody has signed it to say who made it.",
+        advice: "The model can be wrong, most often about small or homemade tools. If you don't know this program, close it and run a virus scan. If you made it or trust where it came from, you can ignore this.",
+      };
     case "tier1_risk_score":
       return {
         what: "No single action broke a rule, but several small signs together looked unusual for this PC.",

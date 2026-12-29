@@ -16,6 +16,7 @@ it("identifies the original scorer even when a guardrail triggered at low risk",
     ["onnx", "Tier 1 ONNX"],
     ["heuristic", "Tier 1 heuristic"],
     ["error_fallback", "Fallback heuristic"],
+    ["file_model", "File model"],
   ] as const) {
     row.alert.tier1 = { value: row.risk_score, source };
     expect(formatRisk(row)).toBe(`${label} · 1.2% · critical`);

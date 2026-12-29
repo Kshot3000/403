@@ -31,7 +31,7 @@ export interface AlertRecord {
   action_taken: string;
   learning_mode: boolean;
   fast_path_override: boolean;
-  tier1?: { value: number; source: "onnx" | "heuristic" | "error_fallback" | "other" };
+  tier1?: { value: number; source: "onnx" | "heuristic" | "error_fallback" | "file_model" | "other" };
 }
 
 export interface IncidentRecord {

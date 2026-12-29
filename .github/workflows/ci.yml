@@ -62,6 +62,14 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./.github/scripts/Invoke-CargoTestAsSystem.ps1 -WorkingDirectory ui/desktop
+      - name: File model false alarms on this PC's programs
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --locked -p inference --example score_files --manifest-path starter_scaffold/Cargo.toml
+          # Every folder takes 15 minutes. These hold most kinds of programs on the image.
+          ./testing/Test-403FileModel.ps1 -Scorer starter_scaffold/target/release/examples/score_files.exe -Folder "$env:SystemRoot\System32", "$env:ProgramFiles\Git", "$env:ProgramData\chocolatey"
       - name: Receipt script tests
         if: ${{ !cancelled() }}
         shell: pwsh
