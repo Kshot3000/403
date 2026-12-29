@@ -42,16 +42,23 @@ fn prompt(vocab: &LlamaVocab<'_>, request: &Request) -> Vec<LlamaToken> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let path = std::env::args_os().nth(1).ok_or("usage: 403-ask MODEL.gguf")?;
+    let path = std::env::args_os()
+        .nth(1)
+        .ok_or("usage: 403-ask MODEL.gguf")?;
     let mut input = String::new();
-    std::io::stdin().take(MAX_REQUEST).read_to_string(&mut input)?;
+    std::io::stdin()
+        .take(MAX_REQUEST)
+        .read_to_string(&mut input)?;
     let request: Request = serde_json::from_str(&input)?;
 
     let mut backend = LlamaBackend::init()?;
     backend.void_logs();
     let model = LlamaModel::load_from_file(&backend, path, &LlamaModelParams::default())?;
     // Leave part of the processor for the person who is waiting.
-    let threads = std::thread::available_parallelism()?.get().div_ceil(2).clamp(2, 8) as i32;
+    let threads = std::thread::available_parallelism()?
+        .get()
+        .div_ceil(2)
+        .clamp(2, 8) as i32;
     let settings = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(CONTEXT))
         .with_n_batch(CONTEXT)
