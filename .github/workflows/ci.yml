@@ -68,7 +68,8 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --locked -p inference --example score_files --manifest-path starter_scaffold/Cargo.toml
-          ./testing/Test-403FileModel.ps1 -Scorer starter_scaffold/target/release/examples/score_files.exe
+          # Every folder takes 15 minutes. These hold most kinds of programs on the image.
+          ./testing/Test-403FileModel.ps1 -Scorer starter_scaffold/target/release/examples/score_files.exe -Folder "$env:SystemRoot\System32", "$env:ProgramFiles\Git", "$env:ProgramData\chocolatey"
       - name: Receipt script tests
         if: ${{ !cancelled() }}
         shell: pwsh

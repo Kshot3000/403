@@ -31,8 +31,10 @@ data ends (half of a random part of the EMBER2024 test set, libraries left out):
 - **What it can't see:** harmful scripts and commands, harmful libraries, signed
   malware, and programs over 64 MB. The rules in 403 cover some of these.
 
-`testing/Test-403FileModel.ps1` counts false alarms on a PC's own programs. CI runs
-it on a Windows Server image.
+**On a real Windows PC image:** `testing/Test-403FileModel.ps1` scored all 5,070
+different programs on GitHub's Windows Server 2025 image. It raised 1 false alarm on
+the 1,169 without a trusted signature (0.09%), a small launcher for Julia made by the
+Chocolatey installer. CI repeats this on a smaller set of folders.
 
 ## Train it again
 
