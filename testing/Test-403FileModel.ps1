@@ -36,7 +36,9 @@ Write-Host ("Scored {0} programs in {1:N1} s" -f $scored.Count, $timer.Elapsed.T
 
 $timer.Restart()
 $unsigned = @($scored | ForEach-Object -ThrottleLimit 8 -Parallel {
-    if ((Get-AuthenticodeSignature -LiteralPath $_.Path).Status -ne "Valid") { $_ }
+    # Windows Update can delete its own files while this runs. Skip only those.
+    $signature = Get-AuthenticodeSignature -LiteralPath $_.Path -ErrorAction SilentlyContinue
+    if ($signature.Status -ne "Valid" -and (Test-Path -LiteralPath $_.Path)) { $_ }
 })
 Write-Host ("Checked signatures in {0:N1} s" -f $timer.Elapsed.TotalSeconds)
 $alarms = @($unsigned | Where-Object Flagged)
