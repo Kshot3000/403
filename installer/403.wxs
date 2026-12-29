@@ -103,6 +103,12 @@
                 KeyPath="yes" />
         </Component>
 
+        <Component Id="ThirdPartyNotices" Guid="1a2b3c4d-4030-4e11-8a01-40304030403d" Bitness="always64">
+          <File Id="ThirdPartyNoticesTxt"
+                Source="THIRD_PARTY_NOTICES.txt"
+                KeyPath="yes" />
+        </Component>
+
         <Component Id="LicenseText" Guid="1a2b3c4d-4030-4e11-8a01-40304030403b" Bitness="always64">
           <File Id="LicenseTxt"
                 Name="LICENSE.txt"
@@ -225,6 +231,7 @@
       <ComponentRef Id="AskBinary" />
       <ComponentRef Id="UninstallCleanupScript" />
       <ComponentRef Id="LicenseText" />
+      <ComponentRef Id="ThirdPartyNotices" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="DataRootDir" />
       <ComponentRef Id="VaultFolder" />

@@ -22,6 +22,8 @@ python3 installer/tests/test_installer.py
 
 These tests check XML validity, required identifiers, SYSTEM DACL / SDDL markers, install-folder ACLs, MajorUpgrade / uninstall cleanup hooks, vault preservation, and script hygiene (no download cradles, no remote URLs). They do **not** produce an MSI.
 
+`THIRD_PARTY_NOTICES.txt` holds the licenses of the libraries inside 403 and is installed next to it. After a dependency changes, write it again with `python installer/third_party_notices.py`. CI fails when it is out of date.
+
 ## Windows 10/11 verification (required hardware)
 
 On a clean Windows 10/11 machine with WiX v4, Rust, and Node already installed:

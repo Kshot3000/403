@@ -41,6 +41,7 @@ jobs:
           python -m pip install -r starter_scaffold/ml_pipeline/requirements.txt
           (cd starter_scaffold/ml_pipeline && python -m pytest -q tests)
           python installer/tests/test_installer.py
+          python installer/third_party_notices.py --check
           python evals/tier2_redteam/run_offline_evals.py
 
   windows-tests:

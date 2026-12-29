@@ -70,4 +70,5 @@ local-ai-pc-security-starter/
 403 is free software under the [MIT License](LICENSE). Anyone may use, change,
 share or sell it, as long as they keep the license notice.
 
-Libraries and AI models that 403 uses keep their own licenses.
+Libraries and AI models that 403 uses keep their own licenses. The installer
+includes [the full list](installer/THIRD_PARTY_NOTICES.txt).
