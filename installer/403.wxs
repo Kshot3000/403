@@ -34,6 +34,12 @@
                            RebootPrompt="no"
                            Timeout="8" />
 
+    <util:CloseApplication Id="Close403Ask"
+                           Target="403-ask.exe"
+                           TerminateProcess="5"
+                           RebootPrompt="no"
+                           Timeout="1" />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="403">
         <Component Id="InstallFolderAcl" Guid="1a2b3c4d-4030-4e11-8a01-403040304039" Bitness="always64">
@@ -81,6 +87,13 @@
         <Component Id="DesktopBinary" Guid="1a2b3c4d-4030-4e11-8a01-403040304032" Bitness="always64">
           <File Id="DesktopExe"
                 Source="..\ui\desktop\target\release\403.exe"
+                KeyPath="yes" />
+        </Component>
+
+        <!-- Answers questions about an alert, once the person downloads the chat model. -->
+        <Component Id="AskBinary" Guid="1a2b3c4d-4030-4e11-8a01-40304030403c" Bitness="always64">
+          <File Id="AskExe"
+                Source="..\ask\target\release\403-ask.exe"
                 KeyPath="yes" />
         </Component>
 
@@ -209,6 +222,7 @@
       <ComponentRef Id="InstallFolderAcl" />
       <ComponentRef Id="ServiceBinary" />
       <ComponentRef Id="DesktopBinary" />
+      <ComponentRef Id="AskBinary" />
       <ComponentRef Id="UninstallCleanupScript" />
       <ComponentRef Id="LicenseText" />
       <ComponentRef Id="StartMenuShortcut" />

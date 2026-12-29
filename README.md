@@ -7,6 +7,7 @@ Everything runs on the PC, and nothing is sent to a cloud service:
 1. **Rules** watch what programs do. They freeze a program that scrambles many files quickly, and warn about password theft, deleted backups and other attack commands.
 2. **A detection model** checks the file of each unsigned program when it starts, and warns when it looks like known malware. On newer programs than it was trained on, it caught 87.5% of the harmful ones and flagged 0.3% of the safe ones. See [the full results and limits](starter_scaffold/ml_pipeline/file_model/README.md).
 3. **Written explanations** say what each alert means and what to do.
+4. **An optional chat model** (Gemma 4 E4B, a 5 GB download that you start yourself) answers questions about an alert on the PC. It only explains, and never decides what 403 blocks. See [how it was chosen](evals/alert_chat/README.md).
 
 A model that scores behavior (`tier1_onnx.rs`) and one that reviews alerts (`tier2_slm.rs`) are in the code, but no model for either ships yet.
 

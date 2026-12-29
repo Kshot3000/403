@@ -1,5 +1,7 @@
 import { RollbackRejectedError } from "./errors";
 import type {
+  ChatAction,
+  ChatStatus,
   ContainmentLedgerRecord,
   DesktopSnapshot,
   IncidentRecord,
@@ -271,6 +273,25 @@ export class MockBridge {
         models_dir: String.raw`C:\ProgramData\403\models`,
       },
     };
+  }
+
+  chatStatus: ChatStatus = {
+    phase: "missing",
+    done_bytes: 0,
+    total_bytes: 4_977_171_584,
+    problem: null,
+    answer: { id: 0, text: "", running: false },
+  };
+
+  /** Stands in for the download and the model, one step per action. */
+  chat(action: ChatAction): ChatStatus {
+    const status = structuredClone(this.chatStatus);
+    if (action === "download") Object.assign(status, { phase: "ready", done_bytes: status.total_bytes });
+    if (action === "remove") Object.assign(status, { phase: "missing", done_bytes: 0 });
+    if (action === "ask") {
+      status.answer = { id: status.answer.id + 1, text: "This is a sample answer from the preview.", running: false };
+    }
+    return (this.chatStatus = status);
   }
 
   listContainmentActions(limit = 50): ContainmentLedgerRecord[] {

@@ -1,6 +1,6 @@
 # 403 WiX v4 MSI installer
 
-Packages `403d.exe` (`403Service` as `LocalSystem`) and `403.exe` (Tauri v2 tray UI).
+Packages `403d.exe` (`403Service` as `LocalSystem`), `403.exe` (Tauri v2 tray UI) and `403-ask.exe` (runs the optional chat model).
 
 Canonical identifiers used by `403.wxs` and the verification scripts:
 
@@ -35,6 +35,8 @@ msiexec /x .\installer\out\403.msi
 ```
 
 Upgrade (`msiexec /i` over an older 403 MSI) must keep `C:\ProgramData\403\Vault\`, models, and baseline data, and must not drop active `403-Block-<PID>` firewall rules. Full uninstall stops `403.exe`, removes `403-Block-*` rules, unregisters `403Service`, and leaves the SYSTEM-only vault in place.
+
+Uninstall also leaves the optional chat model, which 403 keeps in `%LOCALAPPDATA%\403\chat`. Delete it on the Privacy page first to free the 5 GB.
 
 Still needs Windows hardware:
 

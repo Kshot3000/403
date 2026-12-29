@@ -1,0 +1,11 @@
+# Without these the model answers many times slower. 403.exe checks for them first.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static,+avx2,+fma,+bmi2,+f16c"]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-Ctarget-feature=+avx2,+fma,+bmi2,+f16c"]
+
+# Build the C++ runtime in, so that the PC doesn't need the Visual C++ package.
+[env]
+LLAMA_STATIC_CRT = "1"
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"

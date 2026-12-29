@@ -1,4 +1,5 @@
 import { ReviewOutcomes } from "./ReviewOutcomes";
+import { AlertChat, ChatModelSettings } from "./AlertChat";
 import { AlertTreeView } from "./AlertTreeView";
 import { reviewEnabled, reviewSummary, scoringSummary } from "./state/scoring";
 import { useEffect, useRef, useState } from "react";
@@ -374,6 +375,7 @@ function Alerts({
                   <small>Advisory only. Review the original alert before acting.</small>
                 </aside>
               ) : null}
+              {hideAssessments ? null : <AlertChat alert={incident.alert} related={related} />}
               {related.map((action) => (
                 <p className="meta" key={action.action_id}>
                   Ledger {action.action_id} · {action.action_kind.replaceAll("_", " ")} ·{" "}
@@ -489,8 +491,10 @@ function Settings({ snapshot, saving, onHide }: {
         )}
       </dl>
       <p className="banner">
-        403 works offline. It sends nothing from this PC and downloads nothing.
+        403 works offline and sends nothing from this PC. The only thing it can download is the chat
+        model, and only if you ask for it.
       </p>
+      <ChatModelSettings />
     </section>
   );
 }

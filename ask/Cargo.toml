@@ -1,0 +1,23 @@
+[package]
+name = "ask"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Answers questions about a 403 alert with a model on this PC"
+
+# Its own workspace, so that building llama.cpp does not slow the other builds.
+[workspace]
+
+[[bin]]
+name = "403-ask"
+path = "src/main.rs"
+
+[dependencies]
+# Builds llama.cpp (MIT) from source. MIT OR Apache-2.0.
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["sampler"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = true

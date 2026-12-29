@@ -59,6 +59,19 @@ if (-not (Test-Path -LiteralPath $serviceExe)) {
     Add-Pass "Service binary present: $serviceExe"
 }
 
+$askExe = Join-Path $InstallDir "403-ask.exe"
+if (-not (Test-Path -LiteralPath $askExe)) {
+    Add-Failure "Chat helper missing: $askExe"
+} else {
+    # Without a model it stops with exit code 1. A missing DLL gives a different code.
+    $ask = Start-Process -FilePath $askExe -WindowStyle Hidden -PassThru -Wait
+    if ($ask.ExitCode -eq 1) {
+        Add-Pass "Chat helper starts"
+    } else {
+        Add-Failure "Chat helper does not start (exit code $($ask.ExitCode))"
+    }
+}
+
 $cleanup = Join-Path $InstallDir "Invoke-403UninstallCleanup.ps1"
 if (-not (Test-Path -LiteralPath $cleanup)) {
     Add-Failure "Uninstall cleanup script missing: $cleanup"
