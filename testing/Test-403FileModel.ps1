@@ -11,7 +11,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Scorer,
-    [string[]]$Folder = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, "$env:SystemDrive\hostedtoolcache", $env:USERPROFILE),
+    [string[]]$Folder = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, "$env:SystemDrive\hostedtoolcache"),
     [double]$MaxFalseAlarmPercent = 1.0
 )
 
