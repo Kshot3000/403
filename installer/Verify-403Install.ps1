@@ -79,6 +79,14 @@ if (-not (Test-Path -LiteralPath $cleanup)) {
     Add-Pass "Uninstall cleanup script present"
 }
 
+foreach ($name in "LICENSE.txt", "THIRD_PARTY_NOTICES.txt") {
+    if (Test-Path -LiteralPath (Join-Path $InstallDir $name)) {
+        Add-Pass "$name present"
+    } else {
+        Add-Failure "$name missing"
+    }
+}
+
 function Test-UsersCannotWrite {
     param([string]$Path, [string]$Label)
     if (-not (Test-Path -LiteralPath $Path)) {
