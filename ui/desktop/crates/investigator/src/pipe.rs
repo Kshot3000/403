@@ -9,7 +9,8 @@ impl Service for Pipe {
     #[cfg(windows)]
     fn ask(&self, request: &IpcRequest) -> Result<IpcResponse, String> {
         use std::io::Write;
-        const ERROR_PIPE_BUSY: i32 = 231;
+        // The service can be busy, or between two connections, for a moment.
+        // Giving up then would leave a case without its verdict.
         let mut tries = 0;
         let mut pipe = loop {
             let opened = std::fs::OpenOptions::new()
@@ -18,7 +19,7 @@ impl Service for Pipe {
                 .open(common::IPC_PIPE_NAME);
             match opened {
                 Ok(pipe) => break pipe,
-                Err(why) if why.raw_os_error() == Some(ERROR_PIPE_BUSY) && tries < 20 => {
+                Err(_) if tries < 12 => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }

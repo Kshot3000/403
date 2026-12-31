@@ -279,7 +279,7 @@ impl Work<'_> {
     fn with_one_answer(&mut self, model: &Model<'_>) -> Result<CaseVerdict, Stopped> {
         let helper = model.choice.provider.style() == Style::Helper;
         let evidence = self.all_evidence(helper)?;
-        let system = prompt::for_one_answer();
+        let system = prompt::for_one_answer(!helper);
         let form = prompt::verdict_form();
         let mut correction = String::new();
         loop {

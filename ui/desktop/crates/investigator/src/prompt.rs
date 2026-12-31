@@ -53,7 +53,9 @@ Its fields, in this order:
 harmful, and what to do.
 - verdict: \"benign\", \"suspicious\" or \"malicious\".
 - confidence: how sure you are of that verdict, from 50 (a guess) to 100 (certain).
-- headline: at most 12 words that say what the program did.
+- headline: at most 12 words that say what the program did.";
+
+const RULE_FIELD: &str = "
 - rule: after a malicious verdict, how to spot this attack again. program and \
 parent are file names, folder is a part of the program's folder, and \
 command_contains lists pieces of the command that normal use does not have. \
@@ -72,8 +74,10 @@ pub(crate) fn for_tools() -> String {
     format!("{TASK}{TOOLS_PART}")
 }
 
-pub(crate) fn for_one_answer() -> String {
-    format!("{TASK}{ONE_ANSWER_PART}")
+/// The model in 403 is too small to write a good rule, so it isn't asked for one.
+pub(crate) fn for_one_answer(with_rule: bool) -> String {
+    let rule = if with_rule { RULE_FIELD } else { "" };
+    format!("{TASK}{ONE_ANSWER_PART}{rule}")
 }
 
 /// The form of an answer. Strict modes need every field to be required.
@@ -157,13 +161,11 @@ pub(crate) fn facts(facts: &[EvidenceFact]) -> String {
 /// The form of an answer as a llama.cpp grammar, for the model in 403. Its
 /// limits keep a small model from going on for ever.
 pub(crate) const GRAMMAR: &str = r#"
-root ::= "{\"cited\":[" id ("," id){0,5} "],\"explanation\":" long ",\"verdict\":" verdict ",\"confidence\":" number ",\"headline\":" short ",\"rule\":{\"program\":" name ",\"parent\":" name ",\"folder\":" name ",\"command_contains\":[" (piece ("," piece){0,2})? "]}}"
+root ::= "{\"cited\":[" id ("," id){0,5} "],\"explanation\":" long ",\"verdict\":" verdict ",\"confidence\":" number ",\"headline\":" short "}"
 id ::= "\"" [a-z_]{4,14} "." [0-9]{1,2} "\""
 verdict ::= "\"benign\"" | "\"suspicious\"" | "\"malicious\""
 number ::= "100" | [5-9] [0-9]
 long ::= "\"" char{20,420} "\""
 short ::= "\"" char{5,100} "\""
-name ::= "\"" char{0,60} "\""
-piece ::= "\"" char{4,80} "\""
 char ::= [^"\\\x00-\x1f\x7f] | "\\" ["\\]
 "#;
