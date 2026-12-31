@@ -20,7 +20,8 @@ NAMES = {"files_changed": "Files changed in a minute", "files_renamed": "Files r
          "new_extension": "New file ending", "scrambled": "Randomness of the new contents",
          "folder": "Folder of those files", "internet_addresses": "Internet addresses contacted",
          "new_files": "Kind of new files"}
-# What the service does with the answer (see submit in guard/cases.rs).
+# What the service does with the answer (see submit in guard/cases.rs). While it asks,
+# a program stays as it was: frozen, or running if the rule only warns.
 RANSOM = "many files changed quickly with scrambled contents"  # As in cases.py.
 DOES = {"malicious": "stays frozen", "benign": "runs on", "suspicious": "asks"}
 RIGHT = {"harmful": "malicious", "harmless": "benign", "unsure": "suspicious"}

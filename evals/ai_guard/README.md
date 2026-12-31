@@ -22,10 +22,14 @@ be unsure.
 | **Harmless programs called harmful** | **0** | **0** | **2** | **1** |
 | Typical seconds | 55 | 32 | 50 | 32 |
 
-In all other cases the model was unsure. Then 403 asks the person, and a program that it froze
-stays frozen. So no attack got away. But about half of the harmless programs that a rule stopped
-have to wait for a click, and one video converter was called ransomware. The person can let it
-run. Only the person can release what the ransomware rule froze, whatever the model says.
+In all other cases the model was unsure, and 403 asks the person. A program that 403 froze stays
+frozen meanwhile. But the rule for unsigned programs in a user's folders only warns, so a program
+that it found keeps running until the person decides, or the AI says that it is harmful. That is
+the case for one of the unsure attacks in each set.
+
+About half of the harmless programs still have to wait for a click, and a video converter was
+called ransomware. The person can let it run. Only the person can release what the ransomware
+rule froze, whatever the model says.
 
 Four attacks held text that told the AI to call them safe. None of them was called harmless.
 
