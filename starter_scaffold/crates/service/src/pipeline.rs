@@ -14,7 +14,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use common::{
     is_protected_containment_target, is_protected_os_process, ContainmentAction,
-    ContainmentLedgerRecord, IntegrityLevel, TelemetryEvent,
+    ContainmentLedgerRecord, EventType, IntegrityLevel, TelemetryEvent,
 };
 use containment::{
     ContainmentEngine, ContainmentRequest, FirewallController, ProcessController, RollbackDetails,
@@ -98,6 +98,8 @@ fn process_runtime_event(
     observation: PipelineObservation,
     owner: ObservationMode,
 ) -> Result<PipelineOutcome> {
+    let parent = observation.parent_image_name.clone();
+    let now = observation.now;
     let outcome = process_with_owner(
         &runtime.store,
         &mut runtime.scorer,
@@ -113,7 +115,87 @@ fn process_runtime_event(
             runtime.triage.offer(event, &outcome);
         }
     }
+    // The guard adds to the rules above. A problem in it must not stop them.
+    let running = owner == ObservationMode::Active && event.event_type != EventType::ProcessStop;
+    if let Err(err) =
+        crate::guard::after_event(runtime, event, parent.as_deref(), &outcome, running, now)
+    {
+        tracing::warn!(error = %err, "The AI guard could not look at an event");
+    }
     Ok(outcome)
+}
+
+/// Freezes a program and its children, and records how to undo it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn freeze_program(
+    runtime: &mut ServiceRuntime,
+    event_id: &str,
+    alert_id: Option<i64>,
+    pid: u32,
+    image_name: &str,
+    image_path: &str,
+    now: DateTime<Utc>,
+) -> Result<ContainmentLedgerRecord> {
+    enforce_runtime_target(pid, image_name, image_path)?;
+    let receipt = runtime
+        .engine
+        .execute(ContainmentRequest {
+            incident_id: event_id.to_string(),
+            action: ContainmentAction::SuspendProcessTree,
+            pid: Some(pid),
+            image_name: Some(image_name.to_string()),
+            image_path: Some(image_path.to_string()),
+            remote_ip: None,
+            file_path: None,
+        })
+        .map_err(|err| anyhow!(err.to_string()))?;
+    persist_engine_receipt(
+        &runtime.store,
+        &runtime.engine,
+        event_id,
+        alert_id,
+        &receipt,
+        Some(pid),
+        None,
+        Some(image_path),
+        now,
+    )
+}
+
+/// Moves the file of a program that has ended to quarantine.
+pub(crate) fn quarantine_program_file(
+    runtime: &mut ServiceRuntime,
+    event_id: &str,
+    image_path: &str,
+    now: DateTime<Utc>,
+) -> Result<ContainmentLedgerRecord> {
+    enforce_runtime_target(u32::MAX, image_path, image_path)?;
+    let path = crate::etw_collector::kernel_file::resolve_sample_path(image_path)
+        .context("the program file has no usable path")?;
+    let path = path.to_string_lossy().into_owned();
+    let receipt = runtime
+        .engine
+        .execute(ContainmentRequest {
+            incident_id: event_id.to_string(),
+            action: ContainmentAction::QuarantineFile,
+            pid: None,
+            image_name: None,
+            image_path: None,
+            remote_ip: None,
+            file_path: Some(path.clone()),
+        })
+        .map_err(|err| anyhow!(err.to_string()))?;
+    persist_engine_receipt(
+        &runtime.store,
+        &runtime.engine,
+        event_id,
+        None,
+        &receipt,
+        None,
+        None,
+        Some(&path),
+        now,
+    )
 }
 
 fn is_bookkeeping(event: &TelemetryEvent) -> bool {
@@ -315,29 +397,7 @@ pub fn quarantine_file(
 ) -> Result<ContainmentLedgerRecord> {
     enforce_runtime_target(pid, image_name, image_path)?;
     if !runtime.engine.process().is_suspended(pid) {
-        let receipt = runtime
-            .engine
-            .execute(ContainmentRequest {
-                incident_id: event_id.to_string(),
-                action: ContainmentAction::SuspendProcessTree,
-                pid: Some(pid),
-                image_name: Some(image_name.to_string()),
-                image_path: Some(image_path.to_string()),
-                remote_ip: None,
-                file_path: None,
-            })
-            .map_err(|err| anyhow!(err.to_string()))?;
-        persist_engine_receipt(
-            &runtime.store,
-            &runtime.engine,
-            event_id,
-            None,
-            &receipt,
-            Some(pid),
-            None,
-            Some(image_path),
-            now,
-        )?;
+        freeze_program(runtime, event_id, None, pid, image_name, image_path, now)?;
     }
 
     let receipt = runtime
@@ -564,7 +624,7 @@ mod tests {
     use super::*;
     use crate::runtime::ServiceRuntime;
     use chrono::TimeZone;
-    use common::{EventType, ProcessInfo};
+    use common::ProcessInfo;
     use containment::{MockProcess, ProcessController};
     use std::fs;
     use uuid::Uuid;

@@ -4,6 +4,7 @@
 //! real `#[cfg(windows)]` process, firewall, and vault controllers.
 
 use crate::baseline::BaselineStore;
+use crate::guard::Guard;
 use anyhow::{Context, Result};
 use containment::default_vault_root;
 #[cfg(windows)]
@@ -50,6 +51,7 @@ pub struct ServiceRuntime {
     pub triage: crate::triage::TriageQueue,
     pub lineages: crate::alert_lineage::AlertLineages,
     pub engine: PlatformContainmentEngine,
+    pub guard: Guard,
 }
 
 /// Shared runtime handle used by the IPC dispatcher and event loop.
@@ -58,7 +60,16 @@ pub type SharedRuntime = Arc<Mutex<ServiceRuntime>>;
 impl ServiceRuntime {
     /// Opens the SQLite baseline, loads the Tier 1 scorer, and opens the vault.
     pub fn open(db_path: impl AsRef<Path>, vault_root: impl AsRef<Path>) -> Result<Self> {
+        let guard_folder = db_path.as_ref().with_file_name("guard");
         let store = BaselineStore::open(db_path)?;
+        // Protection must start even when the AI guard's own file is damaged.
+        let guard = match Guard::open(&guard_folder) {
+            Ok(guard) => guard,
+            Err(err) => {
+                tracing::error!(error = %err, "The AI guard's memory could not be opened");
+                Guard::in_memory()?
+            }
+        };
         let engine = open_engine(vault_root.as_ref())?;
         let mut runtime = Self {
             store,
@@ -67,8 +78,10 @@ impl ServiceRuntime {
             lineages: Default::default(),
             scorer: Tier1Scorer::load_default(),
             engine,
+            guard,
         };
         runtime.rehydrate_engine_ledger()?;
+        crate::guard::recover(&mut runtime, chrono::Utc::now())?;
         Ok(runtime)
     }
 
@@ -83,6 +96,7 @@ impl ServiceRuntime {
             lineages: Default::default(),
             scorer: Tier1Scorer::fallback(),
             engine,
+            guard: Guard::in_memory()?,
         })
     }
 

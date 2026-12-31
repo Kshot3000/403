@@ -23,7 +23,7 @@ pub use firewall::{
     firewall_rule_name, sanitize_ip_for_rule, FirewallController, RecordingFirewallController,
 };
 pub use process::{MockProcess, ProcessController, RecordingProcessController};
-pub use vault::{default_vault_root, QuarantineVault, VaultManifest};
+pub use vault::{default_vault_root, restrict_to_system, QuarantineVault, VaultManifest};
 
 #[cfg(windows)]
 pub use firewall::WindowsFirewallController;

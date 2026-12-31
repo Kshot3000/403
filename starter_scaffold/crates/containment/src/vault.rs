@@ -118,7 +118,13 @@ impl QuarantineVault {
         };
         write_manifest(&manifest_path, &manifest)?;
         enforce_system_only_dacl(&manifest_path)?;
-        fs::remove_file(original_path)?;
+        if let Err(err) = fs::remove_file(original_path) {
+            // Windows keeps the file of a running program. Without this, every
+            // try would leave another copy in the vault.
+            let _ = fs::remove_file(&manifest_path);
+            let _ = fs::remove_file(&payload_path);
+            return Err(err.into());
+        }
         Ok(manifest)
     }
 
@@ -362,6 +368,11 @@ fn atomic_restore_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Lets only the service account read `path` and what is created below it.
+pub fn restrict_to_system(path: &Path) -> Result<()> {
+    enforce_system_only_dacl(path)
 }
 
 pub(crate) fn enforce_system_only_dacl(path: &Path) -> Result<()> {

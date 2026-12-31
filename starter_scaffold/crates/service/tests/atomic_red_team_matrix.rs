@@ -60,6 +60,7 @@ impl Lab {
             triage: Default::default(),
             lineages: Default::default(),
             engine,
+            guard: service::guard::Guard::in_memory().expect("guard"),
         };
         let started = t0();
         runtime

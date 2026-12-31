@@ -4,12 +4,14 @@
 //! trained on the public EMBER2024 data, see `ml_pipeline/file_model`.
 
 mod features;
+mod inspect;
 mod pe;
 #[rustfmt::skip]
 mod tables;
 mod trees;
 
 pub use features::{file_features, FILE_FEATURE_COUNT};
+pub use inspect::{inspect, telling_text, FileReport, SectionReport};
 pub use trees::TreeModel;
 
 use std::sync::OnceLock;

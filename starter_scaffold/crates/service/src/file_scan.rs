@@ -1,7 +1,8 @@
 //! Checks the file of each unsigned program that starts with the file model.
 //!
 //! Reading and scoring a file can take a while, so this runs on its own thread
-//! and never delays the rules. It only raises an alert. It never stops a program.
+//! and never delays the rules. It only raises an alert. With the AI guard on,
+//! the alert opens a case, which can freeze the program while an AI checks it.
 
 use crate::baseline::NewAlert;
 use crate::runtime::SharedRuntime;
@@ -18,6 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const RULE_ID: &str = "harmful_file_model";
+const SUMMARY: &str = "The detection model says this unsigned program file looks harmful";
 const QUEUE: usize = 256;
 const MAX_REMEMBERED: usize = 2048;
 /// One alert per file in this time, however often the program starts.
@@ -150,7 +152,8 @@ fn raise_alert(runtime: &SharedRuntime, event: &TelemetryEvent, score: f32) -> R
     let mut runtime = runtime
         .lock()
         .map_err(|_| anyhow!("service runtime lock poisoned"))?;
-    let learning_mode = runtime.store.is_learning_mode(Utc::now())?;
+    let now = Utc::now();
+    let learning_mode = runtime.store.is_learning_mode(now)?;
     let id = runtime.store.insert_scored_alert(
         NewAlert {
             event_id: &event.event_id.to_string(),
@@ -159,7 +162,7 @@ fn raise_alert(runtime: &SharedRuntime, event: &TelemetryEvent, score: f32) -> R
             severity: "high",
             pid: Some(event.process.pid),
             image_name: Some(event.process.image_name.as_str()),
-            summary: "The detection model says this unsigned program file looks harmful",
+            summary: SUMMARY,
             action_taken: if learning_mode {
                 ContainmentAction::LogOnly
             } else {
@@ -174,7 +177,7 @@ fn raise_alert(runtime: &SharedRuntime, event: &TelemetryEvent, score: f32) -> R
         }),
     )?;
     runtime.lineages.record(event, &[id]);
-    Ok(())
+    crate::guard::after_file_alert(&mut runtime, event, SUMMARY, id, now)
 }
 
 #[cfg(test)]

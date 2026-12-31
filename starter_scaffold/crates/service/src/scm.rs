@@ -391,6 +391,7 @@ pub async fn run_event_loop_with_maintenance(
     let scanner = FileScanner::start(Arc::clone(&runtime));
     let mut baseline_tick = maintenance_ticker(config.baseline_interval);
     let mut tree_tick = maintenance_ticker(config.process_tree_interval);
+    let mut guard_tick = maintenance_ticker(Duration::from_secs(1));
 
     loop {
         tokio::select! {
@@ -402,6 +403,14 @@ pub async fn run_event_loop_with_maintenance(
             // Ransomware must not wait behind ordinary telemetry.
             mut event = tree.next_urgent() => {
                 handle_event(&runtime, &tree, &mut event, &mut command_lines, &scanner, &mut health);
+            }
+            // Before telemetry, so that a busy PC can't keep a program frozen.
+            _ = guard_tick.tick() => {
+                if let Ok(mut guard) = runtime.lock() {
+                    if let Err(err) = crate::guard::tick(&mut guard, Utc::now()) {
+                        tracing::warn!(error = %err, "The AI guard's timer failed");
+                    }
+                }
             }
             event = rx.recv() => {
                 let Some(mut event) = event else {
@@ -504,6 +513,7 @@ pub fn run_maintenance_pass(
         .map_err(|_| anyhow!("service runtime lock poisoned"))?;
     let baseline = guard.store.prune_expired_baseline_report(now)?;
     let wal = guard.store.checkpoint_wal_passive()?;
+    guard.guard.prune(now)?;
     Ok(MaintenanceReport {
         at: now,
         baseline,
