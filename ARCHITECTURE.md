@@ -98,7 +98,7 @@ The AI guard lets an AI judge a suspicious program while 403 holds it. The parts
 
 | Verdict | What the service does |
 | --- | --- |
-| Harmful, at least 70% sure | Keeps it frozen, or freezes it. Quarantines the file if the program has already ended. |
+| Harmful, at least 70% sure, on two cited facts with one from outside the alert | Keeps it frozen, or freezes it. Quarantines the file if the program has already ended. |
 | Harmless, at least 70% sure | Releases a program that was frozen for the AI. Never one that the ransomware rule froze. |
 | Anything else | Asks the person. A frozen program stays frozen until they answer. |
 | No answer | Releases it and warns, as without an AI. |

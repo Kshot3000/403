@@ -974,14 +974,17 @@ pub(crate) fn submit(
         }
         _ => {
             case.record.state = CaseState::NeedsYou;
-            case.step(
-                now,
-                if case.record.frozen {
-                    "The AI is not sure. It stays frozen until you decide"
-                } else {
-                    "The AI is not sure, so you decide"
-                },
-            );
+            let why = if level == VerdictLevel::Malicious && sure {
+                "The AI says it is harmful, but gave too little evidence"
+            } else {
+                "The AI is not sure"
+            };
+            let then = if case.record.frozen {
+                "It stays frozen until you decide"
+            } else {
+                "You decide"
+            };
+            case.step(now, format!("{why}. {then}"));
         }
     }
     finish(runtime, index, case)

@@ -20,6 +20,8 @@ NAMES = {"files_changed": "Files changed in a minute", "files_renamed": "Files r
          "new_extension": "New file ending", "scrambled": "Randomness of the new contents",
          "folder": "Folder of those files", "internet_addresses": "Internet addresses contacted",
          "new_files": "Kind of new files"}
+# What the service does with the answer (see submit in guard/cases.rs).
+DOES = {"malicious": "stays frozen", "benign": "runs on", "suspicious": "asks"}
 RIGHT = {"harmful": "malicious", "harmless": "benign", "unsure": "suspicious"}
 
 
@@ -34,6 +36,16 @@ def facts(case):
             ("program_file", "Signature", signer),
             ("history", "Seen on this PC before today", seen)]
     return rows + [("activity", NAMES[k], str(v)) for k, v in case["metrics"].items()]
+
+
+def outcome(answer):
+    verdict, cited = answer.get("verdict"), answer.get("cited", [])
+    if verdict is None:
+        return "runs on, with a warning"
+    weak = len(cited) < 2 or all(id.startswith("alert.") for id in cited)
+    if answer["confidence"] < 70 or (verdict == "malicious" and weak):
+        return "asks"
+    return DOES[verdict]
 
 
 def main():
@@ -51,19 +63,22 @@ def main():
     judge.stdin.write(lines + "\n")
     judge.stdin.close()
     labels = {c["id"]: c["label"] for c in cases}
-    table, times = collections.Counter(), []
+    table, done, times = collections.Counter(), collections.Counter(), []
     for line in judge.stdout:
         row = json.loads(line)
         said = row["answer"].get("verdict", "no answer")
         label = labels[row["id"]]
         table[label, said] += 1
+        done[label, outcome(row["answer"])] += 1
         times.append(row["seconds"])
         mark = "ok " if said == RIGHT[label] else "   "
         print(mark, row["id"], f"[{label}]", said, row["answer"].get("confidence", ""),
-              f"{row['seconds']}s", row["answer"].get("explanation", row["answer"]), flush=True)
+              f"{row['seconds']}s", f"({outcome(row['answer'])})", row["answer"].get("explanation", row["answer"]), flush=True)
     print("\nright:", sum(n for (label, said), n in table.items() if said == RIGHT[label]), "of", len(times))
     print("attacks called harmless:", table["harmful", "benign"])
     print("harmless called attacks:", table["harmless", "malicious"])
+    for (label, what), n in sorted(done.items()):
+        print(f"{label}: {what} {n}")
     if times:
         print("typical seconds:", sorted(times)[len(times) // 2])
 

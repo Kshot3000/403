@@ -11,7 +11,8 @@ from what 403 recorded on this PC.
 
 What your verdict does:
 - malicious: 403 keeps the program frozen until the person decides. If your \
-confidence is below 70, 403 asks the person instead.
+confidence is below 70, or you don't cite at least two facts with one from \
+outside the alert, 403 asks the person instead.
 - benign: 403 lets the program continue.
 - suspicious: 403 asks the person. Use it when the evidence does not settle it, \
 not to avoid a decision.
@@ -48,7 +49,7 @@ const ONE_ANSWER_PART: &str = "
 You get all the evidence at once. Answer with one JSON object and nothing else. \
 Its fields, in this order:
 - cited: a list with the ids of the facts that decide the verdict, such as \
-[\"activity.3\"].
+[\"alert.3\", \"process_tree.1\"].
 - explanation: two or three short sentences. Say what happened, why it is or is not \
 harmful, and what to do.
 - verdict: \"benign\", \"suspicious\" or \"malicious\".
@@ -91,7 +92,7 @@ pub(crate) fn verdict_form() -> Value {
             "cited": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Ids of the facts that decide the verdict, such as activity.3. At least one.",
+                "description": "Ids of the facts that decide the verdict, such as activity.3. At least one, and at least two for a malicious verdict, with one from outside the alert.",
             },
             "explanation": string("Two to four sentences: what happened, why it is or is not harmful, and what to do if anything."),
             "verdict": {"type": "string", "enum": ["benign", "suspicious", "malicious"]},

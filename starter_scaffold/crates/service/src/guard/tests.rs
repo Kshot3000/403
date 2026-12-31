@@ -392,6 +392,8 @@ fn an_unsure_ai_leaves_it_to_the_person() {
     // The alert alone is not enough to call something harmful.
     let case = answer(&["alert.1", "alert.4"], 99).unwrap();
     assert_eq!(case.state, CaseState::NeedsYou);
+    let last = &case.steps.last().unwrap().text;
+    assert!(last.contains("too little evidence"), "{last}");
     assert!(pc.frozen(10));
 
     // A second look that fails must not let it go.

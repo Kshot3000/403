@@ -142,6 +142,14 @@ pub enum Ask {
     },
 }
 
+struct Busy<'a>(&'a Worker);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.state().running -= 1;
+    }
+}
+
 impl Worker {
     pub fn new(parts: Parts) -> Self {
         let choice = std::fs::read(&parts.file)
@@ -229,8 +237,9 @@ impl Worker {
         self.state().running += 1;
         let worker = self.clone();
         Some(thread::spawn(move || {
+            // Counts down after a crash too, or no case would be taken again.
+            let _busy = Busy(&worker);
             worker.look_into(&claim, &choice, &key);
-            worker.state().running -= 1;
         }))
     }
 
