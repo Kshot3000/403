@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub mod guard;
 pub mod identifiers;
 pub mod ipc;
+pub mod meaning;
 
 pub use identifiers::{
     is_lolbin_image, is_office_or_browser_image, is_protected_containment_target,

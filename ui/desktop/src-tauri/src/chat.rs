@@ -278,14 +278,16 @@ impl Chat {
         }
     }
 
-    /// Frees the disk space. Only touches the two files this module writes.
+    /// Frees the disk space. Only touches files that 403 writes. The last one is
+    /// what `403-ask.exe` keeps to start faster.
     pub fn remove(&self) {
         let mut state = self.state();
         if state.busy.is_some() || state.answering || state.investigator.is_some() {
             return;
         }
         state.problem = None;
-        for file in [&self.file, &self.partial] {
+        let notes = self.file.with_extension("guard");
+        for file in [&self.file, &self.partial, &notes] {
             if file.exists() && fs::remove_file(file).is_err() {
                 state.problem = Some(Problem::Disk);
             }
