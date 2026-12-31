@@ -69,6 +69,15 @@ $children = @()
 $status = Invoke-403 @{ op = "set_guard"; settings = @{ enabled = $true; hold = $true } }
 Assert ($status.op -eq "guard" -and $status.status.settings.enabled) "the AI guard can be turned on"
 try {
+    # A learned rule is only kept after a test on 200 normal program starts.
+    for ($i = 0; $i -lt 230; $i++) { & $cmd /d /c "rem normal" }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        Start-Sleep -Milliseconds 500
+        $starts = (Invoke-403 @{ op = "get_guard" }).status.recorded_starts
+    } while ($starts -lt 220 -and (Get-Date) -lt $deadline)
+    Assert ($starts -ge 220) "403 recorded $starts normal program starts"
+
     # An attack, according to the AI.
     $bad = Start-Case "vssadmin delete shadows /all /quiet"
     $children += $bad.child
@@ -104,17 +113,16 @@ try {
     Write-Host "STEPS"
     $reply.case.steps | ForEach-Object { Write-Host "       $($_.at_utc) $($_.text)" }
 
-    # The rule is only kept once enough other program starts were recorded.
     $guard = (Invoke-403 @{ op = "get_guard" }).status
-    Write-Host "RULES  $(@($guard.rules).Count) learned, tested on $($guard.recorded_starts) starts"
-    if (@($guard.rules).Count -gt 0) {
-        $again = Start-Process $cmd -ArgumentList "/d /c `"echo vssadmin delete shadows /all /quiet & ping -n 45 127.0.0.1`"" -PassThru -WindowStyle Hidden
-        $children += $again
-        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-        while (-not (Test-Frozen $again.Id) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
-        Assert (Test-Frozen $again.Id) "the learned rule stops it the next time, without the AI"
-        foreach ($rule in $guard.rules) { Invoke-403 @{ op = "forget_rule"; rule_id = $rule.id } | Out-Null }
-    }
+    Assert (@($guard.rules).Count -eq 1) "it learned one rule, tested on $($guard.rules[0].tested_starts) starts" $guard.rules
+    $again = Start-Process $cmd -ArgumentList "/d /c `"echo vssadmin delete shadows /all /quiet & ping -n 45 127.0.0.1`"" -PassThru -WindowStyle Hidden
+    $children += $again
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while (-not (Test-Frozen $again.Id) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    Assert (Test-Frozen $again.Id) "the learned rule stops it the next time, without the AI"
+    $latest = (Invoke-403 @{ op = "get_guard" }).status.cases[0]
+    Assert ($latest.pid -eq $again.Id -and $latest.stopped_by_rule -eq $guard.rules[0].id -and -not $latest.verdict) "the case names the rule" $latest
+    foreach ($rule in $guard.rules) { Invoke-403 @{ op = "forget_rule"; rule_id = $rule.id } | Out-Null }
 
     # Harmless, according to the AI.
     $good = Start-Case "wevtutil cl security"

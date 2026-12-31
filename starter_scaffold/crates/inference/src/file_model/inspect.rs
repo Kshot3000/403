@@ -122,8 +122,6 @@ const MAX_TEXT_CHARS: usize = 160;
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileReport {
     pub bits: u8,
-    /// Seconds since 1970, as the file claims.
-    pub built: u32,
     pub sections: Vec<SectionReport>,
     pub libraries: usize,
     pub functions: usize,
@@ -167,7 +165,6 @@ pub fn inspect(data: &[u8]) -> Option<FileReport> {
     }
     Some(FileReport {
         bits: if pe.optional.magic == 0x20b { 64 } else { 32 },
-        built: pe.timestamp,
         sections: pe
             .sections
             .iter()

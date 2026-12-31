@@ -221,15 +221,7 @@ impl FileQuestion {
             lines.push(line("Type", "not a Windows program file"));
             return lines;
         };
-        let built = DateTime::from_timestamp(report.built.into(), 0)
-            .map_or_else(|| "unknown".into(), |at| at.format("%Y-%m-%d").to_string());
-        lines.push(line(
-            "Type",
-            format!(
-                "{}-bit Windows program, build date in the file {built}",
-                report.bits
-            ),
-        ));
+        lines.push(line("Type", format!("{}-bit Windows program", report.bits)));
         let sections: Vec<String> = report
             .sections
             .iter()
