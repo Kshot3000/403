@@ -118,4 +118,4 @@ Only the person can end a program. Everything that happens on the AI's word can 
 
 **Models on this PC** get all the evidence in one question, because small ones handle tools badly. The model inside 403 can only answer in a fixed form ([results](evals/ai_guard/README.md)).
 
-**Not covered.** An attacker with administrator rights can switch 403 off. A program that finishes its work before 403 sees it start can't be held in time. Text from the person's own documents isn't collected, but a command line can contain anything, and redaction only knows common ways to write a password.
+**Not covered.** An attacker with administrator rights can switch 403 off. Malware that already runs with the person's rights could take over `403.exe` and answer for the AI or the person, because Windows doesn't separate the programs of one person. A program that finishes its work before 403 sees it start can't be held in time. Text from the person's own documents isn't collected, but a command line can contain anything, and redaction only knows common ways to write a password.

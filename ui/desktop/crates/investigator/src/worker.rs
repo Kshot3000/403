@@ -90,6 +90,9 @@ pub struct Parts {
     pub keys: Box<dyn KeyStore>,
     /// Remembers which model was chosen. Never holds a key.
     pub file: PathBuf,
+    /// Names that online models never get to see.
+    pub person: Option<String>,
+    pub computer: Option<String>,
 }
 
 struct Inner {
@@ -237,10 +240,7 @@ impl Worker {
             id: claim.case.id,
             claim: &claim.claim,
         };
-        let names = Redactor::new(
-            std::env::var("USERNAME").ok(),
-            std::env::var("COMPUTERNAME").ok(),
-        );
+        let names = Redactor::new(self.parts().person.clone(), self.parts().computer.clone());
         let time = if choice.provider.is_hosted() {
             HOSTED_TIME
         } else {

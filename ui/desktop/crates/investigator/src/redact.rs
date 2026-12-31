@@ -3,7 +3,6 @@
 //! This is a best effort. It knows the account name, the PC's name and common
 //! ways to write a password in a command. The names are put back in the answer.
 
-const PERSON: &str = "[person]";
 const COMPUTER: &str = "[pc]";
 const SECRET: &str = "[secret]";
 
@@ -22,6 +21,14 @@ const SECRET_NAMES: &[&str] = &[
     "access_key",
     "bearer",
 ];
+
+/// Each account gets its own word, so that the right name can be put back.
+fn person_word(index: usize) -> String {
+    match index {
+        0 => "[person]".to_string(),
+        _ => format!("[person {}]", index + 1),
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Redactor {
@@ -52,8 +59,8 @@ impl Redactor {
         }
         self.learn_people(text);
         let mut hidden = hide_secrets(text);
-        for person in &self.people {
-            hidden = replace(&hidden, person, PERSON);
+        for (index, person) in self.people.iter().enumerate() {
+            hidden = replace(&hidden, person, &person_word(index));
         }
         if let Some(computer) = &self.computer {
             hidden = replace(&hidden, computer, COMPUTER);
@@ -64,8 +71,8 @@ impl Redactor {
     /// Puts names back, so that a rule fits this PC and the person can read it.
     pub fn show(&self, text: &str) -> String {
         let mut shown = text.to_string();
-        if let Some(person) = self.people.first() {
-            shown = shown.replace(PERSON, person);
+        for (index, person) in self.people.iter().enumerate() {
+            shown = shown.replace(&person_word(index), person);
         }
         if let Some(computer) = &self.computer {
             shown = shown.replace(COMPUTER, computer);
@@ -174,8 +181,9 @@ mod tests {
         let hidden = names.hide(text);
         assert_eq!(
             hidden,
-            r"C:\Users\[person]\AppData\x.exe --host [pc] --by [person], kimvx"
+            r"C:\Users\[person 2]\AppData\x.exe --host [pc] --by [person], kimvx"
         );
+        assert_eq!(names.show(r"\Users\[person 2]\"), r"\Users\kimv\");
         let mut one = Redactor::new(None, None);
         assert_eq!(one.hide(r"c:/users/Zoë K/a"), "c:/users/[person]/a");
         assert_eq!(one.show(r"\Users\[person]\a"), r"\Users\Zoë K\a");

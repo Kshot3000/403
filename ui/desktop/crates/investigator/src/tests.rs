@@ -159,6 +159,8 @@ fn worker(name: &str, web: &Web, pc: &Pc, gemma: fn(&str) -> String) -> Worker {
         helper: Box::new(Gemma(gemma)),
         keys: Box::<Memory>::default(),
         file,
+        person: None,
+        computer: None,
     })
 }
 
@@ -453,6 +455,8 @@ fn worker_at(like: &Worker, web: &Web, pc: &Pc) -> Worker {
         helper: Box::new(Gemma(|_| String::new())),
         keys: Box::<Memory>::default(),
         file: like.parts().file.clone(),
+        person: None,
+        computer: None,
     })
 }
 

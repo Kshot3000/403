@@ -83,8 +83,11 @@ it("says why a model was turned down", async () => {
     answers: [{ title: "A Word file", right: false, verdict, seconds: 3 }],
     trouble: null,
   };
-  await open(async (page) => {
+  await open(async (page, press) => {
     expect(page.textContent).toContain("tiny:1b got a practice case wrong, so 403 won't rely on it.");
+    await press("Close");
+    expect(page.textContent).not.toContain("tiny:1b");
+    expect(page.textContent).toContain("Claude is on guard");
   });
 });
 

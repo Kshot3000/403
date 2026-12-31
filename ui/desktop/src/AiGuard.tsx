@@ -72,11 +72,21 @@ function clock(utc: string): string {
 
 export function AiGuard({ view, problem, send }: ReturnType<typeof useGuard>) {
   const [changing, setChanging] = useState(false);
+  // A failed test stays in view until the person closes it.
+  const [closed, setClosed] = useState(false);
+  const testing = !!view?.exam?.running;
+  useEffect(() => {
+    if (testing) setClosed(false);
+  }, [testing]);
   if (!view) return <p className="meta" role="status">Loading…</p>;
 
   const cases = view.guard?.cases ?? [];
-  const settling = view.exam?.running || (view.exam && !view.exam.passed);
-  const setup = !view.choice || changing || settling;
+  const failed = !!view.exam && !view.exam.passed && !closed;
+  const setup = !view.choice || changing || testing || failed;
+  function close() {
+    setChanging(false);
+    setClosed(true);
+  }
   return (
     <>
       {view.guard && <ShieldPanel view={view} send={send} />}
@@ -84,7 +94,7 @@ export function AiGuard({ view, problem, send }: ReturnType<typeof useGuard>) {
       {cases.filter(needsYou).map((item) => <Finding key={item.id} item={item} send={send} />)}
       {cases.filter(isOpen).map((item) => <Finding key={item.id} item={item} send={send} />)}
       {setup ? (
-        <Setup view={view} send={send} onClose={view.choice && !view.exam?.running ? () => setChanging(false) : undefined} />
+        <Setup view={view} send={send} onClose={view.choice && !testing ? close : undefined} />
       ) : (
         <Options view={view} send={send} onChange={() => setChanging(true)} />
       )}

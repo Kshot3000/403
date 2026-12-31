@@ -16,6 +16,8 @@ pub fn worker(chat: &Chat) -> Worker {
             .unwrap_or_else(std::env::temp_dir)
             .join("403")
             .join("ai-guard.json"),
+        person: std::env::var("USERNAME").ok(),
+        computer: std::env::var("COMPUTERNAME").ok(),
     })
 }
 
