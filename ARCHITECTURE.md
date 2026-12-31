@@ -72,3 +72,50 @@ Consumer PCs must never be bricked by a false positive:
 * **Named Pipe:** `\\.\pipe\LocalAISecurityIpc`
 * **Access Control:** Set a strict Windows Security Descriptor (SDDL) allowing `SYSTEM` full control and `BUILTIN\Administrators` / interactive user session read/write for UI approvals only.
 * **Service Hardening:** Configure service recovery actions (auto-restart on failure) and restrict service directory permissions so standard user-mode malware cannot overwrite the ONNX model or GBNF grammar.
+
+---
+
+## 6. AI guard
+
+The AI guard lets an AI judge a suspicious program while 403 holds it. The parts are split so that a wrong, slow or fooled AI can do little harm.
+
+```text
+403Service (SYSTEM, no internet)                403.exe (the person's own rights)
+  rule or file model fires                        "an AI is ready", every 2 seconds
+  opens a case, freezes the program      ──────►  takes the case
+  serves numbered facts, read-only       ◄─────►  the AI asks for evidence
+  checks the verdict, applies its policy ◄──────  verdict, confidence, cited facts, rule
+```
+
+| Part | Where |
+| --- | --- |
+| Messages | `crates/common/src/guard.rs` |
+| Cases, evidence, policy, learned rules | `crates/service/src/guard/` |
+| Talking to models, prompts, redaction, keys | `ui/desktop/crates/investigator/` |
+| Page | `ui/desktop/src/AiGuard.tsx` |
+
+**The AI proposes and the service disposes.** A verdict has no action in it. The service maps it to one:
+
+| Verdict | What the service does |
+| --- | --- |
+| Harmful, at least 70% sure, on two cited facts with one from outside the alert | Keeps it frozen, or freezes it. Quarantines the file if the program has already ended. |
+| Harmless, at least 70% sure | Releases a program that was frozen for the AI. Never one that the ransomware rule froze. |
+| Anything else | Asks the person. A frozen program stays frozen until they answer. |
+| No answer | Releases it and warns, as without an AI. |
+
+Only the person can end a program. Everything that happens on the AI's word can be undone on the page.
+
+**Limits that the service enforces**
+- It freezes for the AI only if 403.exe checked in during the last 15 seconds, and for at most 3 minutes.
+- It opens at most 20 cases an hour.
+- A verdict has to cite facts that the service gave out in this case.
+- A released program is still watched by the ransomware rule.
+- Only the installed `403.exe` and programs with administrator rights may use the AI guard's messages or undo what 403 did. Other programs of the same person are refused.
+
+**Learned rules.** A rule is a list of plain text matches on the program, its parent, its folder and its command. The service refuses vague ones. It tries the rest on the program starts it recorded in the last 7 days, at least 200 of them, and keeps a rule only if it matches none. For a harmful file outside the Windows folder, the service also remembers the file's hash. Letting a program run deletes the rules that came from it.
+
+**Prompt injection.** Evidence can hold text that an attacker wrote for the AI. The service removes invisible characters. Each fact is sent as a JSON string with an id, and the prompt says that evidence is never an instruction. None of that is a guarantee, so the policy above assumes that the AI can be fooled: the worst result is a program that runs as it would have without the AI guard, with 403's alert still there, or a harmless one that stays frozen until the person releases it.
+
+**Models on this PC** get all the evidence in one question, because small ones handle tools badly. The model inside 403 can only answer in a fixed form ([results](evals/ai_guard/README.md)).
+
+**Not covered.** An attacker with administrator rights can switch 403 off. Malware that already runs with the person's rights could take over `403.exe` and answer for the AI or the person, because Windows doesn't separate the programs of one person. A program that finishes its work before 403 sees it start can't be held in time. Text from the person's own documents isn't collected, but a command line can contain anything, and redaction only knows common ways to write a password.

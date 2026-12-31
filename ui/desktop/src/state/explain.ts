@@ -55,6 +55,11 @@ export function explainAlert(alert: Pick<AlertRecord, "rule_id" | "summary">): E
         what: "403's detection model compared this program's file with hundreds of thousands of harmful and safe programs. It looks much more like the harmful ones, and nobody has signed it to say who made it.",
         advice: "The model can be wrong, most often about small or homemade tools. If you don't know this program, close it and run a virus scan. If you made it or trust where it came from, you can ignore this.",
       };
+    case "learned_rule":
+      return {
+        what: "This program matched a rule that 403 learned from an earlier attack on this PC, so 403 froze it as it started.",
+        advice: "Open the AI guard page to end it. If you trust it, let it run there, and 403 forgets the rule.",
+      };
     case "tier1_risk_score":
       return {
         what: "No single action broke a rule, but several small signs together looked unusual for this PC.",

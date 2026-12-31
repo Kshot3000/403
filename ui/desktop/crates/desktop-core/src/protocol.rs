@@ -56,9 +56,10 @@ impl DesktopRequest {
         }
     }
 
-    /// Convert a locked common request into the desktop envelope.
-    pub fn from_common(request: IpcRequest) -> Self {
-        match request {
+    /// Convert a locked common request into the desktop envelope. AI guard
+    /// requests have their own connection, in the `investigator` crate.
+    pub fn from_common(request: IpcRequest) -> Option<Self> {
+        Some(match request {
             IpcRequest::GetAlertTree { alert_id, event_id } => {
                 Self::GetAlertTree { alert_id, event_id }
             }
@@ -74,7 +75,16 @@ impl DesktopRequest {
             IpcRequest::ResumeProcess { action_id } => Self::ResumeProcess { action_id },
             IpcRequest::RemoveFirewallRule { action_id } => Self::RemoveFirewallRule { action_id },
             IpcRequest::RestoreQuarantine { action_id } => Self::RestoreQuarantine { action_id },
-        }
+            IpcRequest::GetGuard
+            | IpcRequest::SetGuard { .. }
+            | IpcRequest::GetCase { .. }
+            | IpcRequest::ClaimCase { .. }
+            | IpcRequest::CaseEvidence { .. }
+            | IpcRequest::SubmitVerdict { .. }
+            | IpcRequest::FailCase { .. }
+            | IpcRequest::DecideCase { .. }
+            | IpcRequest::ForgetRule { .. } => return None,
+        })
     }
 
     /// Common subset understood by live `403Service`.
@@ -258,6 +268,13 @@ impl DesktopResponse {
             IpcResponse::ContainmentRolledBack { action } => Self::ContainmentRolledBack { action },
             IpcResponse::RollbackRejected { error } => Self::RollbackRejected { error },
             IpcResponse::Error { message } => Self::Error { message },
+            IpcResponse::Guard { .. }
+            | IpcResponse::Case { .. }
+            | IpcResponse::CaseClaimed { .. }
+            | IpcResponse::Evidence { .. }
+            | IpcResponse::GuardRejected { .. } => Self::Error {
+                message: "403Service answered a different question".into(),
+            },
         }
     }
 }
@@ -366,7 +383,7 @@ mod tests {
         for (desktop, common) in cases {
             assert_eq!(desktop.as_common(), Some(common.clone()));
             assert_eq!(encode_decode_as_common_request(&desktop), common);
-            assert_eq!(DesktopRequest::from_common(common), desktop);
+            assert_eq!(DesktopRequest::from_common(common), Some(desktop));
         }
     }
 

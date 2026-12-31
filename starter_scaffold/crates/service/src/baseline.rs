@@ -375,6 +375,41 @@ impl BaselineStore {
         Ok(found.is_some())
     }
 
+    /// When this file was first seen on this PC.
+    pub(crate) fn binary_first_seen(&self, sha256: &str) -> Result<Option<String>> {
+        self.lock()?
+            .query_row(
+                "SELECT first_seen_utc FROM baseline_binaries WHERE sha256 = ?1",
+                params![sha256],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to look up a program file")
+    }
+
+    pub(crate) fn domain_first_seen(&self, domain: &str) -> Result<Option<DateTime<Utc>>> {
+        let first: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT first_seen_utc FROM baseline_domains WHERE domain = ?1",
+                params![domain.trim().to_ascii_lowercase()],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to look up a web address")?;
+        first.as_deref().map(parse_utc).transpose()
+    }
+
+    /// Rule ids of the latest alerts about programs with this file name.
+    pub(crate) fn alerts_about(&self, image_name: &str, limit: u32) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut query = conn.prepare(
+            "SELECT rule_id FROM alerts WHERE image_name = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = query.query_map(params![image_name, limit], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn domain_seen(&self, domain: &str) -> Result<bool> {
         let conn = self.lock()?;
         let found: Option<i64> = conn

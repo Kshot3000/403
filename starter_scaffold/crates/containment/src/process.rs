@@ -40,6 +40,10 @@ pub trait ProcessController {
     /// program, is never treated as released.
     fn is_released(&mut self, pid: u32) -> bool;
 
+    /// Judge these processes again. Used when 403 itself let them continue, so
+    /// that only the owner's word can switch off the ransomware rule.
+    fn forget_released(&mut self, pids: &[u32]);
+
     /// Immediate ransomware fast-path: suspend now, do not wait on Tier 2.
     fn ransomware_fast_path_suspend(&mut self, pid: u32) -> Result<Vec<u32>> {
         self.suspend_process_tree(pid)
@@ -240,6 +244,10 @@ impl ProcessController for RecordingProcessController {
         self.released
             .get(&pid)
             .is_some_and(|released| identities_match(released, &live))
+    }
+
+    fn forget_released(&mut self, pids: &[u32]) {
+        self.released.retain(|pid, _| !pids.contains(pid));
     }
 }
 
@@ -487,6 +495,10 @@ impl ProcessController for WindowsProcessController {
             self.released.remove(&pid);
         }
         same
+    }
+
+    fn forget_released(&mut self, pids: &[u32]) {
+        self.released.retain(|pid, _| !pids.contains(pid));
     }
 
     fn ransomware_fast_path_suspend(&mut self, pid: u32) -> Result<Vec<u32>> {

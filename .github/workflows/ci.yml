@@ -148,6 +148,10 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: ./testing/Test-403LiveService.ps1 -RequireDetections
+      - name: Check that the AI guard holds, reads and judges a real program
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: ./testing/Test-403Guard.ps1
       - name: Uninstall
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh

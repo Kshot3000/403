@@ -12,6 +12,7 @@ pub mod command_line;
 pub mod engine;
 pub mod etw_collector;
 pub(crate) mod file_scan;
+pub mod guard;
 pub mod guardrails;
 pub(crate) mod image_hash;
 pub mod ipc;

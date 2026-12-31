@@ -4,9 +4,11 @@
 //! serving is `#[cfg(windows)]`-gated and requires a Windows 10/11 VM.
 
 use crate::baseline::BaselineStore;
+use crate::guard;
 use crate::runtime::{receipt_from_record, ServiceRuntime, SharedRuntime};
 use anyhow::{Context, Result};
 use chrono::Utc;
+use common::guard::{CaseRecord, GuardRejection, GuardStatus};
 use common::{
     read_frame, write_frame, ContainmentAction, ContainmentLedgerRecord, ContainmentLedgerStatus,
     IpcRequest, IpcResponse, IpcRollbackError, IPC_PIPE_NAME, SERVICE_NAME,
@@ -104,7 +106,124 @@ pub fn handle_request(runtime: &mut ServiceRuntime, request: IpcRequest) -> IpcR
         IpcRequest::RestoreQuarantine { action_id } => {
             rollback_action(runtime, &action_id, Some(ContainmentAction::QuarantineFile))
         }
+        IpcRequest::GetGuard => guard_status(guard::status(runtime, Utc::now())),
+        IpcRequest::SetGuard { settings } => {
+            guard_status(guard::set_settings(runtime, settings, Utc::now()))
+        }
+        IpcRequest::ForgetRule { rule_id } => {
+            guard_status(guard::forget_rule(runtime, rule_id, Utc::now()))
+        }
+        IpcRequest::GetCase { case_id } => guard_case(guard::get(runtime, case_id)),
+        IpcRequest::ClaimCase { investigator, take } => {
+            match guard::claim(runtime, investigator, take, Utc::now()) {
+                Ok(claim) => IpcResponse::CaseClaimed { claim },
+                Err(error) => IpcResponse::GuardRejected { error },
+            }
+        }
+        IpcRequest::SubmitVerdict {
+            case_id,
+            claim,
+            verdict,
+        } => guard_case(guard::submit(runtime, case_id, &claim, verdict, Utc::now())),
+        IpcRequest::FailCase {
+            case_id,
+            claim,
+            failure,
+        } => guard_case(guard::fail(runtime, case_id, &claim, failure, Utc::now())),
+        IpcRequest::DecideCase { case_id, decision } => {
+            guard_case(guard::decide(runtime, case_id, decision, Utc::now()))
+        }
+        // Reads files, so `respond` answers it without the runtime's lock.
+        IpcRequest::CaseEvidence { .. } => IpcResponse::Error {
+            message: "evidence needs a shared runtime".to_string(),
+        },
     }
+}
+
+fn guard_status(answer: Result<GuardStatus, GuardRejection>) -> IpcResponse {
+    match answer {
+        Ok(status) => IpcResponse::Guard { status },
+        Err(error) => IpcResponse::GuardRejected { error },
+    }
+}
+
+fn guard_case(answer: Result<CaseRecord, GuardRejection>) -> IpcResponse {
+    match answer {
+        Ok(case) => IpcResponse::Case { case },
+        Err(error) => IpcResponse::GuardRejected { error },
+    }
+}
+
+/// Who is on the other end of the pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// The installed desktop app, or a program that runs as administrator.
+    Trusted,
+    /// Any other program of a signed-in person.
+    Other,
+}
+
+/// Any program on the PC can open the pipe. Without this check, malware that
+/// 403 froze could have a second program undo the freeze or answer for the AI.
+fn needs_trust(request: &IpcRequest) -> bool {
+    match request {
+        IpcRequest::Ping
+        | IpcRequest::GetStatus
+        | IpcRequest::GetScoringHealth
+        | IpcRequest::GetAlertTree { .. }
+        | IpcRequest::ListAlerts { .. }
+        | IpcRequest::ListQuarantine
+        | IpcRequest::ListContainmentActions { .. } => false,
+        IpcRequest::RollbackContainment { .. }
+        | IpcRequest::ResumeProcess { .. }
+        | IpcRequest::RemoveFirewallRule { .. }
+        | IpcRequest::RestoreQuarantine { .. }
+        // Cases hold the full commands of programs.
+        | IpcRequest::GetGuard
+        | IpcRequest::GetCase { .. }
+        | IpcRequest::SetGuard { .. }
+        | IpcRequest::ClaimCase { .. }
+        | IpcRequest::CaseEvidence { .. }
+        | IpcRequest::SubmitVerdict { .. }
+        | IpcRequest::FailCase { .. }
+        | IpcRequest::DecideCase { .. }
+        | IpcRequest::ForgetRule { .. } => true,
+    }
+}
+
+/// Answers one request from a client.
+pub fn respond(runtime: &SharedRuntime, request: IpcRequest, caller: Caller) -> IpcResponse {
+    if caller == Caller::Other && needs_trust(&request) {
+        tracing::warn!("Refused a request that only the 403 app may make");
+        return IpcResponse::Error {
+            message: "only the installed 403 app or an administrator can do this".to_string(),
+        };
+    }
+    if let IpcRequest::CaseEvidence {
+        case_id,
+        claim,
+        kind,
+    } = request
+    {
+        return match guard::evidence(runtime, case_id, &claim, kind, Utc::now()) {
+            Ok(facts) => IpcResponse::Evidence { facts },
+            Err(error) => IpcResponse::GuardRejected { error },
+        };
+    }
+    match runtime.lock() {
+        Ok(mut runtime) => handle_request(&mut runtime, request),
+        Err(_) => IpcResponse::Error {
+            message: "service runtime lock poisoned".to_string(),
+        },
+    }
+}
+
+/// Undoes one action for the service itself, whatever its kind.
+pub(crate) fn undo(
+    runtime: &mut ServiceRuntime,
+    action_id: &str,
+) -> std::result::Result<ContainmentLedgerRecord, IpcRollbackError> {
+    rollback_action_inner(runtime, action_id, None)
 }
 
 fn status_response(runtime: &ServiceRuntime) -> Result<IpcResponse> {
@@ -125,7 +244,10 @@ fn rollback_action(
     expected: Option<ContainmentAction>,
 ) -> IpcResponse {
     match rollback_action_inner(runtime, action_id, expected) {
-        Ok(action) => IpcResponse::ContainmentRolledBack { action },
+        Ok(action) => {
+            guard::person_undid(runtime, action_id, Utc::now());
+            IpcResponse::ContainmentRolledBack { action }
+        }
         Err(error) => IpcResponse::RollbackRejected { error },
     }
 }
@@ -237,12 +359,7 @@ pub fn serve_stream<S: Read + Write>(stream: &mut S, runtime: &SharedRuntime) ->
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(err) => return Err(err).context("failed to read IPC request"),
         };
-        let response = {
-            let mut guard = runtime
-                .lock()
-                .map_err(|_| anyhow::anyhow!("service runtime lock poisoned"))?;
-            handle_request(&mut guard, request)
-        };
+        let response = respond(runtime, request, Caller::Trusted);
         write_frame(stream, &response).context("failed to write IPC response")?;
     }
 }
@@ -298,13 +415,22 @@ mod windows_pipe {
     use super::*;
     use anyhow::bail;
     use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
-    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     pub async fn serve(runtime: SharedRuntime) -> Result<()> {
         tracing::info!(
@@ -421,22 +547,75 @@ mod windows_pipe {
         }
     }
 
+    /// The client stays connected while this runs, so its process id is its own.
+    fn caller_of(pipe: &NamedPipeServer) -> Caller {
+        // A build from source has its two programs in different folders.
+        if cfg!(debug_assertions) {
+            return Caller::Trusted;
+        }
+        let mut pid = 0;
+        if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
+            return Caller::Other;
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Caller::Other;
+        }
+        let trusted = is_desktop_app(process) || is_elevated(process);
+        unsafe { CloseHandle(process) };
+        if trusted {
+            Caller::Trusted
+        } else {
+            Caller::Other
+        }
+    }
+
+    /// Only administrators can put a program in the folder of this service.
+    fn is_desktop_app(process: HANDLE) -> bool {
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let ok =
+            unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) };
+        let Ok(expected) = std::env::current_exe() else {
+            return false;
+        };
+        let expected = expected.with_file_name(common::UI_BINARY);
+        let found = String::from_utf16_lossy(&buffer[..(length as usize).min(buffer.len())]);
+        ok != 0 && found.eq_ignore_ascii_case(&expected.to_string_lossy())
+    }
+
+    fn is_elevated(process: HANDLE) -> bool {
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut size = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&raw mut elevation).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut size,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+
     async fn serve_connected(
         mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
         runtime: SharedRuntime,
     ) -> Result<()> {
+        let caller = caller_of(&pipe);
         loop {
             let request: IpcRequest = match read_frame_async(&mut pipe).await {
                 Ok(request) => request,
                 Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(err) => return Err(err).context("failed to read named pipe request"),
             };
-            let response = {
-                let mut guard = runtime
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("service runtime lock poisoned"))?;
-                handle_request(&mut guard, request)
-            };
+            let response = respond(&runtime, request, caller);
             write_frame_async(&mut pipe, &response).await?;
         }
     }

@@ -3,6 +3,10 @@
 //! Frames are a little-endian `u32` payload length followed by a UTF-8 JSON
 //! body. The same codec works over in-memory streams and Windows named pipes.
 
+use crate::guard::{
+    CaseClaim, CaseDecision, CaseFailure, CaseRecord, CaseVerdict, EvidenceFact, EvidenceKind,
+    GuardRejection, GuardSettings, GuardStatus, Investigator,
+};
 use crate::ContainmentAction;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -145,6 +149,42 @@ pub enum IpcRequest {
     RestoreQuarantine {
         action_id: String,
     },
+    /// AI guard settings, recent cases and learned rules.
+    GetGuard,
+    SetGuard {
+        settings: GuardSettings,
+    },
+    /// One case with every fact that was collected for it.
+    GetCase {
+        case_id: u64,
+    },
+    /// Says that an investigator is running. With `take`, also asks for work.
+    ClaimCase {
+        investigator: Investigator,
+        take: bool,
+    },
+    CaseEvidence {
+        case_id: u64,
+        claim: String,
+        kind: EvidenceKind,
+    },
+    SubmitVerdict {
+        case_id: u64,
+        claim: String,
+        verdict: CaseVerdict,
+    },
+    FailCase {
+        case_id: u64,
+        claim: String,
+        failure: CaseFailure,
+    },
+    DecideCase {
+        case_id: u64,
+        decision: CaseDecision,
+    },
+    ForgetRule {
+        rule_id: u64,
+    },
 }
 
 /// Selected backend only. This is independent of the last evaluation result
@@ -255,6 +295,21 @@ pub enum IpcResponse {
     },
     RollbackRejected {
         error: IpcRollbackError,
+    },
+    Guard {
+        status: GuardStatus,
+    },
+    Case {
+        case: CaseRecord,
+    },
+    CaseClaimed {
+        claim: Option<CaseClaim>,
+    },
+    Evidence {
+        facts: Vec<EvidenceFact>,
+    },
+    GuardRejected {
+        error: GuardRejection,
     },
     Error {
         message: String,

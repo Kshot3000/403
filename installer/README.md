@@ -38,7 +38,7 @@ msiexec /x .\installer\out\403.msi
 
 Upgrade (`msiexec /i` over an older 403 MSI) must keep `C:\ProgramData\403\Vault\`, models, and baseline data, and must not drop active `403-Block-<PID>` firewall rules. Full uninstall stops `403.exe`, removes `403-Block-*` rules, unregisters `403Service`, and leaves the SYSTEM-only vault in place.
 
-Uninstall also leaves the optional chat model, which 403 keeps in `%LOCALAPPDATA%\403\chat`. Delete it on the Privacy page first to free the 5 GB.
+Uninstall also leaves the optional chat model, which 403 keeps in `%LOCALAPPDATA%\403\chat`. Delete it on the Privacy page first to free the 5 GB. API keys for the AI guard stay in Windows Credential Manager, under names that start with `403 AI guard/`. Delete them on the AI guard page or in Credential Manager.
 
 Still needs Windows hardware:
 
