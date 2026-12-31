@@ -66,7 +66,7 @@ impl Journal {
                     started: event.timestamp_utc,
                     ended: None,
                     name: process.image_name.clone(),
-                    path: process.image_path.clone(),
+                    path: super::evidence::drive_path(&process.image_path).into_owned(),
                     command: None,
                     signed: process.is_signed,
                     signer: process.signer_name.clone(),

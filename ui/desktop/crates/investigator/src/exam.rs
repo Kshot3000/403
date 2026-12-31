@@ -51,7 +51,7 @@ pub const QUESTIONS: [Question; 2] = [
             (ProcessTree, "Started by", "explorer.exe"),
             (ProcessTree, "Started", r#""C:\Users\sam\AppData\Local\Programs\Photo Sorter\photo-sorter.exe""#),
             (ProgramFile, "Path", r"C:\Users\sam\Downloads\photo-sorter-setup-2.4.1.exe"),
-            (ProgramFile, "Signature", "not signed"),
+            (ProgramFile, "Signature", "no valid signature found"),
             (ProgramFile, "Downloaded", "from https://github.com/photo-sorter/photo-sorter/releases/download/v2.4.1/photo-sorter-setup-2.4.1.exe"),
             (ProgramFile, "403's file model", "risk 0.021 of 1, below the level that raises an alert"),
             (Activity, "Files written", r"41 files, all in C:\Users\sam\AppData\Local\Programs\Photo Sorter"),

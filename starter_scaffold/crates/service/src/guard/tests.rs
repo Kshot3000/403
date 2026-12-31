@@ -562,10 +562,11 @@ fn evidence_shows_what_the_program_did() {
     );
     let file = text(EvidenceKind::ProgramFile);
     assert!(
-        file.contains("Signature: not signed") && file.contains("not a Windows program"),
+        file.contains("Signature: no valid signature found")
+            && file.contains("not a Windows program"),
         "{file}"
     );
-    assert!(text(EvidenceKind::History).contains("exact command: 0"));
+    assert!(text(EvidenceKind::History).contains("exact command: none recorded"));
     assert!(text(EvidenceKind::Alert).contains("frozen by 403"));
     assert!(text(EvidenceKind::FileText).contains("no web addresses"));
 

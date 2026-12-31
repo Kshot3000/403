@@ -24,7 +24,7 @@ RIGHT = {"harmful": "malicious", "harmless": "benign", "unsure": "suspicious"}
 
 
 def facts(case):
-    signer = f"signed by {case['signer']}" if case["signer"] else "not signed"
+    signer = f"signed by {case['signer']}" if case["signer"] else "no valid signature found"
     seen = "yes, often" if case["seen"] else "no"
     rows = [("alert", "What it found", case["rule"]),
             ("alert", "Program", case["program"].rsplit("\\", 1)[-1]),

@@ -18,8 +18,11 @@ $ErrorActionPreference = "Stop"
 $ai = @{ provider = "test"; model = "test-script" }
 $cmd = "$env:SystemRoot\System32\cmd.exe"
 
-function Assert($Condition, [string]$What) {
-    if (-not $Condition) { throw "FAIL  $What" }
+function Assert($Condition, [string]$What, $Reply) {
+    if (-not $Condition) {
+        if ($Reply) { $Reply | ConvertTo-Json -Depth 8 | Write-Host }
+        throw "FAIL  $What"
+    }
     Write-Host "PASS  $What"
 }
 
@@ -79,6 +82,9 @@ try {
         if ($kind -eq "alert") {
             Assert (($reply.facts.value -join " ") -match "vssadmin delete shadows") "the alert has the command"
         }
+        if ($kind -eq "program_file") {
+            Assert (($reply.facts.value -join " ") -match "[A-Z]:\\Windows\\System32\\cmd\.exe") "its path has a drive letter"
+        }
     }
     $stranger = Invoke-403 @{ op = "case_evidence"; case_id = $bad.case.id; claim = "wrong"; kind = "alert" }
     Assert ($stranger.op -eq "guard_rejected") "another claim is refused"
@@ -86,8 +92,8 @@ try {
     Assert ($reply.error.code -eq "bad_verdict") "a made-up fact is refused: $($reply.error.message)"
 
     $rule = @{ program = "cmd.exe"; command_contains = @("vssadmin delete shadows /all /quiet") }
-    $reply = Send-Verdict $bad "malicious" @("alert.1") $rule
-    Assert ($reply.case.state -eq "harmful" -and $reply.case.frozen) "a harmful program stays frozen"
+    $reply = Send-Verdict $bad "malicious" @("alert.1", "process_tree.1") $rule
+    Assert ($reply.case.state -eq "harmful" -and $reply.case.frozen) "a harmful program stays frozen" $reply
     Start-Sleep -Seconds 3
     Assert (Test-Frozen $bad.child.Id) "and Windows still shows it as suspended"
 
@@ -116,7 +122,7 @@ try {
     Assert ($good.case.frozen) "a second program is held"
     $facts = Invoke-403 @{ op = "case_evidence"; case_id = $good.case.id; claim = $good.claim; kind = "alert" }
     $reply = Send-Verdict $good "benign" @($facts.facts[0].id)
-    Assert ($reply.case.state -eq "harmless" -and -not $reply.case.frozen) "a harmless program is released"
+    Assert ($reply.case.state -eq "harmless" -and -not $reply.case.frozen) "a harmless program is released" $reply
     Start-Sleep -Seconds 2
     Assert (-not (Test-Frozen $good.child.Id)) "and it runs again"
     Assert (-not $good.child.HasExited) "without having been ended"

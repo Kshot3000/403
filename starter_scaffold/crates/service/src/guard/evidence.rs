@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use common::guard::{CaseState, EvidenceFact, EvidenceKind, MAX_FACT_CHARS};
 use common::{process_file_name, shannon_entropy};
 use inference::file_model::{inspect, telling_text, FileModel};
+use std::borrow::Cow;
 
 const MAX_FACTS_PER_KIND: usize = 30;
 const MAX_CHILDREN: usize = 8;
@@ -90,11 +91,29 @@ pub(crate) fn in_windows_folder(path: &str) -> bool {
         && !below_drive.starts_with(r"\windows\tasks\")
 }
 
-fn signature(signed: bool, signer: Option<&str>) -> String {
+/// `signed` is only true when Windows confirmed a signature, so its absence
+/// is not proof that there is none.
+fn signature(path: &str, signed: bool, signer: Option<&str>) -> String {
     match (signed, signer) {
         (true, Some(signer)) => format!("signed by {signer}"),
         (true, None) => "signed".to_string(),
-        (false, _) => "not signed".to_string(),
+        (false, _) if in_windows_folder(path) => {
+            "not confirmed. That is common for Windows' own programs, whose signatures are kept \
+             outside the file"
+                .to_string()
+        }
+        (false, _) => "no valid signature found".to_string(),
+    }
+}
+
+/// The path as people know it. Kernel events name a drive by its device.
+pub(crate) fn drive_path(path: &str) -> Cow<'_, str> {
+    if !path.starts_with(r"\Device\") {
+        return Cow::Borrowed(path);
+    }
+    match crate::etw_collector::kernel_file::resolve_sample_path(path) {
+        Some(found) => Cow::Owned(found.to_string_lossy().into_owned()),
+        None => Cow::Borrowed(path),
     }
 }
 
@@ -145,7 +164,10 @@ impl FileQuestion {
     pub(crate) fn file(&self) -> Vec<Line> {
         let mut lines = vec![
             line("Path", self.path.as_str()),
-            line("Signature", signature(self.signed, self.signer.as_deref())),
+            line(
+                "Signature",
+                signature(&self.path, self.signed, self.signer.as_deref()),
+            ),
         ];
         let is_windows_name = WINDOWS_PROGRAMS
             .iter()
@@ -374,7 +396,7 @@ fn describe(program: &Program) -> String {
     format!(
         "{}, {}, {}",
         program.path,
-        signature(program.signed, program.signer.as_deref()),
+        signature(&program.path, program.signed, program.signer.as_deref()),
         clean(command, 400)
     )
 }
@@ -516,8 +538,9 @@ pub(crate) fn history(
     earlier: &[Case],
 ) -> Result<Vec<Line>> {
     let command = case.record.command.as_deref().unwrap_or("");
-    let (mut same_command, mut same_path, mut commands) = (0, 0, 0);
+    let (mut same_command, mut same_path, mut commands, mut all) = (0, 0, 0, 0);
     for start in store.starts()? {
+        all += start.count;
         if start.path != case.record.program_path {
             continue;
         }
@@ -531,14 +554,21 @@ pub(crate) fn history(
     let mut lines = vec![
         line(
             "Earlier starts of this program in 7 days",
-            format!(
-                "{}, with {commands} different commands",
-                u64::saturating_sub(same_path, 1)
-            ),
+            match u64::saturating_sub(same_path, 1) {
+                0 => "none recorded".to_string(),
+                times => format!("{times}. Different commands, with this one: {commands}"),
+            },
         ),
         line(
             "Earlier starts with this exact command",
-            u64::saturating_sub(same_command, 1).to_string(),
+            match u64::saturating_sub(same_command, 1) {
+                0 => "none recorded".to_string(),
+                times => times.to_string(),
+            },
+        ),
+        line(
+            "Program starts that 403 recorded in all",
+            format!("{all}. It only records them while the AI guard is on"),
         ),
     ];
     let alerts = baseline.alerts_about(&case.record.program, 200)?;

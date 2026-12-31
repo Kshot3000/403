@@ -236,6 +236,13 @@ struct Trigger<'a> {
     strong: bool,
 }
 
+/// The event with its file's hash, and its path with a drive letter.
+fn readable(event: &TelemetryEvent) -> TelemetryEvent {
+    let mut event = crate::image_hash::event_with_image_sha256(event).into_owned();
+    event.process.image_path = evidence::drive_path(&event.process.image_path).into_owned();
+    event
+}
+
 /// Called for every event, after the rules have run.
 pub(crate) fn after_event(
     runtime: &mut ServiceRuntime,
@@ -252,9 +259,12 @@ pub(crate) fn after_event(
     if event.event_type == EventType::ProcessStop {
         return program_ended(runtime, event.process.pid, now);
     }
+    // Most events are neither a start nor an alert.
+    if event.event_type != EventType::ProcessStart && outcome.decision.hits.is_empty() {
+        return Ok(());
+    }
     let containment = outcome.containment.as_ref();
-    let hashed = crate::image_hash::event_with_image_sha256(event);
-    let event = hashed.as_ref();
+    let event = &readable(event);
     if event.event_type == EventType::ProcessStart {
         runtime.guard.store.record_start(
             &event.process.image_path,
@@ -324,7 +334,7 @@ pub(crate) fn after_file_alert(
         .same_run(event.process.pid, event.timestamp_utc)
         .is_some_and(|program| program.ended.is_none());
     let parent = event.process.lineage.iter().rev().nth(1).cloned();
-    let hashed = crate::image_hash::event_with_image_sha256(event);
+    let event = &readable(event);
     let trigger = Trigger {
         rule: crate::file_scan::RULE_ID,
         summary,
@@ -333,7 +343,7 @@ pub(crate) fn after_file_alert(
     };
     open_case(
         runtime,
-        hashed.as_ref(),
+        event,
         parent.as_deref(),
         trigger,
         None,
