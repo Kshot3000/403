@@ -41,6 +41,10 @@ describe("disconnected banner UX", () => {
     expect(container.textContent).toContain("403Service");
     expect(container.textContent).toContain(String.raw`\\.\pipe\403Ipc`);
     expect(container.textContent).toContain("Not connected");
+    const dashboard = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === "Dashboard",
+    );
+    await act(async () => dashboard!.click());
     expect(container.textContent).toContain("Scoring status unavailable.");
     expect(container.textContent).not.toContain("locker.exe");
 

@@ -203,7 +203,7 @@ mod tests {
         let decoded: IpcRequest = read_frame(&mut Cursor::new(buf)).unwrap();
         assert_eq!(decoded, IpcRequest::ListAlerts { limit: 25 });
         let desktop = DesktopRequest::from_common(decoded);
-        assert_eq!(desktop, DesktopRequest::ListAlerts { limit: 25 });
+        assert_eq!(desktop, Some(DesktopRequest::ListAlerts { limit: 25 }));
 
         let mut rollback = Vec::new();
         write_frame(

@@ -3,9 +3,13 @@
 //! Nothing is downloaded until the person asks for it. The model file is fetched
 //! with Windows' own `curl.exe`, checked against a fixed SHA-256, and kept in the
 //! person's profile. `403-ask.exe` answers offline. Neither runs with more rights
-//! than the person, and an answer never changes what 403 blocks.
+//! than the person, and an answer never changes what 403 blocks. The AI guard can
+//! use the same model, and then the service checks what it answers.
 
+use common::guard::CaseFailure;
+use investigator::Helper;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -13,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_TEXT: usize = 8 * 1024;
 
@@ -95,6 +99,8 @@ struct State {
     answer: Vec<u8>,
     answering: bool,
     stop_answer: bool,
+    /// Looks into a case for the AI guard.
+    investigator: Option<Child>,
 }
 
 #[derive(Clone)]
@@ -275,7 +281,7 @@ impl Chat {
     /// Frees the disk space. Only touches the two files this module writes.
     pub fn remove(&self) {
         let mut state = self.state();
-        if state.busy.is_some() || state.answering {
+        if state.busy.is_some() || state.answering || state.investigator.is_some() {
             return;
         }
         state.problem = None;
@@ -312,7 +318,7 @@ impl Chat {
         }
     }
 
-    fn start_helper(&self, question: &Question) -> io::Result<(Child, impl Read)> {
+    fn start_helper(&self, question: &impl Serialize) -> io::Result<(Child, impl Read)> {
         let mut child = quiet(&self.helper)
             .arg(&self.file)
             .stdin(Stdio::piped())
@@ -359,6 +365,9 @@ impl Chat {
     pub fn stop_all(&self) {
         self.stop_download();
         self.stop_answer();
+        if let Some(child) = self.state().investigator.as_mut() {
+            let _ = child.kill();
+        }
     }
 
     pub fn dispatch(&self, action: &str, question: Option<Question>) -> Result<ChatStatus, String> {
@@ -372,6 +381,57 @@ impl Chat {
             _ => return Err("unknown chat action".into()),
         }
         Ok(self.status())
+    }
+}
+
+impl Helper for Chat {
+    fn is_ready(&self) -> bool {
+        self.status().phase == Phase::Ready
+    }
+
+    fn ask(
+        &self,
+        system: &str,
+        user: &str,
+        grammar: &str,
+        time: Duration,
+    ) -> Result<String, CaseFailure> {
+        if !self.is_ready() {
+            return Err(CaseFailure::Unreachable);
+        }
+        let question = json!({"system": system, "user": user, "grammar": grammar});
+        let (child, mut output) = self
+            .start_helper(&question)
+            .map_err(|_| CaseFailure::Unreachable)?;
+        self.state().investigator = Some(child);
+        let reader = thread::spawn(move || {
+            let mut answer = Vec::new();
+            output.read_to_end(&mut answer).map(|_| answer)
+        });
+        let started = Instant::now();
+        let finished = loop {
+            thread::sleep(Duration::from_millis(100));
+            let mut state = self.state();
+            let Some(child) = state.investigator.as_mut() else {
+                break false;
+            };
+            if let Ok(Some(status)) = child.try_wait() {
+                break status.success();
+            }
+            if started.elapsed() > time {
+                let _ = child.kill();
+                let _ = child.wait();
+                state.investigator = None;
+                return Err(CaseFailure::TimedOut);
+            }
+        };
+        self.state().investigator = None;
+        match reader.join() {
+            Ok(Ok(answer)) if finished => {
+                String::from_utf8(answer).map_err(|_| CaseFailure::BadAnswer)
+            }
+            _ => Err(CaseFailure::Other),
+        }
     }
 }
 
@@ -416,7 +476,6 @@ fn quiet(program: &Path) -> Command {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     const CONTENTS: &[u8] = b"model file";
 
@@ -572,6 +631,28 @@ mod tests {
         fs::remove_dir_all(folder).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_ai_guard_gets_a_whole_answer_or_a_reason() {
+        let ask = |chat: &Chat, time| Helper::ask(chat, "s", "is it safe?", "root", time);
+        let (folder, chat) = setup("guard", None);
+        let minute = Duration::from_secs(60);
+        assert_eq!(ask(&chat, minute), Err(CaseFailure::Unreachable));
+        chat.download();
+        settle(&chat);
+
+        script(&folder, "#!/bin/sh\ncat\n");
+        assert!(ask(&chat, minute).unwrap().contains("grammar"));
+        script(&folder, "#!/bin/sh\nexit 1\n");
+        assert_eq!(ask(&chat, minute), Err(CaseFailure::Other));
+        script(&folder, "#!/bin/sh\nexec sleep 60\n");
+        assert_eq!(
+            ask(&chat, Duration::from_millis(200)),
+            Err(CaseFailure::TimedOut)
+        );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
     /// The real 5 GB download and a real answer. Set `ASK_EXE` to the built helper:
     /// `cargo test -p desktop-app -- --ignored real_model --nocapture`
     #[test]
@@ -619,6 +700,26 @@ mod tests {
         );
         assert_eq!(answered.problem, None);
         assert!(answered.answer.text.to_lowercase().contains("ransomware"));
+
+        // The same model as the AI guard's investigator.
+        let choice = investigator::Choice::usual(investigator::Provider::BuiltIn);
+        for question in &investigator::exam::QUESTIONS {
+            let model = investigator::Model {
+                http: &investigator::http::Curl,
+                helper: &chat,
+                choice: &choice,
+                key: "",
+            };
+            let start = Instant::now();
+            let time = Duration::from_secs(600);
+            let verdict = investigator::exam::answer(&model, question, time).unwrap();
+            println!(
+                "{} after {:?}: {verdict:?}",
+                question.title,
+                start.elapsed()
+            );
+            assert!(investigator::exam::is_right(question, verdict.verdict));
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -1,7 +1,9 @@
 //! Tauri v2 window, tray, and invoke wiring for `403.exe`.
 
 use crate::chat::{Chat, ChatStatus, Question};
+use crate::guard;
 use desktop_core::{DesktopBackend, DesktopLaunchOptions, TrayState};
+use investigator::{Ask, Worker};
 use serde_json::Value;
 use std::sync::Mutex;
 use std::thread;
@@ -79,10 +81,24 @@ fn chat_command(
     chat.dispatch(&action, question)
 }
 
+/// Not on the window's thread, because a model's provider can take a while.
+#[tauri::command(async)]
+fn guard_command(worker: tauri::State<Worker>, ask: Ask) -> Result<Value, String> {
+    worker.answer(ask)
+}
+
+#[tauri::command(async)]
+fn guard_test() -> Result<(), String> {
+    guard::run_safe_test()
+}
+
 pub fn run() {
     let options = DesktopLaunchOptions::from_env();
     let mut backend = DesktopBackend::from_options(&options);
     backend.set_start_in_tray(options.start_in_tray);
+
+    let chat = Chat::for_this_pc();
+    let worker = guard::worker(&chat);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
@@ -92,8 +108,14 @@ pub fn run() {
         .manage(AppState {
             backend: Mutex::new(backend),
         })
-        .manage(Chat::for_this_pc())
-        .invoke_handler(tauri::generate_handler![ui_command, chat_command])
+        .manage(chat)
+        .manage(worker)
+        .invoke_handler(tauri::generate_handler![
+            ui_command,
+            chat_command,
+            guard_command,
+            guard_test
+        ])
         .setup(move |app| {
             let show = MenuItem::with_id(app, "show", "Open 403", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -129,9 +151,15 @@ pub fn run() {
             }
 
             let handle = app.handle().clone();
+            let worker = app.state::<Worker>().inner().clone();
+            worker.start();
             thread::spawn(move || loop {
                 thread::sleep(TRAY_POLL);
                 sync_tray(&handle);
+                // A stopped program needs the person, even with 403 in the tray.
+                if worker.has_news() {
+                    show_main_window(&handle);
+                }
             });
             Ok(())
         })
@@ -149,6 +177,7 @@ pub fn run() {
         .expect("failed to start 403 desktop")
         .run(|app, event| {
             if let RunEvent::Exit = event {
+                app.state::<Worker>().stop();
                 app.state::<Chat>().stop_all();
             }
         });

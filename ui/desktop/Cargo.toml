@@ -2,12 +2,14 @@
 resolver = "2"
 members = [
     "crates/desktop-core",
+    "crates/investigator",
     "src-tauri",
 ]
 # Linux CI tests the pure core. The Tauri shell is a workspace member so
 # `cargo clippy --workspace` still type-checks its non-runtime library.
 default-members = [
     "crates/desktop-core",
+    "crates/investigator",
     "src-tauri",
 ]
 

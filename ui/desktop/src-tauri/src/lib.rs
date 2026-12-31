@@ -19,6 +19,7 @@ pub const UI_COMMANDS: &[&str] = &[
 ];
 
 pub mod chat;
+pub mod guard;
 #[cfg(feature = "tauri-runtime")]
 pub mod runtime;
 

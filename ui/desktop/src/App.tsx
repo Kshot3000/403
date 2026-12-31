@@ -1,4 +1,5 @@
 import { ReviewOutcomes } from "./ReviewOutcomes";
+import { AiGuard, useGuard } from "./AiGuard";
 import { AlertChat, ChatModelSettings } from "./AlertChat";
 import { AlertTreeView } from "./AlertTreeView";
 import { reviewEnabled, reviewSummary, scoringSummary } from "./state/scoring";
@@ -35,16 +36,19 @@ import {
   RETRY_CONNECTION_LABEL,
   SNAPSHOT_POLL_MS,
 } from "./state/connection";
+import { needsYou, providerInfo, type GuardView } from "./state/guard";
 import { restorableEntries, vaultLabel } from "./state/quarantine";
 
-type Tab = "dashboard" | "alerts" | "quarantine" | "settings";
+type Tab = "guard" | "dashboard" | "alerts" | "quarantine" | "settings";
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>("dashboard");
+  const [tab, setTab] = useState<Tab>("guard");
   const [snapshot, setSnapshot] = useState<DesktopSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [rollbackError, setRollbackError] = useState<IpcRollbackError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const guard = useGuard();
+  const waiting = guard.view?.guard?.cases.filter(needsYou).length ?? 0;
 
   // Older polls and rollback replies can arrive after a privacy change.
   // Only snapshots from the current visibility setting may replace it.
@@ -141,7 +145,7 @@ export default function App() {
         <div className="brand">
           <span>◇</span> 403
         </div>
-        <div className="product">LOCAL AI ENDPOINT DEFENSE</div>
+        <div className="product">AI PC SECURITY</div>
         <div className={`pill ${pillClass}`}>
           {snapshot?.protection_label ?? (error ? "Unavailable" : "Loading")}
         </div>
@@ -150,6 +154,7 @@ export default function App() {
       <nav className="tabs" aria-label="Console">
         {(
           [
+            ["guard", "AI guard"],
             ["dashboard", "Dashboard"],
             ["alerts", "Alerts & Rollback"],
             ["quarantine", "Quarantine Vault"],
@@ -163,6 +168,9 @@ export default function App() {
             onClick={() => setTab(id)}
           >
             {label}
+            {id === "guard" && waiting > 0 && (
+              <span className="count" aria-label={`${waiting} need you`}>{waiting}</span>
+            )}
           </button>
         ))}
       </nav>
@@ -191,6 +199,13 @@ export default function App() {
         </section>
       ) : null}
 
+      {tab !== "guard" && waiting > 0 ? (
+        <p className="error" role="alert">
+          The AI guard stopped something that needs you.{" "}
+          <button className="ghost" type="button" onClick={() => setTab("guard")}>Look at it</button>
+        </p>
+      ) : null}
+      {tab === "guard" ? <AiGuard {...guard} /> : null}
       {tab === "dashboard" && snapshot ? (
         <Dashboard snapshot={snapshot} onTray={() => run(() => minimizeToTray())} />
       ) : null}
@@ -203,7 +218,7 @@ export default function App() {
           onRestore={(actionId) => run(() => restoreQuarantine(actionId))}
         />
       ) : null}
-      {tab === "settings" && snapshot ? <Settings snapshot={snapshot} saving={savingVisibility}
+      {tab === "settings" && snapshot ? <Settings snapshot={snapshot} guard={guard.view} saving={savingVisibility}
           onHide={(hidden) => void changeVisibility(hidden)} /> : null}
     </div>
   );
@@ -447,11 +462,14 @@ function Quarantine({
   );
 }
 
-function Settings({ snapshot, saving, onHide }: {
+function Settings({ snapshot, guard, saving, onHide }: {
   snapshot: DesktopSnapshot;
+  guard: GuardView | null;
   saving: boolean;
   onHide: (hidden: boolean) => void;
 }) {
+  const chosen = guard?.choice && providerInfo(guard.choice.provider);
+  const online = chosen?.hosted && guard?.guard?.settings.enabled;
   return (
     <section className="panel">
       <h2>Privacy</h2>
@@ -470,12 +488,8 @@ function Settings({ snapshot, saving, onHide }: {
       )}
       <dl className="status-grid">
         <div>
-          <dt>OFFLINE</dt>
-          <dd>{snapshot.model.offline ? "Yes" : "No"}</dd>
-        </div>
-        <div>
-          <dt>CLOUD CALLS</dt>
-          <dd>{snapshot.model.cloud_calls ? "Enabled" : "None"}</dd>
+          <dt>SENT FROM THIS PC</dt>
+          <dd>{online ? `Evidence about suspicious programs, to ${chosen.name}` : "Nothing"}</dd>
         </div>
         <div>
           <dt>SCORING</dt>
@@ -491,8 +505,9 @@ function Settings({ snapshot, saving, onHide }: {
         )}
       </dl>
       <p className="banner">
-        403 works offline and sends nothing from this PC. The only thing it can download is the chat
-        model, and only if you ask for it.
+        403's rules and detection model work offline. Only the AI guard can send something, and only if you
+        chose an online AI for it: the command, file details and actions of a suspicious program. Models on this
+        PC send nothing. 403 downloads only the chat model, and only if you ask for it.
       </p>
       <ChatModelSettings />
     </section>

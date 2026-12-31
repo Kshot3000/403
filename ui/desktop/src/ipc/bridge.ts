@@ -1,4 +1,5 @@
 import { parseInvokeError } from "./errors";
+import { guardMock } from "./guardMock";
 import { sharedMock } from "./mock";
 import type {
   AlertTree,
@@ -8,6 +9,7 @@ import type {
   DesktopSnapshot,
   RollbackResult,
 } from "./types";
+import type { GuardAsk, GuardView } from "../state/guard";
 
 type InvokeFn = (
   command: string,
@@ -126,4 +128,16 @@ export async function chatCommand(
   const invoke = tauriInvoke();
   if (invoke) return (await invoke("chat_command", { action, question })) as ChatStatus;
   return sharedMock.chat(action);
+}
+
+export async function guardCommand<T = GuardView>(ask: GuardAsk): Promise<T> {
+  const invoke = tauriInvoke();
+  return (invoke ? await invoke("guard_command", { ask }) : guardMock.answer(ask)) as T;
+}
+
+/** Starts a harmless program that acts like the first step of ransomware. */
+export async function guardTest(): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) throw new Error("The test needs the installed app.");
+  await invoke("guard_test");
 }
