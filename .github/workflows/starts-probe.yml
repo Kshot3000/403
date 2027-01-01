@@ -1,0 +1,35 @@
+# Temporary: how many program starts does 403 miss while files are busy?
+name: Starts probe
+on:
+  push:
+    branches: [claude/project-thread-81qwda]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-2025]
+        machine: [1, 2, 3]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: 403-unsigned-test-build
+          path: build
+          run-id: 53172160694
+          github-token: ${{ github.token }}
+      - name: Install
+        run: |
+          $msi = (Get-ChildItem build -Recurse -Filter 403.msi)[0].FullName
+          $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec exited with $($p.ExitCode)" }
+      - name: Starts
+        run: ./testing/Probe-403Starts.ps1
