@@ -99,9 +99,22 @@ pub struct Dispatcher {
     // a scrambled copy, in either order.
     random_copies: Recent,
     deleted: Recent,
-    // When each existing file was last measured.
-    measured: HashMap<u64, DateTime<Utc>>,
+    // Opens that ended by making a new file, until the kernel names the file.
+    made_new: HashSet<u64>,
+    looked_at: HashMap<u64, Looks>,
 }
+
+/// How often a file was measured lately.
+struct Looks {
+    since: DateTime<Utc>,
+    count: u8,
+    /// When it last counted as one modified file in the 60 second metrics.
+    counted: Option<DateTime<Utc>>,
+}
+
+/// Reading files is slow, and a backlog delays a freeze. The first write can be
+/// seen before its data lands, so one look is not enough.
+const LOOKS_PER_SECOND: u8 = 4;
 
 /// The latest [`MAX_TRACKED`] keys at least, and at most twice that.
 #[derive(Default)]
@@ -258,28 +271,39 @@ impl Dispatcher {
         }
     }
 
-    /// Writing much else must not keep the person's files from being looked at, so
-    /// each of them is measured once a second however busy the program is.
-    fn existing_file_is_due(&mut self, pid: u32, path: &str, now: DateTime<Utc>) -> bool {
-        let file = file_key_of(pid, path);
-        if self.own_files.contains(file)
-            || self
-                .measured
-                .get(&file)
-                .is_some_and(|last| now < *last + chrono::Duration::seconds(1))
-        {
-            return false;
+    /// Whether to read this file now, and whether it is a newly modified file for
+    /// the 60 second metrics.
+    fn look(&mut self, file: u64, now: DateTime<Utc>) -> (bool, bool) {
+        if self.looked_at.len() >= MAX_TRACKED && !self.looked_at.contains_key(&file) {
+            self.looked_at.clear();
         }
-        if self.measured.len() >= MAX_TRACKED {
-            self.measured.clear();
+        let looks = self.looked_at.entry(file).or_insert(Looks {
+            since: now,
+            count: 0,
+            counted: None,
+        });
+        if now >= looks.since + chrono::Duration::seconds(1) {
+            looks.since = now;
+            looks.count = 0;
         }
-        self.measured.insert(file, now);
-        true
+        if looks.count >= LOOKS_PER_SECOND {
+            return (false, false);
+        }
+        looks.count += 1;
+        let first = looks
+            .counted
+            .is_none_or(|last| now >= last + chrono::Duration::seconds(60));
+        if first {
+            looks.counted = Some(now);
+        }
+        (true, first)
     }
 
     /// Note what a write did to the file, for the ransomware rule. A program
     /// that fills its own new files with random data is downloading, unpacking
     /// or saving. Ransomware destroys files that were there before.
+    ///
+    /// Returns true when nothing of the person's was changed for the worse.
     fn judge_write(
         &mut self,
         graph: &mut ProcessTreeGraph,
@@ -287,7 +311,7 @@ impl Dispatcher {
         path: &str,
         sample: Option<kernel_file::Sample>,
         at: DateTime<Utc>,
-    ) {
+    ) -> bool {
         let file = file_key_of(pid, path);
         let own = self.own_files.contains(file);
         match sample {
@@ -306,6 +330,7 @@ impl Dispatcher {
             None if own => {}
             sample => graph.record_file_damage(pid, file, sample.map(|s| s.entropy), at),
         }
+        own || sample.is_some_and(|sample| sample.intact)
     }
 
     /// Count capacity evictions separately from raw decoder outcomes.
@@ -476,13 +501,29 @@ impl Dispatcher {
             GUID_KERNEL_FILE => {
                 let record =
                     kernel_file::decode(provider, id, version, data).map_err(Self::map_file)?;
-                if let kernel_file::Record::Create {
-                    file_object,
-                    file_name,
-                    ..
-                } = &record
-                {
-                    self.remember_name(*file_object, file_name.clone());
+                match &record {
+                    kernel_file::Record::Create {
+                        irp,
+                        file_object,
+                        file_name,
+                        reported_new,
+                    } => {
+                        self.remember_name(*file_object, file_name.clone());
+                        if !reported_new {
+                            self.made_new.remove(irp);
+                        }
+                    }
+                    // Other operations can end with the same number. Only an open
+                    // is followed by the name of a new file, see `normalize`.
+                    kernel_file::Record::Finished { irp, result }
+                        if *result == kernel_file::FILE_CREATED =>
+                    {
+                        if self.made_new.len() >= MAX_TRACKED {
+                            self.made_new.clear();
+                        }
+                        self.made_new.insert(*irp);
+                    }
+                    _ => {}
                 }
                 Ok(Decoded::File(record))
             }
@@ -562,11 +603,12 @@ impl Dispatcher {
                 (EventType::ProcessStop, exit, None, None)
             }
             Decoded::File(kernel_file::Record::Create {
+                irp,
                 file_name,
-                new_file,
+                reported_new,
                 ..
             }) => {
-                if new_file {
+                if reported_new && self.made_new.remove(&irp) {
                     self.own_files.insert(file_key_of(process.pid, &file_name));
                 }
                 // Create is path bookkeeping only. Counting it as a zero-entropy
@@ -582,25 +624,26 @@ impl Dispatcher {
                     .tracked_name(file_object)
                     .or_else(|| self.tracked_name(file_key))
                     .cloned();
-                let wanted = ctx.sample.is_some()
-                    || graph.wants_measurement(process.pid, ctx.timestamp)
-                    || path.as_deref().is_some_and(|path| {
-                        self.existing_file_is_due(process.pid, path, ctx.timestamp)
-                    });
-                let sample = if wanted {
-                    Self::write_sample(path.as_deref(), ctx.sample)
-                } else {
-                    None
+                let (look, first) = match &path {
+                    Some(path) => self.look(file_key_of(process.pid, path), ctx.timestamp),
+                    None => (true, true),
                 };
-                if let (true, Some(path)) = (wanted, &path) {
-                    self.judge_write(graph, process.pid, path, sample, ctx.timestamp);
-                }
-                match sample {
-                    Some(sample) => {
-                        graph.record_file_write(process.pid, sample.entropy, ctx.timestamp);
+                if look {
+                    let sample = Self::write_sample(path.as_deref(), ctx.sample);
+                    let harmless = path.as_deref().is_some_and(|path| {
+                        self.judge_write(graph, process.pid, path, sample, ctx.timestamp)
+                    });
+                    match sample {
+                        _ if !first || harmless => {}
+                        Some(sample) => {
+                            graph.record_file_write(process.pid, sample.entropy, ctx.timestamp)
+                        }
+                        None => graph.record_unmeasured_write(process.pid, ctx.timestamp),
                     }
-                    None => graph.record_unmeasured_write(process.pid, ctx.timestamp),
                 }
+                (EventType::FileWriteBurst, ctx.timestamp, None, None)
+            }
+            Decoded::File(kernel_file::Record::Finished { .. }) => {
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
             }
             Decoded::File(kernel_file::Record::Delete { file_object, path }) => {

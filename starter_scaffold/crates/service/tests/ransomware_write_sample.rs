@@ -5,6 +5,7 @@
 use chrono::{DateTime, Duration, Utc};
 use common::ProcessInfo;
 use service::etw_collector::dispatch::{Context, Dispatcher};
+use service::etw_collector::kernel_file;
 use service::etw_collector::{GUID_KERNEL_FILE, GUID_KERNEL_PROCESS};
 use service::guardrails::{evaluate, GuardrailObservation, GuardrailRule};
 use service::{ingest_event, BaselineStore, ProcessTreeGraph};
@@ -102,11 +103,13 @@ const LOCKER: &str = r"C:\Users\Public\locker.exe";
 enum Step<'a> {
     Open(&'a str),
     MakeNew(&'a str),
+    /// Opens an existing file and empties it, which the kernel also reports as new.
+    Empty(&'a str),
     Write,
     RenameTo(&'a str),
     Delete(&'a str),
 }
-use Step::{Delete, MakeNew, Open, RenameTo, Write};
+use Step::{Delete, Empty, MakeNew, Open, RenameTo, Write};
 
 struct Lab {
     dispatcher: Dispatcher,
@@ -136,20 +139,34 @@ impl Lab {
         path.to_str().unwrap().to_string()
     }
 
-    /// Ten milliseconds pass with each step.
+    /// Five milliseconds pass with each event.
     fn run(&mut self, steps: &[Step]) {
-        for step in steps {
-            let (id, data) = match step {
-                Open(path) => (12, file_create(path)),
-                MakeNew(path) => (30, file_create(path)),
-                Write => (16, file_write()),
-                RenameTo(path) => (27, path_event(path)),
-                Delete(path) => (26, path_event(path)),
-            };
-            self.now += Duration::milliseconds(10);
+        // The kernel names a file when it is opened, reports how that ended, and
+        // names it again when the program asked for a new file.
+        let events = steps.iter().flat_map(|step| match step {
+            Open(path) => vec![(12, 1, file_create(path)), (24, 0, file_end(1))],
+            MakeNew(path) => vec![
+                (12, 1, file_create(path)),
+                (24, 0, file_end(2)),
+                (30, 1, file_create(path)),
+            ],
+            Empty(path) => vec![
+                (12, 1, file_create(path)),
+                (24, 0, file_end(3)),
+                (30, 1, file_create(path)),
+            ],
+            Write => vec![(16, 1, file_write())],
+            RenameTo(path) => vec![(27, 1, path_event(path))],
+            Delete(path) => vec![(26, 1, path_event(path))],
+        });
+        for (id, version, data) in events {
+            if !kernel_file::is_wanted(id, &data) {
+                continue;
+            }
+            self.now += Duration::milliseconds(5);
             let decoded = self
                 .dispatcher
-                .decode(guid(GUID_KERNEL_FILE), id, 1, &data)
+                .decode(guid(GUID_KERNEL_FILE), id, version, &data)
                 .unwrap();
             self.dispatcher
                 .normalize(
@@ -197,6 +214,13 @@ impl Drop for Lab {
     }
 }
 
+fn file_end(result: u64) -> Vec<u8> {
+    let mut data = 0x11u64.to_le_bytes().to_vec();
+    data.extend(result.to_le_bytes());
+    data.extend([0; 4]);
+    data
+}
+
 fn path_event(path: &str) -> Vec<u8> {
     let mut data = 0x11u64.to_le_bytes().to_vec();
     data.extend(0x33u64.to_le_bytes());
@@ -236,6 +260,36 @@ fn overwriting_existing_files_with_random_data_is_stopped() {
     let now = lab.now;
     let decision = ingest_event(&lab.store, &event, parent, count, entropy, false, now).unwrap();
     assert!(decision.fast_path_override);
+}
+
+#[test]
+fn emptying_and_refilling_existing_files_is_stopped() {
+    let mut lab = Lab::new();
+    // A new file before each, so a leftover "made new" cannot excuse the next one.
+    for n in 0..21 {
+        let note = lab.file(&format!("note{n}"), b"plain");
+        let path = lab.file(&format!("{n}.docx"), &scrambled());
+        lab.run(&[MakeNew(&note), Write, Empty(&path), Write]);
+    }
+    assert!(lab.freezes());
+}
+
+#[test]
+fn a_busy_program_cannot_hide_an_overwrite_and_one_file_is_not_read_forever() {
+    let mut lab = Lab::new();
+    let log = lab.file("app.log", b"plain text");
+    lab.run(&[Open(&log)]);
+    lab.run(&[Write; 400]);
+    // Two seconds of writes, four looks in each, one modified file.
+    let seen = lab
+        .graph
+        .file_writes_in(200, lab.now, Duration::seconds(60));
+    assert_eq!(seen.0, 1);
+    for n in 0..21 {
+        let path = lab.file(&format!("{n}.docx"), &scrambled());
+        lab.run(&[Open(&path), Write]);
+    }
+    assert!(lab.freezes());
 }
 
 #[test]
@@ -311,6 +365,11 @@ fn downloading_unpacking_and_saving_new_files_is_left_alone() {
     lab.run(&[Open(&data)]);
     lab.run(&[Write; 300]);
     assert_eq!(lab.damaged(), 1);
+    // None of it looks like modified files to the risk score either.
+    let (modified, _) = lab
+        .graph
+        .file_writes_in(200, lab.now, Duration::seconds(60));
+    assert_eq!(modified, 1);
 }
 
 #[test]

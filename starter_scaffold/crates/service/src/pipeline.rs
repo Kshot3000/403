@@ -326,22 +326,24 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
             "Tier 1"
         };
         let summary = format!("{source} risk_score {risk_score:.3} >= {ALERT_THRESHOLD}");
-        let alert_id = store.insert_scored_alert(
-            NewAlert {
-                event_id: &event.event_id.to_string(),
-                timestamp: event.timestamp_utc,
-                rule_id: "tier1_risk_score",
-                severity: "high",
-                pid: Some(event.process.pid),
-                image_name: Some(event.process.image_name.as_str()),
-                summary: &summary,
-                action_taken: decision.action,
-                learning_mode: decision.learning_mode,
-                fast_path_override: decision.fast_path_override,
-            },
-            Some(score),
-        )?;
-        alert_ids.push(alert_id);
+        if !store.already_alerted(event, "tier1_risk_score", &summary)? {
+            let alert_id = store.insert_scored_alert(
+                NewAlert {
+                    event_id: &event.event_id.to_string(),
+                    timestamp: event.timestamp_utc,
+                    rule_id: "tier1_risk_score",
+                    severity: "high",
+                    pid: Some(event.process.pid),
+                    image_name: Some(event.process.image_name.as_str()),
+                    summary: &summary,
+                    action_taken: decision.action,
+                    learning_mode: decision.learning_mode,
+                    fast_path_override: decision.fast_path_override,
+                },
+                Some(score),
+            )?;
+            alert_ids.push(alert_id);
+        }
     }
 
     let mut containment = None;

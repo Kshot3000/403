@@ -19,6 +19,9 @@ const PROVIDER: Uuid = match Uuid::try_parse(GUID_KERNEL_FILE) {
     Err(_) => panic!("invalid Kernel-File GUID"),
 };
 
+/// `IoStatusBlock.Information` of an open that made a new file.
+pub const FILE_CREATED: u64 = 2;
+
 /// Maximum sample measured for Shannon entropy. Extra bytes are ignored so a
 /// huge write cannot inflate RAM while still scoring the leading payload.
 pub const MAX_SAMPLE_BYTES: usize = 64 * 1024;
@@ -30,10 +33,18 @@ pub const MAX_SAMPLE_PATH_CHARS: usize = 32_768;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
     Create {
+        irp: u64,
         file_object: u64,
         file_name: String,
-        /// The file did not exist before.
-        new_file: bool,
+        /// The kernel's "new file" event. It is also raised when an existing file
+        /// is emptied, so only [`Record::Finished`] tells the two apart.
+        reported_new: bool,
+    },
+    /// An operation ended. For an open, `result` is [`FILE_CREATED`] when the
+    /// file did not exist before.
+    Finished {
+        irp: u64,
+        result: u64,
     },
     Write {
         file_object: u64,
@@ -307,10 +318,16 @@ fn skip_v1_thread(fields: &mut Fields<'_>, version: u8) -> Result<(), Error> {
     Ok(())
 }
 
+/// True for a record worth queueing. Every operation reports its end, so only
+/// those that can mean "a new file was made" are kept.
+pub fn is_wanted(id: u16, data: &[u8]) -> bool {
+    is_tracked(id) && (id != 24 || data.get(8..16) == Some(FILE_CREATED.to_le_bytes().as_slice()))
+}
+
 /// True for the events [`decode`] understands. The provider also reports every
 /// read, close and query, which would crowd writes out of the bounded intake.
 pub fn is_tracked(id: u16) -> bool {
-    matches!(id, 12 | 16 | 19 | 26 | 27 | 30)
+    matches!(id, 12 | 16 | 19 | 24 | 26 | 27 | 30)
 }
 
 /// Accept only the listed create/write/rename layouts. Unknown versions fail
@@ -321,8 +338,15 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
     }
     let mut fields = Fields::new(data)?;
     match (id, version) {
+        (24, 0) => {
+            let irp = fields.pointer()?;
+            let result = fields.pointer()?;
+            fields.u32()?; // Status
+            fields.finish()?;
+            Ok(Record::Finished { irp, result })
+        }
         (12 | 30, 0 | 1) => {
-            fields.pointer()?; // Irp
+            let irp = fields.pointer()?;
             skip_v0_thread(&mut fields, version)?;
             let file_object = fields.pointer()?;
             skip_v1_thread(&mut fields, version)?;
@@ -330,9 +354,10 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
             let file_name = name(&mut fields)?;
             fields.finish()?;
             Ok(Record::Create {
+                irp,
                 file_object,
                 file_name,
-                new_file: id == 30,
+                reported_new: id == 30,
             })
         }
         (16, 0 | 1) => {
@@ -472,17 +497,19 @@ mod tests {
                 )
                 .unwrap(),
                 Record::Create {
+                    irp: 0x11,
                     file_object: 0x33,
                     file_name: r"\Device\HarddiskVolume1\a.txt".into(),
-                    new_file: false,
+                    reported_new: false,
                 }
             );
             assert_eq!(
                 decode(PROVIDER, 30, version, &create(version, r"C:\Temp\drop.bin")).unwrap(),
                 Record::Create {
+                    irp: 0x11,
                     file_object: 0x33,
                     file_name: r"C:\Temp\drop.bin".into(),
-                    new_file: true,
+                    reported_new: true,
                 }
             );
             assert_eq!(
@@ -589,6 +616,26 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn only_ends_that_made_a_file_are_wanted() {
+        let end = |result: u64| {
+            let mut data = ptr(0x11).to_vec();
+            data.extend(ptr(result));
+            data.extend([0; 4]);
+            data
+        };
+        assert_eq!(
+            decode(PROVIDER, 24, 0, &end(2)).unwrap(),
+            Record::Finished {
+                irp: 0x11,
+                result: FILE_CREATED
+            }
+        );
+        assert!(is_wanted(24, &end(2)));
+        assert!(!is_wanted(24, &end(3)) && !is_wanted(24, &[0; 8]));
+        assert!(is_wanted(16, &[]) && !is_wanted(15, &end(2)));
     }
 
     #[test]

@@ -1,12 +1,13 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Does ordinary work with many compressed files and checks that 403 stops none of it.
+  Does ordinary work with many compressed files and checks that 403 leaves it alone.
 
 .DESCRIPTION
   Run on a disposable test machine with the MSI installed, from an elevated shell.
   Compressed files look as random as encrypted ones, so each task is one that a
-  careless ransomware rule would freeze. Fails if 403 froze any of them.
+  careless ransomware rule would freeze. Fails if 403 froze any of them or
+  warned that it changed many files.
 #>
 [CmdletBinding()]
 param([int]$TimeoutSeconds = 60)
@@ -43,10 +44,17 @@ $tasks = [ordered]@{
 }
 New-Item -ItemType Directory -Path "$work\unpacked", "$work\saved" | Out-Null
 
+function Get-Warnings {
+    (Invoke-403 @{ op = "list_alerts"; limit = 500 }).alerts |
+        Where-Object rule_id -in "ransomware_fast_path", "tier1_risk_score"
+}
+
 $stopped = @()
+$warned = @()
 try {
     foreach ($name in $tasks.Keys) {
         $known = @((Invoke-403 @{ op = "list_containment_actions"; limit = 100 }).actions | ForEach-Object action_id)
+        $before = @(Get-Warnings | ForEach-Object id)
         $child = Start-Process $tasks[$name][0] -ArgumentList $tasks[$name][1] -PassThru -WindowStyle Hidden
         $null = $child.Handle
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -68,13 +76,18 @@ try {
             Write-Host "TOO SLOW  $name"
         }
         if (-not $child.HasExited) { $child.Kill() }
+        $alerts = @(Get-Warnings | Where-Object { $_.id -notin $before })
+        if ($alerts) {
+            $warned += $name
+            $alerts | Group-Object image_name, summary | ForEach-Object { Write-Host "WARNED    $($_.Count) x $($_.Name)" }
+        }
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-$summary = "Everyday work: 403 froze $($stopped.Count) of $($tasks.Count) harmless tasks."
+$summary = "Everyday work: 403 froze $($stopped.Count) and warned about $($warned.Count) of $($tasks.Count) harmless tasks."
 Write-Host $summary
 if ($env:GITHUB_STEP_SUMMARY) { Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary }
-if ($stopped) { exit 1 }
+if ($stopped -or $warned) { exit 1 }
 exit 0

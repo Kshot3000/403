@@ -150,6 +150,9 @@ fn start_session(producer: Producer) -> Result<UserTrace> {
                     return;
                 }
                 if let Some(raw) = raw_from_record(record) {
+                    if is_file && !kernel_file::is_wanted(raw.event_id, &raw.user_data) {
+                        return;
+                    }
                     let _ = producer.try_submit(raw);
                 }
             })
