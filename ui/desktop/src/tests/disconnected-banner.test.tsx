@@ -69,6 +69,8 @@ describe("disconnected banner UX", () => {
     expect(container.textContent).toContain("locker.exe");
     await open("Settings");
     expect(container.textContent).toContain("Action Required");
+    expect(container.textContent).toContain("under the MIT License");
+    expect(container.textContent).toContain("without any warranty");
     expect(container.textContent).toContain("Local heuristic selected. ONNX loading was skipped. Waiting for the first evaluation.");
 
     guardMock.view.guard!.cases = cases;
