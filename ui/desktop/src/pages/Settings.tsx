@@ -92,6 +92,15 @@ export function Settings({ snapshot, guard, saving, onHide, onTray, motion, onMo
           </details>
         </section>
         <section className="glass"><ChatModelSettings /></section>
+        <section className="glass">
+          <h2>About 403</h2>
+          <p>403 is free and open source, under the MIT License.</p>
+          <p className="meta">
+            It comes as it is, without any warranty. It can miss attacks and can freeze safe programs, so keep
+            backups of your important files. The full license is in LICENSE.txt, and the licenses of the libraries it
+            uses are in THIRD_PARTY_NOTICES.txt, both in the folder where 403 is installed.
+          </p>
+        </section>
       </div>
     </div>
   );
