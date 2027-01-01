@@ -428,7 +428,7 @@ function Options({ view, send, onChange }: { view: GuardView; send: SendGuard; o
         <button className="ghost" type="button" onClick={onChange}>Change the AI</button>
       </div>
       <p className="meta">
-        {test ?? "The test starts a harmless program that prints a command ransomware uses. It changes nothing, so you can watch 403 freeze it and the AI investigate. A strong model notices that the command is only printed. A small one may call it harmful, and then you can end it."}
+        {test ?? "The test starts a harmless program that prints a command ransomware uses. It changes nothing, so you can watch 403 freeze it and the AI investigate. A strong model notices that the command is only printed. A small one may miss that, and then you can end it."}
       </p>
     </section>
   );

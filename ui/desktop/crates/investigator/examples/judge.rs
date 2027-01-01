@@ -4,6 +4,7 @@
 //! answer per line.
 
 use common::guard::{CaseFailure, EvidenceKind};
+use common::meaning;
 use investigator::exam::Paper;
 use investigator::redact::Redactor;
 use investigator::{http::Curl, investigate, Choice, Helper, Model, Provider};
@@ -52,6 +53,35 @@ impl Helper for Ask {
     }
 }
 
+/// The facts that the service adds by itself (see guard/evidence.rs).
+fn knowledge(case: &Case) -> Vec<(EvidenceKind, &'static str)> {
+    let value = |wanted: &str| {
+        let found = case.facts.iter().find(|(_, label, _)| label == wanted);
+        found.map_or("", |(_, _, value)| value.as_str())
+    };
+    let count = |label: &str| value(label).parse().unwrap_or(0);
+    let path = value("Path");
+    let randomness = value("Randomness of the new contents");
+    let randomness = randomness.split(' ').next().and_then(|n| n.parse().ok());
+    let commands = meaning::of_command(value("Command"));
+    let mut known: Vec<_> = commands
+        .into_iter()
+        .map(|text| (EvidenceKind::Alert, text))
+        .collect();
+    let signed = value("Signature").starts_with("signed");
+    let start = meaning::of_start(path, value("Started by"), signed);
+    known.extend(start.map(|text| (EvidenceKind::ProcessTree, text)));
+    known.extend(meaning::of_folder(path).map(|text| (EvidenceKind::ProgramFile, text)));
+    let changes = meaning::of_changes(
+        path,
+        count("Files changed in a minute"),
+        count("Files renamed"),
+        randomness.unwrap_or(0.0),
+    );
+    known.extend(changes.map(|text| (EvidenceKind::Activity, text)));
+    known
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let provider = args.next().expect("a provider, such as built_in");
@@ -66,6 +96,9 @@ fn main() {
         let mut paper = Paper::default();
         for (kind, label, value) in &case.facts {
             paper.add(*kind, label, value);
+        }
+        for (kind, known) in knowledge(&case) {
+            paper.add(kind, meaning::LABEL, known);
         }
         let model = Model {
             http: &Curl,

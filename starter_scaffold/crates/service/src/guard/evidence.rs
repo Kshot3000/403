@@ -10,7 +10,7 @@ use crate::baseline::BaselineStore;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use common::guard::{CaseState, EvidenceFact, EvidenceKind, MAX_FACT_CHARS};
-use common::{process_file_name, shannon_entropy};
+use common::{meaning, process_file_name, shannon_entropy};
 use inference::file_model::{inspect, telling_text, FileModel};
 use std::borrow::Cow;
 
@@ -60,6 +60,11 @@ type Line = (&'static str, String);
 
 fn line(label: &'static str, value: impl Into<String>) -> Line {
     (label, value.into())
+}
+
+/// What 403 itself knows. These texts never hold anything that a program wrote.
+fn known(texts: impl IntoIterator<Item = &'static str>) -> impl Iterator<Item = Line> {
+    texts.into_iter().map(|text| line(meaning::LABEL, text))
 }
 
 /// Facts with ids. The same case always numbers them the same way.
@@ -169,6 +174,7 @@ impl FileQuestion {
                 signature(&self.path, self.signed, self.signer.as_deref()),
             ),
         ];
+        lines.extend(known(meaning::of_folder(&self.path)));
         let is_windows_name = WINDOWS_PROGRAMS
             .iter()
             .any(|name| name.eq_ignore_ascii_case(process_file_name(&self.name)));
@@ -326,7 +332,10 @@ pub(crate) fn alert(case: &Case, now: DateTime<Utc>) -> Vec<Line> {
     ];
     if let Some(command) = &record.command {
         lines.push(line("Command", command.as_str()));
-        lines.extend(decoded(command).map(|script| line("Decoded command", script)));
+        let script = decoded(command);
+        let whole = format!("{command} {}", script.as_deref().unwrap_or(""));
+        lines.extend(script.map(|script| line("Decoded command", script)));
+        lines.extend(known(meaning::of_command(&whole)));
     }
     let state = match (record.frozen, record.ended) {
         (true, _) => "frozen by 403 until the case is decided",
@@ -394,8 +403,13 @@ fn describe(program: &Program) -> String {
 }
 
 pub(crate) fn process_tree(case: &Case, journal: &Journal) -> Vec<Line> {
+    let path = &case.record.program_path;
+    let parent = case.record.started_by.as_deref().unwrap_or("");
+    let start = meaning::of_start(path, parent, case.signed || in_windows_folder(path));
     let Some(program) = journal.same_run(case.record.pid, case.started) else {
-        return vec![line("Started by", known_parent(case))];
+        let mut lines = vec![line("Started by", known_parent(case))];
+        lines.extend(known(start));
+        return lines;
     };
     let mut lines: Vec<Line> = journal
         .ancestors(program)
@@ -413,6 +427,7 @@ pub(crate) fn process_tree(case: &Case, journal: &Journal) -> Vec<Line> {
     if lines.is_empty() {
         lines.push(line("Started by", known_parent(case)));
     }
+    lines.extend(known(start));
     let children = journal.children(program);
     if children.is_empty() {
         lines.push(line("Programs it started", "none"));
@@ -462,6 +477,12 @@ pub(crate) fn activity(
                     busiest.avg_written_file_entropy
                 ),
             ));
+            lines.extend(known(meaning::of_changes(
+                &seen.path,
+                busiest.files_modified_count,
+                busiest.files_renamed_count,
+                busiest.avg_written_file_entropy,
+            )));
         }
         if busiest.outbound_bytes_total > 0 {
             lines.push(line(

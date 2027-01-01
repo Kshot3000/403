@@ -526,6 +526,20 @@ fn cases_are_limited_and_windows_itself_is_left_alone() {
 }
 
 #[test]
+fn evidence_says_what_a_command_and_a_folder_mean() {
+    let pc = Pc::new();
+    pc.start(&tool(10, "reg.exe", DUMP));
+    let claim = pc.claim(true).unwrap();
+    let says = |kind, text: &str| {
+        pc.look(&claim, kind)
+            .iter()
+            .any(|fact| fact.label == common::meaning::LABEL && fact.value.contains(text))
+    };
+    assert!(says(EvidenceKind::Alert, "passwords of all accounts"));
+    assert!(says(EvidenceKind::ProgramFile, "The Windows folder"));
+}
+
+#[test]
 fn evidence_shows_what_the_program_did() {
     let mut pc = Pc::new();
     let parent = tool(900, "explorer.exe", "explorer.exe");
