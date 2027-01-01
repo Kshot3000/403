@@ -102,6 +102,11 @@ pub struct Dispatcher {
     // Opens that ended by making a new file, until the kernel names the file.
     made_new: HashSet<u64>,
     looked_at: HashMap<u64, Looks>,
+    // The last file event added nothing to judge a program by.
+    nothing_new: bool,
+    // Programs whose first opened file was scored. That reaches the ones that
+    // were running before 403. Their later opens say nothing.
+    opened_files: Recent,
 }
 
 /// How often a file was measured lately.
@@ -269,6 +274,12 @@ impl Dispatcher {
             Some(bytes) => Some(kernel_file::Sample::of(path.unwrap_or(""), bytes)),
             None => kernel_file::sample_written(path?),
         }
+    }
+
+    /// True when the event just normalized need not be scored. Scoring every one
+    /// takes so long that starts of other programs are noticed late.
+    pub(super) fn added_nothing(&self) -> bool {
+        self.nothing_new
     }
 
     /// Whether to read this file now, and whether it is a newly modified file for
@@ -552,6 +563,7 @@ impl Dispatcher {
         decoded: Decoded,
         ctx: Context<'_>,
     ) -> Result<TelemetryEvent, Error> {
+        self.nothing_new = false;
         let mut process = ctx.process;
         process.lineage = graph.lineage(process.pid);
         let (event_type, timestamp, network_detail, script_detail) = match decoded {
@@ -608,6 +620,9 @@ impl Dispatcher {
                 reported_new,
                 ..
             }) => {
+                let program = file_key_of(process.pid, &process.image_path);
+                self.nothing_new = reported_new || self.opened_files.contains(program);
+                self.opened_files.insert(program);
                 if reported_new && self.made_new.remove(&irp) {
                     self.own_files.insert(file_key_of(process.pid, &file_name));
                 }
@@ -628,11 +643,13 @@ impl Dispatcher {
                     Some(path) => self.look(file_key_of(process.pid, path), ctx.timestamp),
                     None => (true, true),
                 };
+                self.nothing_new = !look;
                 if look {
                     let sample = Self::write_sample(path.as_deref(), ctx.sample);
                     let harmless = path.as_deref().is_some_and(|path| {
                         self.judge_write(graph, process.pid, path, sample, ctx.timestamp)
                     });
+                    self.nothing_new = harmless;
                     match sample {
                         _ if !first || harmless => {}
                         Some(sample) => {
@@ -644,6 +661,7 @@ impl Dispatcher {
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
             }
             Decoded::File(kernel_file::Record::Finished { .. }) => {
+                self.nothing_new = true;
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
             }
             Decoded::File(kernel_file::Record::Delete { file_object, path }) => {

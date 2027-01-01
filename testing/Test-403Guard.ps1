@@ -71,12 +71,13 @@ Assert ($status.op -eq "guard" -and $status.status.settings.enabled) "the AI gua
 try {
     # A learned rule is only kept after a test on 200 normal program starts.
     for ($i = 0; $i -lt 230; $i++) { & $cmd /d /c "rem normal" }
+    $ended = Get-Date
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     do {
         Start-Sleep -Milliseconds 500
         $starts = (Invoke-403 @{ op = "get_guard" }).status.recorded_starts
     } while ($starts -lt 220 -and (Get-Date) -lt $deadline)
-    Assert ($starts -ge 220) "403 recorded $starts normal program starts"
+    Assert ($starts -ge 220) "403 recorded $starts normal program starts, $([int]((Get-Date) - $ended).TotalMilliseconds) ms after the last"
 
     # An attack, according to the AI.
     $bad = Start-Case "vssadmin delete shadows /all /quiet"

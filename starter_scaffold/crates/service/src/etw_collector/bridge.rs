@@ -69,7 +69,7 @@ pub struct IntakeCounts {
     pub dropped_oversize: u64,
     pub forwarded: u64,
     /// File events counted in the graph but not scored on their own, because
-    /// the burst was already reported or the telemetry queue was full.
+    /// they add nothing to what was scored or the telemetry queue was full.
     pub coalesced: u64,
     pub normalize_failed: u64,
     pub unfinished: u64,
@@ -402,7 +402,10 @@ impl Worker {
                             }
                         }
                         let lane = if event.event_type == EventType::FileWriteBurst {
-                            graph.file_event_lane(event.process.pid, event.timestamp_utc)
+                            match graph.file_event_lane(event.process.pid, event.timestamp_utc) {
+                                Lane::Ordinary if dispatcher.added_nothing() => Lane::Repeat,
+                                lane => lane,
+                            }
                         } else {
                             Lane::Ordinary
                         };
@@ -1098,6 +1101,37 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(report.intake.forwarded, 2);
         assert_eq!(report.intake.coalesced, 299);
+    }
+
+    #[tokio::test]
+    async fn file_events_that_add_nothing_are_not_scored() {
+        let create = |n: usize| {
+            let mut data = vec![0; 8];
+            data.extend(0x33u64.to_le_bytes());
+            data.extend([0; 16]);
+            wide(&mut data, &format!(r"C:\Synthetic\{n}.bin"));
+            data
+        };
+        let mut made = vec![0; 8];
+        made.extend(2u64.to_le_bytes());
+        made.extend([0; 4]);
+
+        let (producer, worker, _) = channel(QUEUE_CAPACITY);
+        let tree = SharedProcessTreeGraph::new();
+        let (tx, _rx) = mpsc::channel::<TelemetryEvent>(QUEUE_CAPACITY);
+        let start = kernel_start(200, 100, r"C:\Synthetic\unzip.exe");
+        producer.try_submit(raw(GUID_KERNEL_PROCESS, 1, 0, 4, start));
+        for n in 0..50 {
+            producer.try_submit(raw(GUID_KERNEL_FILE, 12, 1, 200, create(n)));
+            producer.try_submit(raw(GUID_KERNEL_FILE, 24, 0, 200, made.clone()));
+            producer.try_submit(raw(GUID_KERNEL_FILE, 30, 1, 200, create(n)));
+            producer.try_submit(raw(GUID_KERNEL_FILE, 16, 1, 200, file_write()));
+        }
+        drop(producer);
+        let report = worker.run(&tree, &tx).await.unwrap();
+        // The start and the program's first opened file.
+        assert_eq!(report.intake.forwarded, 2);
+        assert_eq!(report.intake.coalesced, 199);
     }
 
     #[test]

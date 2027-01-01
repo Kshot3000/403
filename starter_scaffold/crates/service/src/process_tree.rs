@@ -62,7 +62,8 @@ pub(crate) enum Lane {
     Ordinary,
     /// A ransomware burst. Scored before everything already queued.
     Urgent,
-    /// Same burst as a report just sent. Already counted in the graph.
+    /// Adds nothing to what was scored before, like the same burst again.
+    /// Already counted in the graph.
     Repeat,
 }
 
