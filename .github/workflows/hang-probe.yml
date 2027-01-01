@@ -1,5 +1,5 @@
-# Temporary: finds out why a few Windows 11 machines get stuck.
-name: Hang probe
+# Temporary: does the merged build freeze unrelated programs?
+name: Bystander probe
 on:
   push:
     branches: [claude/project-thread-81qwda]
@@ -8,12 +8,13 @@ permissions:
   actions: read
 jobs:
   probe:
-    runs-on: windows-11-arm
-    timeout-minutes: 14
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+        os: [windows-11-arm, windows-2025]
+        machine: [1, 2]
     defaults:
       run:
         shell: pwsh
@@ -27,46 +28,8 @@ jobs:
           github-token: ${{ github.token }}
       - name: Install
         run: |
-          mkdir probe | Out-Null
           $msi = (Get-ChildItem build -Recurse -Filter 403.msi)[0].FullName
-          "MSI=$msi" >> $env:GITHUB_ENV
           $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "msiexec exited with $($p.ExitCode)" }
-      - name: Everyday
-        continue-on-error: true
-        timeout-minutes: 3
-        run: ./testing/Test-403EverydayWork.ps1 *>&1 | Tee-Object probe/everyday.txt
-      - name: Live
-        id: live
-        continue-on-error: true
-        timeout-minutes: 5
-        run: ./testing/Test-403LiveService.ps1 -RequireDetections *>&1 | ForEach-Object { "$((Get-Date).ToString('HH:mm:ss')) $_" } | Tee-Object probe/live.txt
-      - name: Look after live
-        if: ${{ steps.live.outcome != 'success' }}
-        continue-on-error: true
-        timeout-minutes: 2
-        run: ./testing/Probe-403Hang.ps1 after-live
-      - uses: actions/upload-artifact@v7
-        if: ${{ steps.live.outcome != 'success' }}
-        with:
-          name: live-${{ matrix.machine }}
-          path: probe
-      - name: Window
-        id: window
-        continue-on-error: true
-        timeout-minutes: 2
-        shell: powershell
-        run: ./testing/Test-403Window.ps1 *>&1 | Tee-Object probe/window.txt
-      - name: Uninstall
-        id: uninstall
-        continue-on-error: true
-        timeout-minutes: 4
-        run: |
-          $p = Start-Process msiexec -ArgumentList "/x `"$env:MSI`" /qn /norestart /l*v probe\uninstall.log" -PassThru
-          if (-not $p.WaitForExit(75000)) { ./testing/Probe-403Hang.ps1 stuck-uninstall; throw "Uninstall is stuck" }
-          if ($p.ExitCode -ne 0) { throw "msiexec exited with $($p.ExitCode)" }
-      - uses: actions/upload-artifact@v7
-        if: ${{ steps.live.outcome != 'success' || steps.window.outcome != 'success' || steps.uninstall.outcome != 'success' }}
-        with:
-          name: end-${{ matrix.machine }}
-          path: probe
+      - name: Bystanders
+        run: ./testing/Test-403Bystanders.ps1
