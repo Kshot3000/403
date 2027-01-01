@@ -579,13 +579,23 @@ fn process_one_event(
     // Missing context must not be interpreted as zero mutations.
     let context = tree.with_graph_mut(|graph| {
         let process = &event.process;
-        let node = graph.get(process.pid)?;
         let at = event.timestamp_utc;
+        // A short program can end, and its PID go to another one, while its start
+        // waits here. The start itself says all there is to know, and the program
+        // can't have changed any file by then.
+        if event.event_type == common::EventType::ProcessStart
+            && graph
+                .get(process.pid)
+                .is_none_or(|node| node.started_at != at)
+        {
+            let parent = process.lineage.iter().rev().nth(1).cloned();
+            return Some((true, at, (parent, 0, 0.0)));
+        }
+        let node = graph.get(process.pid)?;
         if !node.active_at(at)
             || node.parent_pid != process.ppid
             || node.image_name != process.image_name
             || node.image_path != process.image_path
-            || (event.event_type == common::EventType::ProcessStart && node.started_at != at)
             || (event.event_type == common::EventType::ProcessStop && node.stopped_at != Some(at))
         {
             return None;
@@ -1216,6 +1226,53 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stats, crate::triage::worker::WorkerStats::default());
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
+    #[test]
+    fn a_start_is_judged_even_when_its_pid_was_given_to_another_program() {
+        let vault = std::env::temp_dir().join(format!("403-scm-pid-{}", Uuid::new_v4().simple()));
+        let runtime = ServiceRuntime::open_in_memory(&vault).unwrap();
+        let now = Utc::now();
+        runtime.store.ensure_learning_mode_started(now).unwrap();
+        let runtime: SharedRuntime = Arc::new(Mutex::new(runtime));
+        let tree = SharedProcessTreeGraph::new();
+        let start = |image: &str, at| {
+            let mut event = sample_event();
+            event.event_type = common::EventType::ProcessStart;
+            event.timestamp_utc = at;
+            event.process.image_name = image.to_string();
+            event.process.image_path = format!(r"C:\Users\Public\{image}");
+            event.process.lineage = vec!["winword.exe".into(), image.to_string()];
+            event
+        };
+        let mut queued = start("powershell.exe", now);
+        let newer = start("notepad.exe", now + chrono::Duration::seconds(1));
+        for event in [&queued, &newer] {
+            let process = &event.process;
+            tree.with_graph_mut(|graph| {
+                graph.record_process_start(
+                    process.pid,
+                    process.ppid,
+                    process.image_name.clone(),
+                    process.image_path.clone(),
+                    None,
+                    event.timestamp_utc,
+                )
+            });
+        }
+        let mut lines = CommandLineCache::default();
+        let result = process_one_event(&runtime, &tree, &mut queued, &mut lines).unwrap();
+        assert!(matches!(result, EventResult::Processed { .. }));
+        // Its parent still counts: Word started PowerShell.
+        let alerts = runtime.lock().unwrap().store.list_alerts(10).unwrap();
+        assert!(alerts
+            .iter()
+            .any(|alert| alert.rule_id == "office_browser_lolbin_spawn"));
+        // What can't be tied to its program is still left out.
+        queued.event_type = common::EventType::FileWriteBurst;
+        let result = process_one_event(&runtime, &tree, &mut queued, &mut lines).unwrap();
+        assert!(matches!(result, EventResult::OwnershipRejected));
         let _ = std::fs::remove_dir_all(vault);
     }
 
