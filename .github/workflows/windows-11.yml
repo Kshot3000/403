@@ -49,21 +49,38 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: ./testing/Test-403Guard.ps1
-      - name: Picture of the app
+      - name: Pictures of the app
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         continue-on-error: true
         shell: powershell
         run: |
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $area = [Windows.Forms.SystemInformation]::VirtualScreen
-          $picture = New-Object Drawing.Bitmap $area.Width, $area.Height
-          [Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
-          $picture.Save("$PWD\403-on-windows-11.png")
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
+          Start-Process "$env:ProgramFiles\403\403.exe"
+          Start-Sleep 6
+          $window = (Get-Process 403 | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1).MainWindowHandle
+          $app = [Windows.Automation.AutomationElement]::FromHandle($window)
+          function Save-Picture([string]$Name) {
+              $area = [Windows.Forms.SystemInformation]::VirtualScreen
+              $picture = New-Object Drawing.Bitmap $area.Width, $area.Height
+              [Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
+              $stream = New-Object IO.MemoryStream
+              $picture.Save($stream, [Drawing.Imaging.ImageFormat]::Jpeg)
+              [Convert]::ToBase64String($stream.ToArray()) -split '(.{200})' | Where-Object { $_ } | ForEach-Object { "PIC $Name $_" }
+          }
+          Save-Picture first
+          foreach ($tab in "Alerts & Rollback", "AI guard") {
+              $named = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), $tab
+              $button = $app.FindFirst("Descendants", $named)
+              if (-not $button) { "no button $tab"; continue }
+              $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+              Start-Sleep 3
+              Save-Picture ($tab -replace "[^A-Za-z]")
+          }
       - name: Memory, processor use and errors
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: |
-          Get-Process 403, 403d -ErrorAction SilentlyContinue | Format-Table Name, Id, CPU, @{ n = "MB"; e = { [int]($_.PrivateMemorySize64 / 1MB) } }
+          Get-Process -Name 403, 403d, msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Name, Id, CPU, @{ n = "MB"; e = { [int]($_.PrivateMemorySize64 / 1MB) } }
           Get-WinEvent -FilterHashtable @{ LogName = "Application", "System"; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-20) } -ErrorAction SilentlyContinue |
             Where-Object Message -Match "403" | Format-List TimeCreated, ProviderName, Message
       - name: Uninstall
@@ -81,7 +98,6 @@ jobs:
         with:
           name: 403-windows-11-test
           path: |
-            403-on-windows-11.png
             install.log
             uninstall.log
           if-no-files-found: warn
