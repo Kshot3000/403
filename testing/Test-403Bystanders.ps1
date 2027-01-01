@@ -25,10 +25,22 @@ public static class Starter403 {
     struct Started { public IntPtr Process, Thread; public int Pid, Tid; }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcessW(string app, StringBuilder command, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr env, string folder, ref Startup startup, out Started started);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint ms);
     [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint code);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     public static int Tries;
+
+    // Runs the command to its end without a console. One that it shared with a
+    // program it started would keep its PID taken.
+    public static int Run(string command) {
+        var startup = new Startup(); startup.Size = Marshal.SizeOf(typeof(Startup));
+        Started started;
+        if (!CreateProcessW(null, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero, false, 8, IntPtr.Zero, null, ref startup, out started)) throw new Win32Exception();
+        WaitForSingleObject(started.Process, 10000);
+        CloseHandle(started.Thread); CloseHandle(started.Process);
+        return started.Pid;
+    }
 
     // Starts the command until Windows gives it one of these PIDs. The others
     // end before they run anything, but keep their PIDs until the search is over,
@@ -60,12 +72,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 $bystanders = @()
 $locker = 0
 try {
-    $gone = foreach ($n in 1..40) {
-        $parent = Start-Process "$system\cmd.exe" -ArgumentList '/d /c start "" /b ping.exe -n 600 127.0.0.1' -WindowStyle Hidden -PassThru
-        $parent.WaitForExit()
-        $parent.Id
-        $parent.Dispose()
-    }
+    $gone = foreach ($n in 1..40) { [Starter403]::Run('cmd.exe /d /c start "" /b ping.exe -n 600 127.0.0.1') }
     $bystanders = @(Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" | Where-Object { $_.ParentProcessId -in $gone })
     if ($bystanders.Count -lt 30) { throw "Only $($bystanders.Count) of 40 test programs started" }
 
