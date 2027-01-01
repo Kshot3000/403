@@ -92,6 +92,15 @@ pub(crate) fn process_historical_event(
     process_runtime_event(runtime, event, observation, ObservationMode::Exited)
 }
 
+/// A start that waited until a newer program had its PID.
+pub(crate) fn process_replaced_start(
+    runtime: &mut ServiceRuntime,
+    event: &TelemetryEvent,
+    observation: PipelineObservation,
+) -> Result<PipelineOutcome> {
+    process_runtime_event(runtime, event, observation, ObservationMode::Replaced)
+}
+
 fn process_runtime_event(
     runtime: &mut ServiceRuntime,
     event: &TelemetryEvent,

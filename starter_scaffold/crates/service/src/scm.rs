@@ -532,6 +532,14 @@ enum EventResult {
     OwnershipRejected,
 }
 
+/// What became of the program behind a queued event.
+enum Owner {
+    Running,
+    Exited,
+    /// It ended, and its PID went to a newer program.
+    Replaced,
+}
+
 fn handle_event(
     runtime: &SharedRuntime,
     tree: &SharedProcessTreeGraph,
@@ -586,29 +594,32 @@ fn process_one_event(
         if event.event_type == common::EventType::ProcessStart
             && graph
                 .get(process.pid)
-                .is_none_or(|node| node.started_at != at)
+                .is_some_and(|node| node.started_at > at)
         {
             let parent = process.lineage.iter().rev().nth(1).cloned();
-            return Some((true, at, (parent, 0, 0.0)));
+            return Some((Owner::Replaced, at, (parent, 0, 0.0)));
         }
         let node = graph.get(process.pid)?;
         if !node.active_at(at)
             || node.parent_pid != process.ppid
             || node.image_name != process.image_name
             || node.image_path != process.image_path
+            || (event.event_type == common::EventType::ProcessStart && node.started_at != at)
             || (event.event_type == common::EventType::ProcessStop && node.stopped_at != Some(at))
         {
             return None;
         }
-        let exited = node.stopped_at.is_some();
+        let owner = match node.stopped_at {
+            Some(_) => Owner::Exited,
+            None => Owner::Running,
+        };
         Some((
-            exited,
+            owner,
             node.started_at,
             graph.guardrail_context(process.pid, process.ppid, at),
         ))
     });
-    let Some((exited, started_at, (parent_image_name, mutation_count_3s, avg_entropy_3s))) =
-        context
+    let Some((owner, started_at, (parent_image_name, mutation_count_3s, avg_entropy_3s))) = context
     else {
         return Ok(EventResult::OwnershipRejected);
     };
@@ -627,10 +638,14 @@ fn process_one_event(
         let mut guard = runtime
             .lock()
             .map_err(|_| anyhow!("service runtime lock poisoned"))?;
-        if exited {
-            crate::pipeline::process_historical_event(&mut guard, event, observation)?
-        } else {
-            process_event(&mut guard, event, observation)?
+        match owner {
+            Owner::Running => process_event(&mut guard, event, observation)?,
+            Owner::Exited => {
+                crate::pipeline::process_historical_event(&mut guard, event, observation)?
+            }
+            Owner::Replaced => {
+                crate::pipeline::process_replaced_start(&mut guard, event, observation)?
+            }
         }
     };
 

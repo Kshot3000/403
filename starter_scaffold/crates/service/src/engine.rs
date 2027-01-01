@@ -42,6 +42,8 @@ pub fn ingest_event(
 pub(crate) enum ObservationMode {
     Active,
     Exited,
+    /// Ended, and a newer program has its PID. Judged, but never learned from.
+    Replaced,
     ScoringFailed,
 }
 
@@ -55,7 +57,10 @@ pub(crate) fn ingest_observation(
 ) -> Result<(GuardrailDecision, Vec<i64>)> {
     // A failed evaluation must not teach the baseline that a new binary
     // or domain is familiar before the next successful score.
-    if mode != ObservationMode::ScoringFailed {
+    if !matches!(
+        mode,
+        ObservationMode::ScoringFailed | ObservationMode::Replaced
+    ) {
         store.ensure_learning_mode_started(now)?;
         store.prune_expired_baseline(now)?;
 

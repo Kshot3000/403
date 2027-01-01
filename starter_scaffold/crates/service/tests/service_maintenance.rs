@@ -341,8 +341,9 @@ async fn stale_or_unresolved_queued_events_cannot_train_the_baseline() {
         ],
     )
     .await;
-    assert_eq!(health.ownership_rejected, 6);
-    assert_eq!(health.events_processed, 1);
+    // The rules judge the start whose PID went to `replacement`, no more.
+    assert_eq!(health.ownership_rejected, 5);
+    assert_eq!(health.events_processed, 2);
     assert_eq!(health.event_errors, 0);
     let rt = runtime.lock().unwrap();
     assert!(!rt.store.binary_seen(&"a".repeat(64)).unwrap());
