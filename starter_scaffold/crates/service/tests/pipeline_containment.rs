@@ -359,6 +359,7 @@ fn alert_lineage_is_captured_before_pid_reuse_and_never_persisted() {
     );
     // Even a replayed UUID, PID and image must not alias the old SQLite row.
     sample.timestamp_utc = next;
+    sample.event_type = common::EventType::ProcessStart;
     sample.process.lineage = tree.lineage(4343);
     process_event(&mut runtime, &sample, obs(0, 0.0, next)).unwrap();
     let response = handle_request(&mut runtime, IpcRequest::ListAlerts { limit: 50 });

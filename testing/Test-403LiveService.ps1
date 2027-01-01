@@ -250,6 +250,10 @@ Write-Host ("Service memory: {0:N0} MB; CPU time: {1:N1} s; events scored: {2}" 
 $health = Invoke-403 @{ op = "get_scoring_health" }
 Write-Host "Scoring backend: $($health.backend) ($($health.heuristic_reason)); failures: $($health.scoring_failures)"
 
+$repeated = (Invoke-403 @{ op = "list_alerts"; limit = 500 }).alerts |
+    Group-Object pid, rule_id, summary | Where-Object Count -gt 3 | Sort-Object Count -Descending | Select-Object -First 3
+if ($repeated) { throw "403 repeats alerts: $(($repeated | ForEach-Object { "$($_.Count) x $($_.Name)" }) -join '; ')" }
+
 if ($undo -le 0) { throw "Undo did not let the frozen program carry on" }
 
 $total = $simulations.Count

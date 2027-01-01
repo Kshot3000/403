@@ -53,17 +53,6 @@ impl GuardrailRule {
         }
     }
 
-    /// Rules that judge a command line, which stays the same for a process.
-    pub(crate) fn is_attack_command(self) -> bool {
-        matches!(
-            self,
-            Self::PasswordDumpCommand
-                | Self::BackupDeletionCommand
-                | Self::DownloadAndRun
-                | Self::ProtectionTurnedOff
-        )
-    }
-
     pub fn severity(self) -> &'static str {
         match self {
             Self::RansomwareFastPath

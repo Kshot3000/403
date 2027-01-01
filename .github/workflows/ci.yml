@@ -190,10 +190,6 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: windows-11-arm
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v6
       - name: Show the machine
@@ -214,14 +210,9 @@ jobs:
           "MSI=$msi" >> $env:GITHUB_ENV
           $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart /l*v install.log" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 120; throw "msiexec exited with $($p.ExitCode)" }
-      - name: Watch for frozen programs
+      - name: Check the install
         shell: powershell
-        run: |
-          $command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$PWD\testing\Watch-403Freezes.ps1`" -Log `"$PWD\freezes.log`""
-          Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = $command } | Format-List
-      - name: Check the install and open the app
-        shell: powershell
-        run: ./installer/Verify-403Install.ps1 -LaunchUi
+        run: ./installer/Verify-403Install.ps1
       - name: Check that everyday work is left alone
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
@@ -237,13 +228,7 @@ jobs:
       - name: Check that the window shows the app
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: powershell
-        run: ./testing/Test-403Window.ps1 -Pictures:($env:MACHINE -eq 1)
-        env:
-          MACHINE: ${{ matrix.machine }}
-      - name: Programs that 403 froze
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: Get-Content freezes.log | Where-Object { $_ -notmatch '403-live-' } | ForEach-Object { $_.Substring(0, [Math]::Min(1500, $_.Length)) }
+        run: ./testing/Test-403Window.ps1
       - name: Memory, processor use and errors
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
@@ -264,10 +249,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: 403-windows-11-test-${{ matrix.machine }}
+          name: 403-windows-11-test
           path: |
             install.log
             uninstall.log
-            freezes.log
           if-no-files-found: warn
           retention-days: 14

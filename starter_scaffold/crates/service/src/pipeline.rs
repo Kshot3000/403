@@ -959,6 +959,8 @@ mod tests {
         let mut rx = runtime.triage.subscribe().unwrap();
         assert!(runtime.triage.subscribe().is_none());
         let mut event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
+        // Each start is a new program, which gets its own alert.
+        event.event_type = common::EventType::ProcessStart;
         event.script_detail = Some(common::ScriptDetail {
             script_snippet_truncated: Some("private fixture".into()),
             obfuscation_score: None,
@@ -1056,7 +1058,8 @@ mod tests {
             .review_worker(move || Tier2Engine::new(MockTier2Backend::new(response.clone())))
             .unwrap();
         let handle = tokio::spawn(task);
-        let event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
+        let mut event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
+        event.event_type = common::EventType::ProcessStart;
         let obs = || observation(0, 0.0, event.timestamp_utc);
         process_event(&mut runtime, &event, obs()).unwrap();
         tokio::task::yield_now().await;

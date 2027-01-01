@@ -1,7 +1,7 @@
 //! Wires telemetry observations into the baseline store and guardrail engine.
 
 use crate::baseline::{BaselineBinary, BaselineStore, NewAlert};
-use crate::guardrails::{evaluate, GuardrailDecision, GuardrailObservation};
+use crate::guardrails::{evaluate, GuardrailDecision, GuardrailObservation, GuardrailRule};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use common::TelemetryEvent;
@@ -95,7 +95,9 @@ pub(crate) fn ingest_observation(
     let mut ids = Vec::with_capacity(decision.hits.len());
     if decision.triggered() {
         for hit in &decision.hits {
-            if hit.rule.is_attack_command()
+            // Every event of a program repeats what its command line or file already
+            // showed. A ransomware burst is news each time, as a freeze rests on it.
+            if hit.rule != GuardrailRule::RansomwareFastPath
                 && store.already_alerted(event, hit.rule.id(), &hit.summary)?
             {
                 continue;
@@ -177,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn an_attack_command_alerts_once_per_process() {
+    fn a_rule_alerts_once_per_process() {
         let store = BaselineStore::open_in_memory().unwrap();
         let mut event = sample_event(
             r"C:\Windows\reg.exe",
@@ -194,5 +196,10 @@ mod tests {
         // A new process that reuses the PID.
         event.event_type = EventType::ProcessStart;
         assert_eq!(ingest(&event), 2);
+        // The same for a command that other rules judge.
+        event.process.command_line = Some("cmd /c vssadmin delete shadows".into());
+        assert_eq!(ingest(&event), 3);
+        event.event_type = EventType::FileWriteBurst;
+        assert_eq!(ingest(&event), 3);
     }
 }
