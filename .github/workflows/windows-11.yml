@@ -1,0 +1,88 @@
+name: Windows 11
+
+# Windows Server is not Windows 11. GitHub's only Windows 11 machines have ARM
+# processors, where Windows runs the x64 programs of 403 through its emulator.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-11.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  install:
+    name: Windows 11 install, live events and uninstall
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Show the machine
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber, OSArchitecture
+          Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores
+          Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List AMRunningMode, RealTimeProtectionEnabled
+      - uses: actions/download-artifact@v7
+        with:
+          name: 403-unsigned-test-build
+          path: build
+          run-id: 53072059235
+          github-token: ${{ github.token }}
+      - name: Install
+        id: install
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem build -Recurse -Filter 403.msi)[0].FullName
+          "MSI=$msi" >> $env:GITHUB_ENV
+          $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart /l*v install.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 120; throw "msiexec exited with $($p.ExitCode)" }
+      - name: Check the install and open the app
+        shell: powershell
+        run: ./installer/Verify-403Install.ps1 -LaunchUi
+      - name: Check that live events reach the scorer
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: ./testing/Test-403LiveService.ps1 -RequireDetections
+      - name: Check that the AI guard holds, reads and judges a real program
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: ./testing/Test-403Guard.ps1
+      - name: Picture of the app
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        continue-on-error: true
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $area = [Windows.Forms.SystemInformation]::VirtualScreen
+          $picture = New-Object Drawing.Bitmap $area.Width, $area.Height
+          [Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
+          $picture.Save("$PWD\403-on-windows-11.png")
+      - name: Memory, processor use and errors
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          Get-Process 403, 403d -ErrorAction SilentlyContinue | Format-Table Name, Id, CPU, @{ n = "MB"; e = { [int]($_.PrivateMemorySize64 / 1MB) } }
+          Get-WinEvent -FilterHashtable @{ LogName = "Application", "System"; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-20) } -ErrorAction SilentlyContinue |
+            Where-Object Message -Match "403" | Format-List TimeCreated, ProviderName, Message
+      - name: Uninstall
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec -ArgumentList "/x `"$env:MSI`" /qn /norestart /l*v uninstall.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content uninstall.log -Tail 120; throw "msiexec exited with $($p.ExitCode)" }
+      - name: Check the uninstall
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: powershell
+        run: ./installer/Verify-403Uninstall.ps1
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: 403-windows-11-test
+          path: |
+            403-on-windows-11.png
+            install.log
+            uninstall.log
+          if-no-files-found: warn
+          retention-days: 14
