@@ -57,7 +57,7 @@ dl{display:grid;gap:22px;margin:34px 0 26px}
 dl div{padding-left:20px;border-left:2px solid var(--hot)}
 dt{font-size:21px;font-weight:650;letter-spacing:-.015em}
 dd{margin-top:5px;max-width:35em;color:var(--soft);font-size:17px;text-shadow:0 0 14px var(--bg)}
-footer{margin-top:70px;font-size:16px;color:var(--dim)}
+footer{margin-top:28px;font-size:16px;color:var(--dim)}
 footer a{display:inline-flex;align-items:center;min-height:44px}
 #pause{position:fixed;right:clamp(20px,4.5vw,72px);bottom:38px;z-index:5;width:44px;height:44px;display:grid;place-items:center;padding:0;border:1px solid #ffffff4a;border-radius:50%;background:#05060999}
 #pause svg{width:20px;height:20px}
