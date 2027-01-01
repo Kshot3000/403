@@ -22,7 +22,7 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
 use common::guard::*;
 use common::{
-    is_protected_containment_target, is_protected_os_process, process_file_name, ContainmentAction,
+    is_protected_containment_target, is_protected_os_process, ContainmentAction,
     ContainmentLedgerRecord, ContainmentLedgerStatus, EventType, TelemetryEvent, VerdictLevel,
 };
 use containment::ProcessController;
@@ -47,22 +47,6 @@ const MAX_HEADLINE_CHARS: usize = 140;
 const MAX_EXPLANATION_CHARS: usize = 900;
 const MAX_CITED: usize = 10;
 const LISTED_CASES: usize = 40;
-
-/// Windows programs that the desktop or many other programs depend on.
-const NEVER_HELD: &[&str] = &[
-    "explorer.exe",
-    "svchost.exe",
-    "dwm.exe",
-    "sihost.exe",
-    "fontdrvhost.exe",
-    "taskhostw.exe",
-    "runtimebroker.exe",
-    "conhost.exe",
-    "logonui.exe",
-    "consent.exe",
-    "trustedinstaller.exe",
-    "tiworker.exe",
-];
 
 /// A case with what only the service needs to know about it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,7 +92,7 @@ impl Case {
     /// Only an unsigned program outside the Windows folder is its own culprit.
     /// A Windows tool is innocent of what it was told to do.
     fn file_is_culprit(&self) -> bool {
-        !self.signed && !evidence::in_windows_folder(&self.record.program_path)
+        !self.signed && !common::in_windows_folder(&self.record.program_path)
     }
 
     fn list_view(&self) -> CaseRecord {
@@ -215,12 +199,7 @@ pub(crate) fn may_hold(pid: u32, name: &str, path: &str) -> bool {
     if is_protected_containment_target(pid, name) || is_protected_os_process(path) {
         return false;
     }
-    let name = process_file_name(name);
-    if evidence::in_windows_folder(path)
-        && NEVER_HELD
-            .iter()
-            .any(|safe| safe.eq_ignore_ascii_case(name))
-    {
+    if common::keeps_windows_usable(path) {
         return false;
     }
     // 403 itself, which has to stay able to undo a freeze.

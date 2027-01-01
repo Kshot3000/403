@@ -9,7 +9,7 @@
 
 use crate::allowlist::enforce_process_allowlist;
 use crate::error::{ContainmentError, Result};
-use common::{is_protected_containment_target, process_file_name};
+use common::{is_protected_containment_target, keeps_windows_usable, process_file_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -26,6 +26,11 @@ pub trait ProcessController {
     fn terminate_suspended_process(&mut self, pid: u32) -> Result<()>;
 
     fn is_suspended(&self, pid: u32) -> bool;
+
+    /// False when `pid` now belongs to another program than `image_name`.
+    fn still_runs(&self, _pid: u32, _image_name: &str) -> bool {
+        true
+    }
 
     /// Identities this controller froze under `root`, to be stored with the
     /// action so that it can still be undone after a service restart.
@@ -355,10 +360,19 @@ fn normalize_path(path: &str) -> String {
 }
 
 /// Breadth-first process-tree walk with cycle protection and stable child order.
+///
+/// Windows never clears the parent PID of a program whose parent exited, and
+/// gives that PID to a new program later. So an older "child" is unrelated.
 pub fn walk_process_tree(root: u32, snapshot: &[ProcessIdentity]) -> Vec<u32> {
+    let starts: HashMap<u32, u64> = snapshot
+        .iter()
+        .map(|identity| (identity.pid, identity.start_token))
+        .collect();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for identity in snapshot {
-        if identity.parent_pid != 0 && identity.parent_pid != identity.pid {
+        let parent_start = starts.get(&identity.parent_pid).copied().unwrap_or(0);
+        let older = identity.start_token != 0 && identity.start_token < parent_start;
+        if identity.parent_pid != 0 && identity.parent_pid != identity.pid && !older {
             children
                 .entry(identity.parent_pid)
                 .or_default()
@@ -394,8 +408,15 @@ pub fn plan_suspend_tree(root: u32, snapshot: &[ProcessIdentity]) -> Result<Vec<
         .ok_or_else(|| ContainmentError::Platform(format!("pid {root} was not found")))?;
     enforce_identity_allowlist(&root_identity)?;
 
+    // Whatever these started, such as the programs Explorer opens, is not the
+    // work of the program to freeze.
+    let related: Vec<ProcessIdentity> = snapshot
+        .iter()
+        .filter(|entry| entry.pid == root || !keeps_windows_usable(&entry.image_path))
+        .cloned()
+        .collect();
     let mut planned = Vec::new();
-    for pid in walk_process_tree(root, snapshot) {
+    for pid in walk_process_tree(root, &related) {
         let Some(identity) = snapshot.iter().find(|entry| entry.pid == pid) else {
             continue;
         };
@@ -478,6 +499,10 @@ impl ProcessController for WindowsProcessController {
         self.suspended.contains_key(&pid)
     }
 
+    fn still_runs(&self, pid: u32, image_name: &str) -> bool {
+        windows_imp::still_runs(pid, image_name)
+    }
+
     fn frozen_under(&self, root: u32) -> Vec<ProcessIdentity> {
         frozen_under(root, &self.suspended)
     }
@@ -533,8 +558,7 @@ mod windows_imp {
         root: u32,
         suspended: &mut HashMap<u32, SuspendedTarget>,
     ) -> Result<Vec<u32>> {
-        let snapshot = snapshot_processes()?;
-        let planned = plan_suspend_tree(root, &snapshot)?;
+        let planned = plan_suspend_tree(root, &pinned_tree(root, &snapshot_processes()?)?)?;
         let mut frozen = Vec::new();
         for planned_identity in planned {
             match suspend_one(root, &planned_identity, suspended) {
@@ -547,6 +571,46 @@ mod windows_imp {
             }
         }
         Ok(frozen)
+    }
+
+    /// The possible members of the tree, with the path and start of each, which
+    /// a snapshot lacks. What 403 can't open, it can't freeze either.
+    fn pinned_tree(root: u32, snapshot: &[ProcessIdentity]) -> Result<Vec<ProcessIdentity>> {
+        let ours = std::env::current_exe().ok();
+        let ours = ours.as_deref().and_then(std::path::Path::parent);
+        let mut members = Vec::new();
+        for pid in walk_process_tree(root, snapshot) {
+            let Some(found) = snapshot.iter().find(|entry| entry.pid == pid) else {
+                continue;
+            };
+            match pin_live_identity(found) {
+                Ok(live) if pid == root => members.push(live),
+                // 403 has to stay able to undo a freeze.
+                Ok(live)
+                    if live.start_token != 0
+                        && std::path::Path::new(&live.image_path).parent() != ours =>
+                {
+                    members.push(live)
+                }
+                Err(err) if pid == root => return Err(err),
+                _ => {}
+            }
+        }
+        Ok(members)
+    }
+
+    pub fn still_runs(pid: u32, image_name: &str) -> bool {
+        let expected = ProcessIdentity {
+            pid,
+            parent_pid: 0,
+            image_name: image_name.to_string(),
+            image_path: String::new(),
+            start_token: 0,
+        };
+        // When it can't be opened, the freeze itself reports why.
+        pin_live_identity(&expected).map_or(true, |live| {
+            live.image_path.is_empty() || identities_match(&expected, &live)
+        })
     }
 
     /// Returns the PID when this call froze it, and `None` when it is protected
@@ -1028,6 +1092,16 @@ mod tests {
             identity(11, 10, "c.exe", r"C:\c.exe", 1),
         ];
         assert_eq!(walk_process_tree(10, &snapshot), vec![10, 11, 12]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pid_that_another_program_took_over_is_noticed() {
+        let ctl = WindowsProcessController::new();
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_str().unwrap();
+        assert!(ctl.still_runs(std::process::id(), name));
+        assert!(!ctl.still_runs(std::process::id(), "locker.exe"));
     }
 
     #[cfg(windows)]

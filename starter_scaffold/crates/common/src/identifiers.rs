@@ -116,6 +116,45 @@ pub fn is_protected_os_process(name_or_path: &str) -> bool {
         .any(|protected| file_name.eq_ignore_ascii_case(protected))
 }
 
+pub fn in_windows_folder(path: &str) -> bool {
+    let path = path.replace('/', "\\").to_ascii_lowercase();
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    // Kernel events name a drive by its device.
+    let below_drive = match path.strip_prefix(r"\device\harddiskvolume") {
+        Some(rest) => rest.trim_start_matches(|ch: char| ch.is_ascii_digit()),
+        None => path.get(2..).unwrap_or(""),
+    };
+    // Any program can write to these two.
+    below_drive.starts_with(r"\windows\")
+        && !below_drive.starts_with(r"\windows\temp\")
+        && !below_drive.starts_with(r"\windows\tasks\")
+}
+
+/// Windows programs that the desktop or many other programs depend on.
+const NEVER_HELD: &[&str] = &[
+    "explorer.exe",
+    "svchost.exe",
+    "dwm.exe",
+    "sihost.exe",
+    "fontdrvhost.exe",
+    "taskhostw.exe",
+    "runtimebroker.exe",
+    "conhost.exe",
+    "logonui.exe",
+    "consent.exe",
+    "trustedinstaller.exe",
+    "tiworker.exe",
+];
+
+/// True for a Windows program in [`NEVER_HELD`], not for a copy elsewhere.
+pub fn keeps_windows_usable(path: &str) -> bool {
+    let name = process_file_name(path);
+    in_windows_folder(path)
+        && NEVER_HELD
+            .iter()
+            .any(|safe| safe.eq_ignore_ascii_case(name))
+}
+
 /// Returns true when `pid` is a protected kernel process identifier.
 pub fn is_protected_os_pid(pid: u32) -> bool {
     PROTECTED_OS_PIDS.contains(&pid)

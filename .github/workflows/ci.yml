@@ -156,6 +156,11 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: ./testing/Test-403LiveService.ps1 -RequireDetections
+      - name: Check that a freeze leaves unrelated programs alone
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: pwsh
+        run: ./testing/Test-403Bystanders.ps1
       - name: Check that the AI guard holds, reads and judges a real program
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
@@ -221,6 +226,11 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: ./testing/Test-403LiveService.ps1 -RequireDetections
+      - name: Check that a freeze leaves unrelated programs alone
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: pwsh
+        run: ./testing/Test-403Bystanders.ps1
       - name: Check that the AI guard holds, reads and judges a real program
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
@@ -237,6 +247,8 @@ jobs:
           Get-WinEvent -FilterHashtable @{ LogName = "Application", "System"; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-20) } -ErrorAction SilentlyContinue |
             Where-Object Message -Match "403" | Format-List TimeCreated, ProviderName, Message
       - name: Uninstall
+        # A stuck step would take the whole job's log with it.
+        timeout-minutes: 3
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: |

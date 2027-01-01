@@ -10,7 +10,7 @@ use crate::baseline::BaselineStore;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use common::guard::{CaseState, EvidenceFact, EvidenceKind, MAX_FACT_CHARS};
-use common::{meaning, process_file_name, shannon_entropy};
+use common::{in_windows_folder, meaning, process_file_name, shannon_entropy};
 use inference::file_model::{inspect, telling_text, FileModel};
 use std::borrow::Cow;
 
@@ -80,20 +80,6 @@ pub(crate) fn number(kind: EvidenceKind, lines: Vec<Line>) -> Vec<EvidenceFact> 
             value: clean(&value, MAX_FACT_CHARS),
         })
         .collect()
-}
-
-pub(crate) fn in_windows_folder(path: &str) -> bool {
-    let path = path.replace('/', "\\").to_ascii_lowercase();
-    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
-    // Kernel events name a drive by its device.
-    let below_drive = match path.strip_prefix(r"\device\harddiskvolume") {
-        Some(rest) => rest.trim_start_matches(|ch: char| ch.is_ascii_digit()),
-        None => path.get(2..).unwrap_or(""),
-    };
-    // Any program can write to these two.
-    below_drive.starts_with(r"\windows\")
-        && !below_drive.starts_with(r"\windows\temp\")
-        && !below_drive.starts_with(r"\windows\tasks\")
 }
 
 /// `signed` is only true when Windows confirmed a signature, so its absence
