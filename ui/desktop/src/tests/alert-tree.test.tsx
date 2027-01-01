@@ -23,12 +23,12 @@ it("checks descendants only on demand and drops stale or invalid snapshots", asy
     expect(get).not.toHaveBeenCalled();
     await click(0);
     expect(get).toHaveBeenCalledWith(alert.id, alert.event_id);
-    expect(container.textContent).toContain("Partial snapshot");
+    expect(container.textContent).toContain("Some programs are missing");
     expect(container.querySelector("li li li bdi")?.textContent).toBe("worker.exe");
     expect(container.querySelector("li button")).toBeNull();
     for (let i = 0; i < 2; i++) {
       await click(1);
-      expect(container.textContent).toContain("No current snapshot");
+      expect(container.textContent).toContain("403 no longer has this");
       expect(container.querySelector("ul")).toBeNull();
     }
     let finish!: () => void;
@@ -38,7 +38,7 @@ it("checks descendants only on demand and drops stale or invalid snapshots", asy
     await click(1);
     await click(0);
     await act(async () => finish());
-    expect(container.textContent).toBe("Check descendants");
+    expect(container.textContent).toBe("See what it started");
   } finally {
     await act(async () => root.unmount());
     get.mockRestore();

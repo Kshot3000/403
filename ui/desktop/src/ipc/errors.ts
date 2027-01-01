@@ -60,8 +60,9 @@ export function parseRollbackRejected(message: string): IpcRollbackError | null 
 
 export function formatRollbackBanner(error: IpcRollbackError): string {
   if (error.code === "outcome_unknown") {
-    return "Rollback outcome unknown. Check the containment ledger before trying again.";
+    return "403 can't tell whether that was undone. Look under Everything 403 did before you try again.";
   }
-  const target = error.action_id ? ` ${error.action_id}` : "";
-  return `Rollback rejected (${error.code})${target}: ${error.message}`;
+  if (error.code === "already_rolled_back") return "That was already undone.";
+  const target = error.action_id ? `, ${error.action_id}` : "";
+  return `403 couldn't undo that: ${error.message} (${error.code}${target})`;
 }

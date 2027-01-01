@@ -21,7 +21,7 @@ function branches(tree: AlertTree, root: string | null) {
       </li>
     );
   }
-  return <ul aria-label="Tracked process and descendants">{node(0)}</ul>;
+  return <ul aria-label="This program and what it started">{node(0)}</ul>;
 }
 
 export function AlertTreeView({ alert }: { alert: AlertRecord }) {
@@ -40,23 +40,23 @@ export function AlertTreeView({ alert }: { alert: AlertRecord }) {
 
   const view = tree && branches(tree, alert.image_name);
   return (
-    <section className="alert-tree" aria-label="Descendant snapshot">
-      <button className="ghost" type="button" aria-expanded={open} onClick={() => {
+    <section className="alert-tree" aria-label="Programs it started">
+      <button className="btn small" type="button" aria-expanded={open} onClick={() => {
         setTree(undefined);
         setOpen(!open);
       }}>
-        {open ? "Hide descendants" : "Check descendants"}
+        {open ? "Hide them" : "See what it started"}
       </button>
       {open && (
         <>
-          <button className="ghost" type="button" disabled={tree === undefined}
+          <button className="btn small" type="button" disabled={tree === undefined}
             onClick={() => refresh(revision + 1)}>Refresh</button>
           <p role="status" className="meta">
-            {tree === undefined ? "Checking the local process tree…"
-              : !view ? "No current snapshot available for this alert."
-              : tree.partial ? "Partial snapshot. Some branches are omitted."
-              : tree.nodes.length === 1 ? "No active descendants observed at last check."
-              : "Active descendants observed at last check. Refresh to check again."}
+            {tree === undefined ? "Looking…"
+              : !view ? "403 no longer has this for the alert."
+              : tree.partial ? "Some programs are missing from this list."
+              : tree.nodes.length === 1 ? "It started nothing that is still running."
+              : "These were running at the last check."}
           </p>
           {view}
         </>

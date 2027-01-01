@@ -50,17 +50,51 @@ export function rollbackCommandFor(
 export function rollbackLabel(action: ContainmentLedgerRecord): string {
   switch (rollbackCommandFor(action)) {
     case "resume_process":
-      return "Resume process";
+      return "Let it run again";
     case "remove_firewall_rule":
-      return action.firewall_rule
-        ? `Remove ${action.firewall_rule}`
-        : "Remove firewall rule";
+      return action.target_ip ? `Unblock ${action.target_ip}` : "Unblock the address";
     case "restore_quarantine":
-      return "Restore from vault";
+      return "Put the file back";
     case "rollback_containment":
-      return "Roll back";
+      return "Undo";
     default:
-      return "Rolled back";
+      return "Undone";
+  }
+}
+
+export function fileName(path: string): string {
+  return path.split(/[\\/]/).at(-1) || path;
+}
+
+/** What 403 did, in everyday words. */
+export function actionText(action: ContainmentLedgerRecord): string {
+  const program = action.target_path ? fileName(action.target_path) : "a program";
+  switch (action.action_kind) {
+    case "suspend_process_tree":
+      return `Froze ${program}`;
+    case "block_outbound_ip":
+      return `Blocked ${action.target_ip ?? "an internet address"} for ${program}`;
+    case "quarantine_file":
+      return `Moved ${program} to quarantine`;
+    case "prompt_user":
+      return `Warned you about ${program}`;
+    default:
+      return `Recorded ${program}`;
+  }
+}
+
+/** Shown once 403's service has confirmed the undo. */
+export function undoneText(action: ContainmentLedgerRecord): string {
+  const program = action.target_path ? fileName(action.target_path) : "The program";
+  switch (action.action_kind) {
+    case "suspend_process_tree":
+      return `${program} can run again.`;
+    case "block_outbound_ip":
+      return `${action.target_ip ?? "The address"} is no longer blocked.`;
+    case "quarantine_file":
+      return `${program} is back where it was.`;
+    default:
+      return "Undone.";
   }
 }
 

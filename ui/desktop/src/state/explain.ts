@@ -5,6 +5,41 @@ export interface Explanation {
   advice: string;
 }
 
+/** One line for lists. Like the explanation, it says only what the rule checked. */
+export function alertTitle({ rule_id, image_name, summary }: Pick<AlertRecord, "rule_id" | "image_name" | "summary">): string {
+  const program = image_name ?? "A program";
+  switch (rule_id) {
+    case "ransomware_fast_path":
+      return `${program} scrambled many files within seconds`;
+    case "encoded_powershell_entropy":
+      return "PowerShell was given a disguised command";
+    case "office_browser_lolbin_spawn":
+      return `An Office app or browser started ${program}`;
+    case "unsigned_user_writable_path":
+      return `${program} doesn't say who made it`;
+    case "credential_access":
+      return /vssadmin/i.test(summary) && !/lsass/i.test(summary)
+        ? "A command to delete Windows' backups was used"
+        : `${program} opened Windows' sign-in details`;
+    case "password_dump_command":
+      return "A command tried to copy your passwords";
+    case "backup_deletion_command":
+      return "A command tried to delete Windows' backups";
+    case "download_and_run":
+      return "A command tried to fetch code and run it";
+    case "protection_turned_off":
+      return "A command tried to weaken Windows' protection";
+    case "harmful_file_model":
+      return `${program} looks like a harmful program`;
+    case "learned_rule":
+      return `${program} matched an earlier attack`;
+    case "tier1_risk_score":
+      return `${program} did several unusual things`;
+    default:
+      return `${program} matched a safety rule`;
+  }
+}
+
 /** Says what a rule saw in everyday words. Never claims more than the rule checked. */
 export function explainAlert(alert: Pick<AlertRecord, "rule_id" | "summary">): Explanation {
   switch (alert.rule_id) {
@@ -58,7 +93,7 @@ export function explainAlert(alert: Pick<AlertRecord, "rule_id" | "summary">): E
     case "learned_rule":
       return {
         what: "This program matched a rule that 403 learned from an earlier attack on this PC, so 403 froze it as it started.",
-        advice: "Open the AI guard page to end it. If you trust it, let it run there, and 403 forgets the rule.",
+        advice: "Open the Guard page to end it. If you trust it, let it run there, and 403 forgets the rule.",
       };
     case "tier1_risk_score":
       return {

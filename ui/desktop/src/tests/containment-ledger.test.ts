@@ -18,7 +18,7 @@ describe("containment ledger display and rollback errors", () => {
       action_id: "synthetic-id",
       code: "outcome_unknown",
       message: "private diagnostic",
-    })).toBe("Rollback outcome unknown. Check the containment ledger before trying again.");
+    })).toBe("403 can't tell whether that was undone. Look under Everything 403 did before you try again.");
   });
 
   beforeEach(() => {
@@ -38,7 +38,7 @@ describe("containment ledger display and rollback errors", () => {
       "act-q-11",
     ]);
     expect(ledgerTargetLabel(active[2]!)).toContain("403-Block-5100");
-    expect(rollbackLabel(active[0]!)).toBe("Resume process");
+    expect(rollbackLabel(active[0]!)).toBe("Let it run again");
   });
 
   it("rolls back by action_id and then returns already_rolled_back", async () => {
@@ -65,7 +65,7 @@ describe("containment ledger display and rollback errors", () => {
     );
     expect(parsed?.code).toBe("unknown_action");
     expect(formatRollbackBanner(parsed!)).toBe(
-      "Rollback rejected (unknown_action) missing: unknown containment action id missing",
+      "403 couldn't undo that: unknown containment action id missing (unknown_action, missing)",
     );
     const thrown = new RollbackRejectedError(parsed!);
     expect(thrown.toIpcError().action_id).toBe("missing");

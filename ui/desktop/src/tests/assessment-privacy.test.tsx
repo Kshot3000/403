@@ -28,7 +28,7 @@ it("shows no AI review controls while review is off", async () => {
     await act(async () => root.render(<App />));
     expect(container.textContent).not.toContain("AI review");
     const privacy = Array.from(container.querySelectorAll<HTMLButtonElement>("nav button")).find(
-      (node) => node.textContent === "Privacy",
+      (node) => node.textContent === "Settings",
     )!;
     await act(async () => privacy.click());
     expect(container.querySelector(".assessment-preference")).toBeNull();
@@ -57,20 +57,20 @@ it("keeps assessments hidden across a late poll and restores them only on reques
     const pending = new Promise<typeof old>((resolve) => { resolvePoll = resolve; });
     vi.spyOn(bridge, "getSnapshot").mockReturnValueOnce(pending);
     await act(async () => vi.advanceTimersByTimeAsync(SNAPSHOT_POLL_MS));
-    await tab("Privacy");
+    await tab("Settings");
     await act(async () => toggle().click());
     expect(toggle().checked).toBe(true);
     await act(async () => resolvePoll(old));
     expect(toggle().checked).toBe(true);
-    await tab("Alerts & Rollback");
+    await tab("Alerts");
     expect(container.querySelector(".advisory")).toBeNull();
     expect(container.textContent).not.toContain(old.incidents[0]!.tier2_summary!);
     expect(container.textContent).toContain(old.incidents[0]!.alert.summary);
-    expect(container.querySelector(".ledger-row button")).not.toBeNull();
+    expect(Array.from(container.querySelectorAll("button"), (node) => node.textContent)).toContain("Let it run again");
     expect(container.textContent).toContain("AI assessments are hidden");
-    await tab("Privacy");
+    await tab("Settings");
     await act(async () => toggle().click());
-    await tab("Alerts & Rollback");
+    await tab("Alerts");
     expect(container.textContent).toContain(old.incidents[0]!.tier2_summary!);
   } finally {
     await act(async () => root.unmount());

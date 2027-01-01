@@ -29,6 +29,10 @@ npm run build
 cargo build -p desktop-app --features tauri-runtime --release
 ```
 
+## The look
+
+The app shares the look of 403.kshot.tech. Each page calls `useScene` to say what the world behind it shows, and `src/world/world.js` (three.js) draws it: the shield while an AI is on guard, a program in ice while 403 holds it. It draws at most 30 times a second and stops while another window is in use. The pictures `src/assets/world-*.webp` stand in on a PC without a graphics card, with "reduce motion" on, or when the person turns the moving background off in Settings.
+
 The UI page is offline: strict CSP, no CDNs, no remote fonts, no telemetry.
 
 `src-tauri/src/chat.rs` runs the optional chat model for questions about an alert. It downloads one pinned file, only after the person asks for it, and checks its SHA-256. `403-ask.exe` (in `/ask`) then answers offline. An answer is only text and cannot change what 403 does.

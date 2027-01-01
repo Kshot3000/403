@@ -1,6 +1,6 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import App from "../App";
 import { GuardMock, guardMock } from "../ipc/guardMock";
 import { ruleText, shield, troubleText, type GuardView } from "../state/guard";
@@ -30,21 +30,21 @@ it("shows the verdict with its evidence and passes on the decision", async () =>
   await open(async (page, press) => {
     expect(page.textContent).toContain("A Word document tried to download and run hidden code");
     expect(page.textContent).toContain("first time on this PC");
-    expect(page.querySelector(".count")?.textContent).toBe("1");
+    expect(page.querySelector(".pill")?.textContent).toBe("1 needs you");
     await press("End it");
     expect(guardMock.asked).toContainEqual({ action: "decide", id: 12, decision: "remove" });
-    expect(page.querySelector(".count")).toBeNull();
+    expect(page.querySelector(".pill")?.textContent).toBe("On guard");
     expect(page.textContent).toContain("Ended by you");
   });
 });
 
 it("says on every page that something needs the person", async () => {
   await open(async (page, press) => {
-    await press("Privacy");
+    await press("Settings");
     expect(page.textContent).toContain("The AI guard stopped something that needs you.");
     expect(page.textContent).toContain("Evidence about suspicious programs, to Claude");
     await press("Look at it");
-    expect(page.textContent).toContain("Claude is on guard");
+    expect(page.textContent).toContain("A Word document tried to download and run hidden code");
   });
 });
 
@@ -54,6 +54,7 @@ it("tells a hosted model's user what is sent, and hands over the key once", asyn
   guardMock.view.guard!.cases = [];
   await open(async (page, press) => {
     expect(page.textContent).toContain("No AI is on guard yet");
+    await press("Choose your AI");
     await press("ChatGPT");
     expect(page.textContent).toContain("It never sends your documents");
     const submit = page.querySelector<HTMLButtonElement>("button[type=submit]")!;
@@ -84,10 +85,27 @@ it("says why a model was turned down", async () => {
     trouble: null,
   };
   await open(async (page, press) => {
+    await press("Your AI");
     expect(page.textContent).toContain("tiny:1b got a practice case wrong, so 403 won't rely on it.");
     await press("Close");
     expect(page.textContent).not.toContain("tiny:1b");
-    expect(page.textContent).toContain("Claude is on guard");
+    expect(page.querySelector("h1")?.textContent).toBe("Claude");
+  });
+});
+
+it("keeps a case in view for a moment after the decision, and never claims one that failed", async () => {
+  const attack = guardMock.view.guard!.cases[0]!;
+  guardMock.view.guard!.cases.push({ ...structuredClone(attack), id: 13, program: "second.exe", state: "needs_you" });
+  await open(async (page, press) => {
+    expect(page.querySelector(".pill")?.textContent).toBe("2 need you");
+    const answer = vi.spyOn(guardMock, "answer").mockImplementationOnce(() => { throw new Error("403 is busy."); });
+    await press("It's safe");
+    expect(page.textContent).toContain("403 is busy.");
+    expect(page.querySelector(".case")).not.toBeNull();
+    answer.mockRestore();
+    await press("It's safe");
+    expect(page.querySelector("h1")?.textContent).toBe("You let it run");
+    expect(page.querySelector(".pill")?.textContent).toBe("1 needs you");
   });
 });
 

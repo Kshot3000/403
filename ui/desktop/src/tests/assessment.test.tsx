@@ -17,17 +17,19 @@ it("keeps alert evidence visible and model text inert, with no false pending sta
   try {
     await act(async () => root.render(<App />));
     const tab = Array.from(container.querySelectorAll<HTMLButtonElement>("nav button")).find(
-      (button) => button.textContent === "Alerts & Rollback",
+      (button) => button.textContent === "Alerts",
     );
     await act(async () => tab!.click());
-    const rows = container.querySelectorAll(".incident");
-    expect(rows[0]!.textContent).toContain(seed.incidents[0]!.alert.summary);
-    const note = rows[0]!.querySelector(".advisory")!;
+    const shown = () => container.querySelector(".incident")!;
+    expect(shown().textContent).toContain(seed.incidents[0]!.alert.summary);
+    const note = shown().querySelector(".advisory")!;
     expect(note.textContent).toContain(text);
     expect(note.querySelector("button")).toBeNull();
-    expect(rows[1]!.querySelector(".advisory")).toBeNull();
-    expect(rows[1]!.textContent).not.toContain("AI");
-    expect(rows[1]!.textContent).not.toContain("pending");
+    await act(async () => container.querySelectorAll<HTMLButtonElement>(".list button")[1]!.click());
+    expect(shown().textContent).toContain(seed.incidents[1]!.alert.summary);
+    expect(shown().querySelector(".advisory")).toBeNull();
+    expect(shown().textContent).not.toContain("AI");
+    expect(shown().textContent).not.toContain("pending");
   } finally {
     await act(async () => root.unmount());
     sharedMock.incidents = original;

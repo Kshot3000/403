@@ -17,18 +17,22 @@ it("shows ordered event-time ancestry as inert text and omits missing or mismatc
   try {
     await act(async () => root.render(<App />));
     const tab = Array.from(container.querySelectorAll<HTMLButtonElement>("nav button")).find(
-      (button) => button.textContent === "Alerts & Rollback",
+      (button) => button.textContent === "Alerts",
     );
     await act(async () => tab!.click());
-    const panels = container.querySelectorAll<HTMLDetailsElement>(".process-chain");
-    expect(panels.length).toBe(1);
-    const panel = panels[0]!;
-    expect(panel.open).toBe(false);
-    panel.querySelector("summary")!.click();
-    expect(panel.open).toBe(true);
+    const technical = container.querySelector<HTMLDetailsElement>(".technical")!;
+    expect(technical.open).toBe(false);
+    technical.querySelector("summary")!.click();
+    expect(technical.open).toBe(true);
+    const panel = container.querySelector(".process-chain")!;
     expect(Array.from(panel.querySelectorAll("bdi"), (node) => node.textContent)).toEqual(chain);
-    expect(panel.querySelector("li:last-child small")?.textContent).toBe("Alert process");
+    expect(panel.querySelector("li:last-child small")?.textContent).toBe("This alert");
     expect(panel.querySelector("button")).toBeNull();
+    for (const other of [1, 2]) {
+      await act(async () => container.querySelectorAll<HTMLButtonElement>(".list button")[other]!.click());
+      expect(container.querySelector(".technical")).not.toBeNull();
+      expect(container.querySelector(".process-chain")).toBeNull();
+    }
   } finally {
     await act(async () => root.unmount());
     sharedMock.incidents = previous;

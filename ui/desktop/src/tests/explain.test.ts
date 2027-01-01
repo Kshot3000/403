@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { ContainmentLedgerRecord } from "../ipc/types";
-import { explainAlert, explainResponse } from "../state/explain";
+import { alertTitle, explainAlert, explainResponse } from "../state/explain";
 
 const service = resolve(process.cwd(), "../../starter_scaffold/crates/service/src");
 const fallback = explainAlert({ rule_id: "not_a_rule", summary: "" });
@@ -35,6 +35,7 @@ describe("explainAlert", () => {
     expect(rules.length).toBeGreaterThanOrEqual(7);
     for (const rule_id of rules) {
       expect(explainAlert({ rule_id, summary: "" }).what, rule_id).not.toBe(fallback.what);
+      expect(alertTitle({ rule_id, summary: "", image_name: "a.exe" }), rule_id).not.toContain("matched a safety rule");
     }
   });
 
