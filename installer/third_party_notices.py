@@ -136,6 +136,8 @@ def build() -> str:
             add("Microsoft WebView2 loader", "BSD-3-Clause", [WEBVIEW2])
     for name, license_id, folder in npm_packages():
         add(name, license_id, license_texts(folder))
+    font = (ROOT / "ui/desktop/fonts/archivo-LICENSE.txt").read_text(encoding="utf-8")
+    add("Archivo font", "OFL-1.1", ["\n".join(line.rstrip() for line in font.strip().splitlines())])
 
     lines = [
         "403 is built with the software below. Each part keeps its own license.",

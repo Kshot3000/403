@@ -58,7 +58,7 @@ function ModelSetup({ status, send }: { status: ChatStatus; send: Send }) {
         <p className="meta">
           {gigabytes(status.done_bytes)} of {gigabytes(status.total_bytes)} downloaded. You can leave this page.
         </p>
-        <button className="ghost" type="button" onClick={() => void send("stop_download")}>Pause download</button>
+        <button className="btn" type="button" onClick={() => void send("stop_download")}>Pause download</button>
       </>
     );
   }
@@ -72,7 +72,7 @@ function ModelSetup({ status, send }: { status: ChatStatus; send: Send }) {
         from huggingface.co and works best on a PC with 16 GB of memory. After that it runs on this PC, and your
         questions never leave it. 403 protects you the same way without it.
       </p>
-      <button className="primary" type="button" onClick={() => void send("download")}>
+      <button className="btn primary" type="button" onClick={() => void send("download")}>
         {status.done_bytes > 0
           ? `Carry on (${gigabytes(status.done_bytes)} of ${gigabytes(status.total_bytes)} done)`
           : `Download ${gigabytes(status.total_bytes)}`}
@@ -88,7 +88,7 @@ export function AlertChat(props: {
   const [open, setOpen] = useState(false);
   return (
     <section className="alert-chat" aria-label="Questions about this alert">
-      <button className="ghost" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button className="btn" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? "Close questions" : "Ask about this alert"}
       </button>
       {open && <Conversation {...props} />}
@@ -126,7 +126,7 @@ function Conversation({ alert, related }: {
         <>
           <div className="actions">
             {SUGGESTED_QUESTIONS.map((question) => (
-              <button className="ghost" type="button" key={question} disabled={status.answer.running}
+              <button className="btn" type="button" key={question} disabled={status.answer.running}
                 onClick={() => void ask(question)}>{question}</button>
             ))}
           </div>
@@ -136,7 +136,7 @@ function Conversation({ alert, related }: {
           }}>
             <input type="text" aria-label="Your question" placeholder="Or type your own question"
               maxLength={MAX_QUESTION} value={text} onChange={(event) => setText(event.currentTarget.value)} />
-            <button className="primary" type="submit" disabled={status.answer.running || !text.trim()}>Ask</button>
+            <button className="btn primary" type="submit" disabled={status.answer.running || !text.trim()}>Ask</button>
           </form>
           {status.answer.running && !answer && (
             <p className="meta">Another question is being answered. Please wait.</p>
@@ -148,7 +148,7 @@ function Conversation({ alert, related }: {
                 <bdi>{plainAnswer(answer.text) || (answer.running ? "Thinking. This can take half a minute." : "No answer.")}</bdi>
               </p>
               {answer.running && (
-                <button className="ghost" type="button" onClick={() => void send("stop_answer")}>Stop</button>
+                <button className="btn" type="button" onClick={() => void send("stop_answer")}>Stop</button>
               )}
               <small>Written by an AI model on this PC. It can be wrong, and it can't change anything 403 does.</small>
             </aside>
@@ -160,7 +160,7 @@ function Conversation({ alert, related }: {
   );
 }
 
-/** Chat model download and removal, on the Privacy page. */
+/** Chat model download and removal, on the Settings page. */
 export function ChatModelSettings() {
   const { status, send } = useChat();
   if (!status) return null;
@@ -174,7 +174,7 @@ export function ChatModelSettings() {
         : <ModelSetup status={status} send={send} />}
       {(status.phase === "ready" || partial) && (
         <div className="actions">
-          <button className="ghost" type="button" disabled={status.answer.running} onClick={() => void send("remove")}>
+          <button className="btn" type="button" disabled={status.answer.running} onClick={() => void send("remove")}>
             Delete it and free {gigabytes(status.done_bytes)}
           </button>
         </div>
