@@ -47,7 +47,7 @@ try {
         throw "ui/desktop/node_modules is missing. Run npm install offline from a prepared cache."
     }
     npm run build
-    cargo build -p desktop-app --features tauri-runtime --release --offline
+    cargo build -p desktop-app --features installed --release --offline
 } finally {
     Pop-Location
 }

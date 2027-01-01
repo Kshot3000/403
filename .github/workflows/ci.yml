@@ -144,6 +144,10 @@ jobs:
       - name: Check the install
         shell: powershell
         run: ./installer/Verify-403Install.ps1
+      - name: Check that the window shows the app
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: powershell
+        run: ./testing/Test-403Window.ps1
       - name: Check that everyday work is left alone
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
@@ -230,45 +234,12 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: ./testing/Test-403Guard.ps1
-      - name: Pictures of the app
-        if: ${{ !cancelled() && matrix.machine == 1 && steps.install.outcome == 'success' }}
-        continue-on-error: true
+      - name: Check that the window shows the app
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: powershell
-        run: |
-          Add-Type -AssemblyName System.Drawing, UIAutomationClient, UIAutomationTypes
-          Add-Type 'using System; using System.Runtime.InteropServices; public class Win { [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr w, IntPtr dc, uint flags); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr w, out R r); public struct R { public int L, T, Right, B; } }'
-          Start-Process "$env:ProgramFiles\403\403.exe"
-          Start-Sleep 8
-          $window = (Get-Process "403" | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1).MainWindowHandle
-          $app = [Windows.Automation.AutomationElement]::FromHandle($window)
-          function Save-Picture([string]$Name) {
-              $r = New-Object Win+R
-              $null = [Win]::GetWindowRect($window, [ref]$r)
-              $picture = New-Object Drawing.Bitmap ($r.Right - $r.L), ($r.B - $r.T)
-              $graphics = [Drawing.Graphics]::FromImage($picture)
-              $dc = $graphics.GetHdc()
-              # 2 draws the web view too, even behind another window.
-              $null = [Win]::PrintWindow($window, $dc, 2)
-              $graphics.ReleaseHdc($dc)
-              $stream = New-Object IO.MemoryStream
-              $picture.Save($stream, [Drawing.Imaging.ImageFormat]::Jpeg)
-              [Convert]::ToBase64String($stream.ToArray()) -split '(.{200})' | Where-Object { $_ } | ForEach-Object { "PIC $Name $_" }
-          }
-          Save-Picture Guard
-          foreach ($tab in "Alerts", "Settings") {
-              $button = $null
-              foreach ($try in 1..5) {
-                  $button = $app.FindAll("Descendants", [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match "^$tab" -and $_.Current.ControlType.ProgrammaticName -match "Button|Tab|Link" } | Select-Object -First 1
-                  if ($button) { break }
-                  Start-Sleep 2
-              }
-              if (-not $button) { "no button $tab"; continue }
-              $pattern = $null
-              if ($button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke() }
-              elseif ($button.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { $pattern.Select() }
-              Start-Sleep 3
-              Save-Picture $tab
-          }
+        run: ./testing/Test-403Window.ps1 -Pictures:($env:MACHINE -eq 1)
+        env:
+          MACHINE: ${{ matrix.machine }}
       - name: Programs that 403 froze
         if: ${{ !cancelled() }}
         shell: pwsh

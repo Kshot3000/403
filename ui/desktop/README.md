@@ -5,7 +5,7 @@ Tauri v2 console and tray app for Project 403. The React UI talks to `403Service
 ## Layout
 
 - `crates/desktop-core` — identifiers, mock transport, Windows named-pipe client (`cfg(windows)`), containment ledger + `action_id` rollback, tray state
-- `src-tauri` — `403.exe` shell, `tauri.conf.json`, capabilities. Build the real binary with `--features tauri-runtime`
+- `src-tauri` — `403.exe` shell, `tauri.conf.json`, capabilities. Build the installed binary with `--features installed`
 - React + TypeScript + Vite frontend in `src/`
 
 ## Linux verification
@@ -26,7 +26,7 @@ npm run build
 cd ui/desktop
 npm install
 npm run build
-cargo build -p desktop-app --features tauri-runtime --release
+cargo build -p desktop-app --features installed --release
 ```
 
 ## The look
