@@ -1,0 +1,13 @@
+{
+  "name": "403-site",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/world.js --bundle --minify --format=esm --target=es2022 --legal-comments=eof --outfile=world.js"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "three": "^0.188.0"
+  }
+}
