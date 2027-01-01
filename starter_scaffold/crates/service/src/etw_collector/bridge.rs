@@ -24,6 +24,10 @@ mod live_trust;
 /// Default bounded intake depth. Native callbacks drop rather than block
 /// once this many raw records are waiting for the worker.
 pub const QUEUE_CAPACITY: usize = 1024;
+/// Further places that only starts and stops of programs can take. File events
+/// fill the others within a fraction of a second on a busy PC, and a lost start
+/// means a program that nothing judged. These records are under 1 KB each.
+pub const LIFECYCLE_CAPACITY: usize = 4096;
 
 // Additional FIFO space for compact lifecycle evidence only, never raw payloads.
 const STOP_RESERVE: usize = 16;
@@ -172,15 +176,20 @@ pub struct Worker {
 /// shared. Lifecycle records can use the entire queue.
 /// Drop every [`Producer`] clone to drain the worker.
 pub fn channel(capacity: usize) -> (Producer, Worker, Stats) {
+    channel_with(capacity, 0)
+}
+
+/// Like [`channel`], with `lifecycle` more places for starts and stops.
+pub fn channel_with(capacity: usize, lifecycle: usize) -> (Producer, Worker, Stats) {
     let capacity = capacity.max(1);
-    let (tx, rx) = mpsc::channel(capacity + STOP_RESERVE + START_RESERVE);
+    let (tx, rx) = mpsc::channel(capacity + lifecycle + STOP_RESERVE + START_RESERVE);
     let stats = Stats::default();
     (
         Producer {
             tx,
             start_hints: Arc::new(Semaphore::new(START_RESERVE)),
             hints: Arc::new(Semaphore::new(STOP_RESERVE)),
-            raw_slots: Arc::new(Semaphore::new(capacity)),
+            raw_slots: Arc::new(Semaphore::new(capacity + lifecycle)),
             ordinary: Arc::new(Semaphore::new(capacity - capacity / 16)),
             stats: stats.clone(),
         },
@@ -1152,6 +1161,20 @@ mod tests {
             Submit::Full
         );
         assert_eq!(producer.ordinary.available_permits(), 960);
+    }
+
+    #[test]
+    fn a_flood_of_file_events_does_not_cost_program_starts() {
+        let (producer, _worker, stats) = channel_with(QUEUE_CAPACITY, LIFECYCLE_CAPACITY);
+        let write = raw(GUID_KERNEL_FILE, 16, 1, 200, file_write());
+        while producer.try_submit(write.clone()) == Submit::Queued {}
+        for pid in 1..=LIFECYCLE_CAPACITY as u32 {
+            let start = kernel_start(pid, 100, r"C:\Synthetic\demo.exe");
+            let start = raw(GUID_KERNEL_PROCESS, 1, 0, 4, start);
+            assert_eq!(producer.try_submit(start), Submit::Queued);
+            assert_eq!(producer.try_submit(write.clone()), Submit::Full);
+        }
+        assert_eq!(stats.snapshot().lifecycle_dropped_full, 0);
     }
 
     #[test]
