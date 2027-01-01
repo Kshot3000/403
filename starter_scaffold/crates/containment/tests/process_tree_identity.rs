@@ -77,6 +77,40 @@ fn planner_refuses_protected_root_and_walks_only_live_children() {
 }
 
 #[test]
+fn a_reused_parent_pid_does_not_bring_in_unrelated_programs() {
+    let at = |pid, parent, name: &str, path: &str, start| ProcessIdentity {
+        start_token: start,
+        ..identity(pid, parent, name, path)
+    };
+    // Explorer and the agent were started by programs that are gone. The locker
+    // later got the PID that both still name as their parent.
+    let snapshot = vec![
+        at(100, 50, "locker.exe", r"C:\Users\Public\locker.exe", 90),
+        at(101, 100, "child.exe", r"C:\Users\Public\child.exe", 91),
+        at(200, 100, "explorer.exe", r"C:\Windows\explorer.exe", 10),
+        at(201, 200, "game.exe", r"C:\Games\game.exe", 95),
+        at(300, 100, "agent.exe", r"C:\Agent\agent.exe", 11),
+        at(301, 300, "build.exe", r"C:\Agent\build.exe", 96),
+    ];
+    let planned = plan_suspend_tree(100, &snapshot).unwrap();
+    let pids: Vec<u32> = planned.iter().map(|item| item.pid).collect();
+    assert_eq!(pids, vec![100, 101]);
+}
+
+#[test]
+fn a_freeze_passes_over_the_desktop_and_what_it_opened() {
+    let snapshot = vec![
+        identity(100, 50, "locker.exe", r"C:\Users\Public\locker.exe"),
+        identity(101, 100, "explorer.exe", r"C:\Windows\explorer.exe"),
+        identity(102, 101, "game.exe", r"C:\Games\game.exe"),
+        identity(103, 100, "explorer.exe", r"C:\Users\Public\explorer.exe"),
+    ];
+    let planned = plan_suspend_tree(100, &snapshot).unwrap();
+    let pids: Vec<u32> = planned.iter().map(|item| item.pid).collect();
+    assert_eq!(pids, vec![100, 103]);
+}
+
+#[test]
 fn identity_pin_accepts_normalized_paths_and_rejects_reuse() {
     let original = identity(77, 1, "locker.exe", r"\\?\C:\Users\Public\locker.exe");
     let same = identity(77, 1, "LOCKER.EXE", r"C:/Users/Public/locker.exe");

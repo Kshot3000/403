@@ -15,11 +15,11 @@ pub mod ipc;
 pub mod meaning;
 
 pub use identifiers::{
-    is_lolbin_image, is_office_or_browser_image, is_protected_containment_target,
-    is_protected_os_pid, is_protected_os_process, process_file_name, BASELINE_DB_PATH,
-    FIREWALL_RULE_PREFIX, IPC_PIPE_NAME, LEARNING_MODE_DAYS, LOLBIN_IMAGE_NAMES,
-    OFFICE_OR_BROWSER_IMAGE_NAMES, PROTECTED_OS_PIDS, PROTECTED_OS_PROCESSES, QUARANTINE_VAULT_DIR,
-    SERVICE_BINARY, SERVICE_NAME, UI_BINARY,
+    in_windows_folder, is_lolbin_image, is_office_or_browser_image,
+    is_protected_containment_target, is_protected_os_pid, is_protected_os_process,
+    keeps_windows_usable, process_file_name, BASELINE_DB_PATH, FIREWALL_RULE_PREFIX, IPC_PIPE_NAME,
+    LEARNING_MODE_DAYS, LOLBIN_IMAGE_NAMES, OFFICE_OR_BROWSER_IMAGE_NAMES, PROTECTED_OS_PIDS,
+    PROTECTED_OS_PROCESSES, QUARANTINE_VAULT_DIR, SERVICE_BINARY, SERVICE_NAME, UI_BINARY,
 };
 pub use ipc::{
     read_frame, write_frame, AlertRecord, ContainmentLedgerRecord, ContainmentLedgerStatus,

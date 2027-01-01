@@ -224,6 +224,14 @@ impl<P: ProcessController, F: FirewallController> ContainmentEngine<P, F> {
             request.image_name.as_deref(),
             request.image_path.as_deref(),
         )?;
+        // The program may have ended while its events waited, and Windows can give
+        // its PID to another one.
+        let name = request.image_name.as_deref().unwrap_or("");
+        if !name.is_empty() && !self.process.still_runs(pid, name) {
+            return Err(ContainmentError::Platform(format!(
+                "pid {pid} no longer runs {name}"
+            )));
+        }
         let pids = if fast_path {
             self.process.ransomware_fast_path_suspend(pid)?
         } else {
