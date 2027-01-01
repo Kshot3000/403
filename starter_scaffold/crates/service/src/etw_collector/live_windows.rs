@@ -1,7 +1,7 @@
 //! Windows-only live ETW session. Native callbacks copy metadata and UserData
 //! into the bounded intake bridge; decoding stays on the serialized worker.
 
-use super::bridge::{self, Producer, RawRecord, QUEUE_CAPACITY};
+use super::bridge::{self, Producer, RawRecord, LIFECYCLE_CAPACITY, QUEUE_CAPACITY};
 use super::kernel_file;
 use super::session::{Loss, LossTracker};
 use super::{GUID_KERNEL_FILE, PROVIDERS};
@@ -49,7 +49,7 @@ pub async fn run(
     tree: Arc<SharedProcessTreeGraph>,
     tx: mpsc::Sender<TelemetryEvent>,
 ) -> Result<()> {
-    let (producer, worker, _stats) = bridge::channel(QUEUE_CAPACITY);
+    let (producer, worker, _stats) = bridge::channel_with(QUEUE_CAPACITY, LIFECYCLE_CAPACITY);
     let output = tx.clone();
     let mut worker_task = tokio::spawn(async move { worker.run(&tree, &tx).await });
 
