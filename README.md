@@ -1,6 +1,12 @@
 # 403: AI PC security for Windows
 
+[![License: MIT](https://img.shields.io/github/license/Kshot3000/403)](LICENSE)
+
 403 is a free, open-source security app for home PCs in which an AI does security work. When a program looks like an attack, 403 freezes it. An AI that you choose investigates it, and 403 acts on the verdict.
+
+403 is in development. There is no installable release yet.
+
+[Try it](https://403.kshot.tech/): the page has a simulation demo.
 
 1. **Hold.** 403's rules and detection model notice a suspicious program. A Windows service freezes it before it can go on, for at most three minutes.
 2. **Investigate.** The AI reads the evidence that 403 recorded: the command, what started the program, how its file is built, what it connected to and changed, and whether this PC ran it before.
