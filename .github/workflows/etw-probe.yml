@@ -1,0 +1,32 @@
+name: Kernel file event probe
+on:
+  pull_request:
+    paths: [.github/workflows/etw-probe.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - shell: pwsh
+        run: |
+          $d = "C:\probe403"; New-Item -ItemType Directory $d | Out-Null
+          [IO.File]::WriteAllText("$d\old.txt", "old"); [IO.File]::WriteAllText("$d\gone.txt", "old"); [IO.File]::WriteAllText("$d\target.txt", "old")
+          logman create trace probe -ets -p Microsoft-Windows-Kernel-File 0xffffffffffffffff 255 -o C:\probe.etl -nb 64 256 -bs 256
+          [IO.File]::WriteAllText("$d\new.txt", "new")
+          [IO.File]::WriteAllText("$d\old.txt", "over")
+          [IO.File]::WriteAllText("$d\new.txt", "again")
+          [IO.File]::Delete("$d\gone.txt")
+          [IO.File]::Move("$d\new.txt", "$d\target.txt", $true)
+          logman stop probe -ets
+          $irps = @{}
+          Get-WinEvent -Path C:\probe.etl -Oldest | Where-Object { $_.ProcessId -eq $PID } | ForEach-Object {
+              $x = ([xml]$_.ToXml()).Event; $f = [ordered]@{}; $x.EventData.Data | ForEach-Object { $f[$_.Name] = $_.'#text' }
+              if (($f.Values -join " ") -match "probe403") { if ($f.Irp) { $irps[$f.Irp] = 1 }; "P $($_.Id) " + (($f.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join " ") }
+              elseif ($_.Id -eq 24 -and $irps[$f.Irp]) { "P 24 " + (($f.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join " "); $irps.Remove($f.Irp) }
+              elseif ($_.Id -in 14,16,18,19) { "P $($_.Id) " + (($f.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join " ") }
+          } | Select-Object -First 150
