@@ -38,28 +38,31 @@ function Write-Picture([IntPtr]$Window, [string]$Name) {
     [Convert]::ToBase64String($stream.ToArray()) -split "(.{200})" | Where-Object { $_ } | ForEach-Object { Write-Host "PIC $($Name -replace '\W') $_" }
 }
 
-$window = [IntPtr]::Zero
+# Looked up again each time: a starting app can show a short-lived window first.
+function Get-AppWindow {
+    $shown = Get-Process -Name "403" -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
+    if ($shown) { $shown.MainWindowHandle } else { [IntPtr]::Zero }
+}
+
 Start-Process "$env:ProgramFiles\403\403.exe"
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-while ($window -eq [IntPtr]::Zero) {
-    if ((Get-Date) -gt $deadline) { throw "403.exe opened no window" }
-    Start-Sleep -Milliseconds 500
-    $shown = Get-Process -Name "403" -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
-    if ($shown) { $window = $shown.MainWindowHandle }
-}
-$app = [Windows.Automation.AutomationElement]::FromHandle($window)
 $everything = [Windows.Automation.Condition]::TrueCondition
 
 foreach ($name in $Page) {
     $button = $null
     while (-not $button) {
-        $found = @($app.FindAll("Descendants", $everything) | ForEach-Object { $_ })
+        $window = Get-AppWindow
+        $found = @()
+        if ($window -ne [IntPtr]::Zero) {
+            $found = @([Windows.Automation.AutomationElement]::FromHandle($window).FindAll("Descendants", $everything) | ForEach-Object { $_ })
+        }
         $button = $found | Where-Object {
             $_.Current.Name -match "^$name\b" -and $_.Current.ControlType.ProgrammaticName -match "Button|TabItem|Hyperlink"
         } | Select-Object -First 1
         if (-not $button -and (Get-Date) -gt $deadline) {
-            if ($Pictures) { Write-Picture $window "missing" }
+            Get-Process -Name "403" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  process $($_.Id), window $($_.MainWindowHandle) '$($_.MainWindowTitle)'" }
             $found | Select-Object -First 60 | ForEach-Object { Write-Host "  $($_.Current.ControlType.ProgrammaticName): $($_.Current.Name)" }
+            if ($window -ne [IntPtr]::Zero) { Write-Picture $window "missing" }
             throw "The window shows no $name page"
         }
         if (-not $button) { Start-Sleep 1 }
