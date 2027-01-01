@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-11-arm, windows-2025]
-        machine: [1, 2]
+        with: [true, false]
     defaults:
       run:
         shell: pwsh
@@ -27,9 +27,10 @@ jobs:
           run-id: 53164689092
           github-token: ${{ github.token }}
       - name: Install
+        if: matrix.with
         run: |
           $msi = (Get-ChildItem build -Recurse -Filter 403.msi)[0].FullName
           $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "msiexec exited with $($p.ExitCode)" }
       - name: Bystanders
-        run: ./testing/Test-403Bystanders.ps1
+        run: ./testing/Probe-403Pids.ps1
