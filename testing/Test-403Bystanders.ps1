@@ -31,11 +31,13 @@ public static class Starter403 {
     public static int Tries;
 
     // Starts the command until Windows gives it one of these PIDs. The others
-    // end before they run anything.
+    // end before they run anything, but keep their PIDs until the search is over,
+    // because Windows would hand out the same few again.
     public static int StartAs(string app, string command, int[] wanted, int seconds) {
         var set = new HashSet<int>(wanted);
+        var held = new List<IntPtr>();
         var end = DateTime.UtcNow.AddSeconds(seconds);
-        while (DateTime.UtcNow < end) {
+        try { while (DateTime.UtcNow < end) {
             var startup = new Startup(); startup.Size = Marshal.SizeOf(typeof(Startup));
             Started started;
             // Suspended, without a window.
@@ -43,9 +45,10 @@ public static class Starter403 {
             Tries++;
             bool hit = set.Contains(started.Pid);
             if (hit) ResumeThread(started.Thread); else TerminateProcess(started.Process, 0);
-            CloseHandle(started.Thread); CloseHandle(started.Process);
+            CloseHandle(started.Thread);
+            held.Add(started.Process);
             if (hit) return started.Pid;
-        }
+        } } finally { foreach (var process in held) CloseHandle(process); }
         return 0;
     }
 }
