@@ -4,14 +4,14 @@
 //! which always marks an immediate `SuspendProcessTree` override before Tier 2.
 
 use common::{
-    is_lolbin_image, is_office_or_browser_image, is_protected_containment_target,
-    is_protected_os_process, shannon_entropy, ContainmentAction, ProcessInfo,
+    is_lolbin_image, is_office_or_browser_image, shannon_entropy, ContainmentAction, ProcessInfo,
 };
 
 /// Command-line Shannon entropy threshold for encoded PowerShell.
 pub const ENCODED_PS_ENTROPY_THRESHOLD: f32 = 4.5;
-/// File mutation count that trips the ransomware fast-path (`> 50`).
-pub const RANSOMWARE_MUTATION_THRESHOLD: u32 = 50;
+/// Existing files scrambled within the window that trip the ransomware
+/// fast-path (`> 20`). New files never count, see `Dispatcher::judge_write`.
+pub const RANSOMWARE_MUTATION_THRESHOLD: u32 = 20;
 /// Average written-file entropy that trips the ransomware fast-path (`> 7.2`).
 pub const RANSOMWARE_ENTROPY_THRESHOLD: f32 = 7.2;
 /// Burst window used by the ransomware fast-path.
@@ -51,17 +51,6 @@ impl GuardrailRule {
             Self::DownloadAndRun => "download_and_run",
             Self::ProtectionTurnedOff => "protection_turned_off",
         }
-    }
-
-    /// Rules that judge a command line, which stays the same for a process.
-    pub(crate) fn is_attack_command(self) -> bool {
-        matches!(
-            self,
-            Self::PasswordDumpCommand
-                | Self::BackupDeletionCommand
-                | Self::DownloadAndRun
-                | Self::ProtectionTurnedOff
-        )
     }
 
     pub fn severity(self) -> &'static str {
@@ -143,9 +132,9 @@ pub fn evaluate(observation: &GuardrailObservation, learning_mode: bool) -> Guar
     let ransomware = hits
         .iter()
         .any(|hit| hit.rule == GuardrailRule::RansomwareFastPath);
-    let protected =
-        is_protected_containment_target(observation.process.pid, &observation.process.image_name)
-            || is_protected_os_process(&observation.process.image_path);
+    let process = &observation.process;
+    let protected = !hits.is_empty()
+        && !crate::guard::may_hold(process.pid, &process.image_name, &process.image_path);
 
     let (action, fast_path_override) = if hits.is_empty() || protected {
         (ContainmentAction::LogOnly, false)
@@ -237,7 +226,7 @@ fn rule_ransomware_fast_path(observation: &GuardrailObservation) -> Option<Guard
     Some(GuardrailHit {
         rule: GuardrailRule::RansomwareFastPath,
         summary: format!(
-            "{} file writes/renames in < {RANSOMWARE_WINDOW_SECS}s with average entropy {:.2}",
+            "Scrambled {} existing files within {RANSOMWARE_WINDOW_SECS} seconds (randomness {:.2} of 8)",
             observation.mutation_count_3s, observation.avg_entropy_3s
         ),
         fast_path_override: true,
@@ -507,7 +496,7 @@ mod tests {
             Some("locker.exe"),
             false,
         ));
-        obs.mutation_count_3s = 51;
+        obs.mutation_count_3s = 21;
         obs.avg_entropy_3s = 7.21;
         let decision = evaluate(&obs, true);
         assert!(decision.fast_path_override);
@@ -521,7 +510,7 @@ mod tests {
     #[test]
     fn rule4_requires_strict_thresholds() {
         let mut obs = observation(process("writer.exe", r"C:\Tools\writer.exe", None, true));
-        obs.mutation_count_3s = 50;
+        obs.mutation_count_3s = 20;
         obs.avg_entropy_3s = 7.9;
         assert!(!evaluate(&obs, false)
             .hits

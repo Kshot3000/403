@@ -306,6 +306,14 @@ fn decoded_provider_events_validate_and_trip_guardrails() {
     assert!(service::etw_collector::kernel_file::written_entropy(&sample) > 7.2);
     let mut last_file = None;
     for i in 0..51 {
+        dispatcher
+            .decode(
+                guid(GUID_KERNEL_FILE),
+                12,
+                1,
+                &file_create(&format!(r"C:\Users\Public\doc{i}.txt")),
+            )
+            .unwrap();
         let decoded = dispatcher
             .decode(guid(GUID_KERNEL_FILE), 16, 1, &file_write())
             .unwrap();
@@ -658,6 +666,14 @@ fn low_entropy_writes_do_not_trip_ransomware_fast_path() {
         .unwrap();
     let low = [0x41u8; 512];
     for i in 0..51 {
+        dispatcher
+            .decode(
+                guid(GUID_KERNEL_FILE),
+                12,
+                1,
+                &file_create(&format!(r"C:\Users\Public\doc{i}.txt")),
+            )
+            .unwrap();
         let decoded = dispatcher
             .decode(guid(GUID_KERNEL_FILE), 16, 1, &file_write())
             .unwrap();
@@ -675,8 +691,8 @@ fn low_entropy_writes_do_not_trip_ransomware_fast_path() {
     }
     let at = t0 + Duration::milliseconds(500);
     let (_parent, mutations, entropy) = graph.guardrail_context(9, 1, at);
-    assert!(mutations > 50);
-    assert!(entropy < 7.2);
+    assert_eq!(graph.file_writes_in(9, at, Duration::seconds(3)).0, 51);
+    assert_eq!((mutations, entropy), (0, 0.0));
     let decision = evaluate(
         &GuardrailObservation {
             process: process(9, 1, "writer.exe", r"C:\Synthetic\writer.exe", None),

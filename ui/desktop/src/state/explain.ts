@@ -45,8 +45,8 @@ export function explainAlert(alert: Pick<AlertRecord, "rule_id" | "summary">): E
   switch (alert.rule_id) {
     case "ransomware_fast_path":
       return {
-        what: "This program changed a lot of files within a few seconds, and the new contents look scrambled. Ransomware does this when it locks your files. Backup and compression tools can look similar.",
-        advice: "If you didn't start a backup or compression job, make sure the program is stopped, then check your recent files.",
+        what: "This program replaced the contents of many existing files within a few seconds, and the new contents look scrambled. Ransomware does this when it locks your files. Encryption tools that you use on purpose look the same.",
+        advice: "If you weren't encrypting files yourself, make sure the program is stopped, then check your recent files.",
       };
     case "encoded_powershell_entropy":
       return {

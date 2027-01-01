@@ -326,22 +326,24 @@ fn process_with_owner<S: RiskScorer, P: ProcessController, F: FirewallController
             "Tier 1"
         };
         let summary = format!("{source} risk_score {risk_score:.3} >= {ALERT_THRESHOLD}");
-        let alert_id = store.insert_scored_alert(
-            NewAlert {
-                event_id: &event.event_id.to_string(),
-                timestamp: event.timestamp_utc,
-                rule_id: "tier1_risk_score",
-                severity: "high",
-                pid: Some(event.process.pid),
-                image_name: Some(event.process.image_name.as_str()),
-                summary: &summary,
-                action_taken: decision.action,
-                learning_mode: decision.learning_mode,
-                fast_path_override: decision.fast_path_override,
-            },
-            Some(score),
-        )?;
-        alert_ids.push(alert_id);
+        if !store.already_alerted(event, "tier1_risk_score", &summary)? {
+            let alert_id = store.insert_scored_alert(
+                NewAlert {
+                    event_id: &event.event_id.to_string(),
+                    timestamp: event.timestamp_utc,
+                    rule_id: "tier1_risk_score",
+                    severity: "high",
+                    pid: Some(event.process.pid),
+                    image_name: Some(event.process.image_name.as_str()),
+                    summary: &summary,
+                    action_taken: decision.action,
+                    learning_mode: decision.learning_mode,
+                    fast_path_override: decision.fast_path_override,
+                },
+                Some(score),
+            )?;
+            alert_ids.push(alert_id);
+        }
     }
 
     let mut containment = None;
@@ -957,6 +959,8 @@ mod tests {
         let mut rx = runtime.triage.subscribe().unwrap();
         assert!(runtime.triage.subscribe().is_none());
         let mut event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
+        // Each start is a new program, which gets its own alert.
+        event.event_type = common::EventType::ProcessStart;
         event.script_detail = Some(common::ScriptDetail {
             script_snippet_truncated: Some("private fixture".into()),
             obfuscation_score: None,
@@ -1054,7 +1058,8 @@ mod tests {
             .review_worker(move || Tier2Engine::new(MockTier2Backend::new(response.clone())))
             .unwrap();
         let handle = tokio::spawn(task);
-        let event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
+        let mut event = sample_event(4444, "tool.exe", r"C:\Users\Public\tool.exe", false);
+        event.event_type = common::EventType::ProcessStart;
         let obs = || observation(0, 0.0, event.timestamp_utc);
         process_event(&mut runtime, &event, obs()).unwrap();
         tokio::task::yield_now().await;

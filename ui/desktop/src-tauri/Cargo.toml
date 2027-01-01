@@ -22,6 +22,9 @@ tauri-runtime = [
     "dep:tauri-plugin-autostart",
     "dep:tauri-build",
 ]
+# For a build that is installed. Without `custom-protocol`, Tauri loads the page from
+# the developer's web server, and the window shows a connection error.
+installed = ["tauri-runtime", "tauri/custom-protocol"]
 
 [dependencies]
 common = { path = "../../../starter_scaffold/crates/common" }

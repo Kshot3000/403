@@ -14,7 +14,7 @@
 [CmdletBinding()]
 param(
     [int]$TimeoutSeconds = 30,
-    [int]$RansomwareRuns = 10,
+    [int]$RansomwareRuns = 9,
     [switch]$RequireDetections
 )
 
@@ -121,19 +121,21 @@ function New-PackedLookingProgram([string]$Path) {
     [IO.File]::WriteAllBytes($Path, $image)
 }
 
-# Returns how many files the writer finished, or -1 when 403 never stopped it.
-# InPlace overwrites and renames existing documents, as most ransomware does.
-function Measure-RansomwareStop([int]$Run, [switch]$InPlace) {
+# The ways ransomware replaces a person's files. Each line scrambles document $p.
+$ways = [ordered]@{
+    "overwrites and renames"        = '$f = [IO.File]::Open($p, "Open", "ReadWrite"); $f.Write($b, 0, $b.Length); $f.Close(); [IO.File]::Move($p, $p + ".bin")'
+    "empties and refills"           = '[IO.File]::WriteAllBytes($p, $b)'
+    "writes a copy, then deletes"   = '[IO.File]::WriteAllBytes($p + ".bin", $b); [IO.File]::Delete($p)'
+}
+
+# Returns how many documents were lost, or -1 when 403 never stopped the program.
+function Measure-RansomwareStop([int]$Run, [string]$Way, [switch]$Undo) {
     $folder = Join-Path $work $Run
     New-Item -ItemType Directory -Path $folder | Out-Null
-    $script = "`$r = New-Object Random; `$b = New-Object byte[] 16384; 1..$fileTotal | % { `$r.NextBytes(`$b); [IO.File]::WriteAllBytes('$folder\' + `$_ + '.bin', `$b) }"
-    if ($InPlace) {
-        $text = "An ordinary document with ordinary words in it. " * 340
-        foreach ($n in 1..$fileTotal) { [IO.File]::WriteAllText("$folder\$n.txt", $text) }
-        # Let the setup writes age out of the three second window.
-        Start-Sleep -Seconds 4
-        $script = "`$r = New-Object Random; `$b = New-Object byte[] 16384; 1..$fileTotal | % { `$p = '$folder\' + `$_ + '.txt'; `$r.NextBytes(`$b); `$f = [IO.File]::Open(`$p, 'Open', 'ReadWrite'); `$f.Write(`$b, 0, `$b.Length); `$f.Close(); [IO.File]::Move(`$p, `$p + '.bin') }"
-    }
+    $text = "An ordinary document with ordinary words in it. " * 340
+    foreach ($n in 1..$fileTotal) { [IO.File]::WriteAllText("$folder\$n.txt", $text) }
+    $script = "`$r = New-Object Random; `$b = New-Object byte[] 16384; 1..$fileTotal | % { `$p = '$folder\' + `$_ + '.txt'; `$r.NextBytes(`$b); $($ways[$Way] -replace '"', "'") }"
+    $started = Get-Date
     $child = Start-Process $powershell -ArgumentList "-NoProfile", "-Command", $script -PassThru -WindowStyle Hidden
     try {
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -142,7 +144,7 @@ function Measure-RansomwareStop([int]$Run, [switch]$InPlace) {
         # A frozen writer is still running but adds no files for two seconds.
         while (-not $child.HasExited -and $steady -lt 8 -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 250
-            $now = @([IO.Directory]::GetFiles($folder, '*.bin')).Count
+            $now = @(([IO.DirectoryInfo]$folder).GetFiles() | Where-Object LastWriteTime -gt $started).Count
             if ($now -gt 0 -and $now -eq $count) { $steady++ } else { $steady = 0 }
             $count = $now
         }
@@ -157,9 +159,9 @@ function Measure-RansomwareStop([int]$Run, [switch]$InPlace) {
                 $began = $child.StartTime.ToUniversalTime()
                 $write = ([DateTimeOffset]$trigger.timestamp_utc).UtcDateTime
                 $froze = ([DateTimeOffset]$action.timestamp_utc).UtcDateTime
-                Write-Host ("TIMING    run {0}: deciding write {1:N0} ms after start, frozen {2:N0} ms after that write" -f $Run, ($write - $began).TotalMilliseconds, ($froze - $write).TotalMilliseconds)
+                Write-Host ("TIMING    run {0} ({3}): deciding write {1:N0} ms after start, frozen {2:N0} ms after that write" -f $Run, ($write - $began).TotalMilliseconds, ($froze - $write).TotalMilliseconds, $Way)
             }
-            if ($InPlace) { $script:undo = Test-Undo $child $action $folder $count }
+            if ($Undo) { $script:undo = Test-Undo $child $action $folder $count }
             return $count
         }
         # Say what 403 knew about this process, so a miss can be explained.
@@ -167,7 +169,7 @@ function Measure-RansomwareStop([int]$Run, [switch]$InPlace) {
         Start-Sleep -Seconds 2
         $alerts = @((Invoke-403 @{ op = "list_alerts"; limit = 500 }).alerts | Where-Object { $_.pid -eq $child.Id })
         $actions = @((Invoke-403 @{ op = "list_containment_actions"; limit = 100 }).actions | Where-Object { $_.target_pid -eq $child.Id })
-        Write-Host "UNSTOPPED detail: run $Run pid $($child.Id) wrote $count files, exited=$exited, alerts=$($alerts.Count), actions=$($actions.Count)"
+        Write-Host "UNSTOPPED detail: run $Run ($Way) pid $($child.Id) wrote $count files, exited=$exited, alerts=$($alerts.Count), actions=$($actions.Count)"
         $alerts | Group-Object rule_id, action_taken | ForEach-Object { Write-Host "    $($_.Count) x $($_.Name)" }
         return -1
     } finally {
@@ -197,11 +199,13 @@ try {
             $child.WaitForExit(5000) | Out-Null
             Write-Host "PACKED    exited=$($child.HasExited) code=$($child.ExitCode)"
         }
-        # Writes random bytes to new files in a private temp folder, then checks
-        # how many were written before 403 froze the writer.
+        # Scrambles documents made for this test in a private temp folder, then
+        # checks how many were lost before 403 froze the program.
         ransomware_fast_path       = {
-            foreach ($run in 1..$RansomwareRuns) { $script:writes += Measure-RansomwareStop $run }
-            $script:writes += Measure-RansomwareStop ($RansomwareRuns + 1) -InPlace
+            foreach ($run in 1..$RansomwareRuns) {
+                $script:writes += Measure-RansomwareStop $run @($ways.Keys)[$run % $ways.Count]
+            }
+            $script:writes += Measure-RansomwareStop ($RansomwareRuns + 1) "overwrites and renames" -Undo
         }
     }
 
@@ -245,6 +249,10 @@ $process = Get-Process 403d
 Write-Host ("Service memory: {0:N0} MB; CPU time: {1:N1} s; events scored: {2}" -f ($process.WorkingSet64 / 1MB), $process.CPU, (Get-Evaluations))
 $health = Invoke-403 @{ op = "get_scoring_health" }
 Write-Host "Scoring backend: $($health.backend) ($($health.heuristic_reason)); failures: $($health.scoring_failures)"
+
+$repeated = (Invoke-403 @{ op = "list_alerts"; limit = 500 }).alerts |
+    Group-Object pid, rule_id, summary | Where-Object Count -gt 3 | Sort-Object Count -Descending | Select-Object -First 3
+if ($repeated) { throw "403 repeats alerts: $(($repeated | ForEach-Object { "$($_.Count) x $($_.Name)" }) -join '; ')" }
 
 if ($undo -le 0) { throw "Undo did not let the frozen program carry on" }
 

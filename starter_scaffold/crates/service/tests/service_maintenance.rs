@@ -366,8 +366,8 @@ async fn exited_burst_preserves_alert_without_containment_or_stop_replay() {
     stop.event_id = Uuid::new_v4();
     stop.timestamp_utc += Duration::milliseconds(50);
     tree.with_graph_mut(|g| {
-        for _ in 0..60 {
-            g.record_file_write(event.process.pid, 7.8, event.timestamp_utc);
+        for file in 0..60 {
+            g.record_file_damage(event.process.pid, file, Some(7.8), event.timestamp_utc);
         }
         g.record_process_stop(event.process.pid, stop.timestamp_utc);
     });

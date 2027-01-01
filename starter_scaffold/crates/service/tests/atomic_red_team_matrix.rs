@@ -380,8 +380,12 @@ fn t02_ransomware_fast_path_suspends_during_learning_and_rolls_back() {
     );
 
     for i in 0..64 {
-        lab.graph
-            .record_file_write(4100, 7.55, started + Duration::milliseconds(20 * i));
+        lab.graph.record_file_damage(
+            4100,
+            i as u64,
+            Some(7.55),
+            started + Duration::milliseconds(20 * i),
+        );
     }
     let at = started + Duration::milliseconds(20 * 63);
     let observation = observation_from_graph(&mut lab.graph, 4100, 1000, at);
@@ -745,8 +749,12 @@ fn t07_protected_os_allowlist_rejects_suspend_terminate_and_quarantine() {
         let at = started + Duration::milliseconds(index as i64);
         lab.start(pid, 4, name, &path, Some(name), at);
         for write in 0..64 {
-            lab.graph
-                .record_file_write(pid, 7.8, at + Duration::milliseconds(write));
+            lab.graph.record_file_damage(
+                pid,
+                write as u64,
+                Some(7.8),
+                at + Duration::milliseconds(write),
+            );
         }
         let sample_at = at + Duration::milliseconds(63);
         let sample = event(

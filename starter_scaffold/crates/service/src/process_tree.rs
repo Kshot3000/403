@@ -62,16 +62,13 @@ pub(crate) enum Lane {
     Ordinary,
     /// A ransomware burst. Scored before everything already queued.
     Urgent,
-    /// Same burst as a report just sent. Already counted in the graph.
+    /// Adds nothing to what was scored before, like the same burst again.
+    /// Already counted in the graph.
     Repeat,
 }
 
-/// Writes in one burst that are all measured. Above the ransomware threshold, so
-/// the first decision never rests on a partial sample.
-const FULLY_MEASURED_WRITES: usize = 64;
-/// After that, measure one write in this many. Reading files is slow, and a
-/// backlog delays the freeze while more files are lost.
-const MEASURE_ONE_IN: usize = 4;
+/// Files remembered as scrambled per process, far above what the rule needs.
+const MAX_DAMAGED: usize = 512;
 
 /// Measured writes needed before unmeasured ones are left out of the average.
 const MIN_MEASURED_WRITES: usize = 10;
@@ -117,6 +114,9 @@ pub struct ProcessNode {
     burst_reported: Option<DateTime<Utc>>,
     file_writes: Samples<Option<f32>>,
     file_renames: Samples<()>,
+    // Files of someone else that it scrambled, by when it first did so. `None`
+    // is a file that could not be read afterwards.
+    damaged: HashMap<u64, (DateTime<Utc>, Option<f32>)>,
     child_spawns: Samples<()>,
     connections: Samples<(String, u64)>,
 }
@@ -159,6 +159,7 @@ impl ProcessNode {
             burst_reported: None,
             file_writes: Samples::default(),
             file_renames: Samples::default(),
+            damaged: HashMap::new(),
             child_spawns: Samples::default(),
             connections: Samples::default(),
         }
@@ -250,7 +251,7 @@ impl ProcessTreeGraph {
         let parent = self
             .linked_parent(child)
             .map(|node| node.image_name.clone());
-        let (count, entropy) = self.file_mutations_in(pid, at, Duration::seconds(3));
+        let (count, entropy) = self.damaged_files_in(pid, at, Duration::seconds(3));
         (parent, count, entropy)
     }
 
@@ -367,6 +368,7 @@ impl ProcessTreeGraph {
             // A stop can be delivered after activity from a different lifetime.
             node.file_writes.stop(now);
             node.file_renames.stop(now);
+            node.damaged.retain(|_, (at, _)| *at <= now);
             node.child_spawns.stop(now);
             node.connections.stop(now);
         });
@@ -386,9 +388,44 @@ impl ProcessTreeGraph {
         });
     }
 
+    /// A write left one of the person's files full of random data, or unreadable
+    /// when `entropy` is `None`. Each file counts once, however many writes it took.
+    pub fn record_file_damage(
+        &mut self,
+        pid: u32,
+        file: u64,
+        entropy: Option<f32>,
+        now: DateTime<Utc>,
+    ) {
+        self.prune(now);
+        self.update_active(pid, now, |node| {
+            let recent = now - Duration::seconds(3);
+            if let Some((at, known)) = node.damaged.get_mut(&file) {
+                if *at < recent {
+                    *at = now;
+                }
+                *known = entropy.or(*known);
+                return;
+            }
+            if node.damaged.len() >= MAX_DAMAGED {
+                node.damaged.retain(|_, (at, _)| *at >= recent);
+            }
+            if node.damaged.len() < MAX_DAMAGED {
+                node.damaged.insert(file, (now, entropy));
+            }
+        });
+    }
+
+    /// The file turned out to hold ordinary data.
+    pub(crate) fn clear_file_damage(&mut self, pid: u32, file: u64) {
+        if let Some(node) = self.nodes.get_mut(&pid) {
+            node.damaged.remove(&file);
+        }
+    }
+
     /// Classify a file event for delivery. See [`Lane`].
     pub(crate) fn file_event_lane(&mut self, pid: u32, now: DateTime<Utc>) -> Lane {
-        let (count, entropy) = self.file_mutations_in(pid, now, Duration::seconds(3));
+        let (count, entropy) = self.damaged_files_in(pid, now, Duration::seconds(3));
         if !crate::guardrails::is_ransomware_burst(count, entropy) {
             return Lane::Ordinary;
         }
@@ -403,18 +440,6 @@ impl ProcessTreeGraph {
         }
         node.burst_reported = Some(now);
         Lane::Urgent
-    }
-
-    /// Whether the next write by `pid` is worth opening the file for.
-    pub(crate) fn wants_measurement(&self, pid: u32, now: DateTime<Utc>) -> bool {
-        let Some(node) = self.nodes.get(&pid) else {
-            return false;
-        };
-        let recent = node
-            .file_writes
-            .between(now - Duration::seconds(3), now)
-            .len();
-        recent < FULLY_MEASURED_WRITES || recent.is_multiple_of(MEASURE_ONE_IN)
     }
 
     /// Count a write whose contents were not read.
@@ -483,8 +508,11 @@ impl ProcessTreeGraph {
         metrics.files_modified_count as f32 / secs
     }
 
-    /// File writes plus renames and average write entropy in the most recent `burst` interval.
-    pub fn file_mutations_in(
+    /// Existing files scrambled in the most recent `burst` interval, and the
+    /// average entropy of those that could be measured. Files that could not be
+    /// read count only next to enough that could, so that a program cannot hide by
+    /// locking its output and a program that only locks files is left alone.
+    pub fn damaged_files_in(
         &mut self,
         pid: u32,
         now: DateTime<Utc>,
@@ -495,9 +523,25 @@ impl ProcessTreeGraph {
             return (0, 0.0);
         };
         let cutoff = now - burst;
-        let (writes, avg) = node.file_writes.summary(cutoff, now);
-        let renames = node.file_renames.between(cutoff, now).len() as u32;
-        (writes.saturating_add(renames), avg)
+        let (mut sum, mut measured, mut unread) = (0.0f64, 0u32, 0u32);
+        for (at, entropy) in node.damaged.values() {
+            match entropy {
+                _ if *at < cutoff || *at > now => {}
+                Some(entropy) => {
+                    sum += f64::from(*entropy);
+                    measured += 1;
+                }
+                None => unread += 1,
+            }
+        }
+        if measured == 0 {
+            return (0, 0.0);
+        }
+        let average = (sum / f64::from(measured)) as f32;
+        if (measured as usize) < MIN_MEASURED_WRITES {
+            unread = 0;
+        }
+        (measured + unread, average)
     }
 
     /// File writes observed in the most recent `burst` interval (ransomware heuristic helper).
@@ -551,6 +595,7 @@ impl ProcessTreeGraph {
             }
             node.file_writes.expire(cutoff);
             node.file_renames.expire(cutoff);
+            node.damaged.retain(|_, (at, _)| *at >= cutoff);
             node.child_spawns.expire(cutoff);
             node.connections.expire(cutoff);
             if let Some(next) = node.oldest_evidence() {
@@ -1013,17 +1058,34 @@ mod tests {
     }
 
     #[test]
-    fn ransomware_mutation_helper_counts_writes_and_renames() {
+    fn scrambled_files_count_once_each_and_only_within_the_burst() {
         let mut graph = ProcessTreeGraph::new();
         let now = t0();
+        let at = |seconds| now + Duration::seconds(seconds);
+        let burst = Duration::seconds(3);
         start(&mut graph, 91, 1, "locker.exe", now);
-        graph.record_file_write(91, 7.5, now);
-        graph.record_file_write(91, 7.7, now + Duration::seconds(1));
-        graph.record_file_rename(91, now + Duration::seconds(1));
-        let (count, avg) =
-            graph.file_mutations_in(91, now + Duration::seconds(1), Duration::seconds(3));
-        assert_eq!(count, 3);
-        assert!((avg - 7.6).abs() < 1e-5);
+        // One file written for ten seconds is one file.
+        for second in 0..10 {
+            graph.record_file_damage(91, 1, Some(7.5), at(second));
+        }
+        assert_eq!(graph.damaged_files_in(91, at(9), burst).0, 1);
+        graph.record_file_damage(91, 2, Some(7.7), at(9));
+        let (count, average) = graph.damaged_files_in(91, at(9), burst);
+        assert_eq!(count, 2);
+        assert!((average - 7.6).abs() < 1e-5);
+        // It later turned out to be ordinary.
+        graph.clear_file_damage(91, 2);
+        assert_eq!(graph.damaged_files_in(91, at(9), burst).0, 1);
+        assert_eq!(graph.damaged_files_in(91, at(30), burst), (0, 0.0));
+        // Ordinary writes and renames are not damage.
+        graph.record_file_write(91, 8.0, at(30));
+        graph.record_file_rename(91, at(30));
+        assert_eq!(graph.damaged_files_in(91, at(30), burst), (0, 0.0));
+        // A flood keeps memory bounded and still counts as a flood.
+        for file in 0..5000 {
+            graph.record_file_damage(91, file, Some(8.0), at(40));
+        }
+        assert_eq!(graph.damaged_files_in(91, at(40), burst).0, 512);
     }
 
     #[test]
@@ -1117,8 +1179,8 @@ mod tests {
         let later = t + Duration::seconds(1);
         start(&mut g, 1, 0, "parent", t);
         start(&mut g, 2, 1, "child", t);
-        g.record_file_write(2, 5.0, t);
-        g.record_file_write(2, 7.0, later);
+        g.record_file_damage(2, 1, Some(5.0), t);
+        g.record_file_damage(2, 2, Some(7.0), later);
         assert_eq!(
             g.guardrail_context(2, 1, t),
             (Some("parent".into()), 1, 5.0)
@@ -1126,7 +1188,7 @@ mod tests {
         start(&mut g, 1, 0, "replacement", later);
         assert_eq!(g.guardrail_context(2, 1, later), (None, 2, 6.0));
         start(&mut g, 2, 1, "new child", later);
-        g.record_file_write(2, 8.0, later);
+        g.record_file_damage(2, 1, Some(8.0), later);
         assert_eq!(g.guardrail_context(2, 1, t), (None, 0, 0.0));
         assert_eq!(g.guardrail_context(2, 99, later), (None, 0, 0.0));
         assert_eq!(
@@ -1183,6 +1245,7 @@ mod tests {
             let at = t + Duration::seconds(offset);
             g.record_file_write(1, offset as f32, at);
             g.record_file_rename(1, at);
+            g.record_file_damage(1, offset as u64, Some(offset as f32), at);
             g.record_network_connect(1, "192.0.2.1", 8, at);
             start(&mut g, 10 + offset as u32, 1, "child", at);
         }
@@ -1194,7 +1257,7 @@ mod tests {
         assert_eq!(m.files_renamed_count, 1);
         assert_eq!(m.outbound_bytes_total, 8);
         assert_eq!(g.children_of(1), [11]);
-        assert_eq!(g.file_mutations_in(1, now, Duration::seconds(3)), (2, 1.0));
+        assert_eq!(g.damaged_files_in(1, now, Duration::seconds(3)), (1, 1.0));
     }
 
     #[test]
@@ -1202,16 +1265,16 @@ mod tests {
         let mut g = ProcessTreeGraph::new();
         let t = t0();
         start(&mut g, 1, 0, "writer", t);
-        for offset in [5, 4, 1, 0, 1] {
+        for (file, offset) in [5, 4, 1, 0, 1].into_iter().enumerate() {
             let at = t + Duration::seconds(offset);
             g.record_file_write(1, offset as f32, at);
-            g.record_file_rename(1, at);
+            g.record_file_damage(1, file as u64, Some(offset as f32), at);
         }
         let at = t + Duration::seconds(4);
         let burst = Duration::seconds(3);
         assert_eq!(g.file_writes_in(1, at, burst), (3, 2.0));
-        assert_eq!(g.file_mutations_in(1, at, burst), (6, 2.0));
-        assert_eq!(g.file_mutations_in(1, at, Duration::seconds(-1)), (0, 0.0));
+        assert_eq!(g.damaged_files_in(1, at, burst), (3, 2.0));
+        assert_eq!(g.damaged_files_in(1, at, Duration::seconds(-1)), (0, 0.0));
     }
 
     #[test]
@@ -1263,7 +1326,7 @@ mod tests {
         assert_eq!(m.avg_written_file_entropy, 0.0);
         assert_eq!(m.unique_external_ips, 1);
         assert_eq!(m.outbound_bytes_total, u64::MAX);
-        assert_eq!(g.guardrail_context(1, 0, now), (None, 3, 0.0));
+        assert_eq!(g.guardrail_context(1, 0, now), (None, 0, 0.0));
     }
 
     #[test]
@@ -1315,25 +1378,17 @@ mod tests {
         assert!(average < 2.0, "too few measurements: {average}");
         g.record_file_write(1, 8.0, now);
         assert_eq!(g.file_writes_in(1, now, burst), (40, 8.0));
-    }
 
-    #[test]
-    fn a_long_burst_is_sampled_but_its_start_is_fully_measured() {
-        let now = Utc::now();
-        let mut g = ProcessTreeGraph::new();
-        g.record_process_start(1, 0, "a.exe", "a.exe", None, now);
-        let mut measured = 0;
-        for n in 0..1064 {
-            if g.wants_measurement(1, now) {
-                measured += 1;
-                g.record_file_write(1, 8.0, now);
-            } else {
-                assert!(n >= FULLY_MEASURED_WRITES);
-                g.record_unmeasured_write(1, now);
-            }
+        // The same for files it scrambled.
+        for file in 0..30 {
+            g.record_file_damage(1, file, None, now);
         }
-        assert_eq!(measured, 64 + 1000 / MEASURE_ONE_IN);
-        assert_eq!(g.file_writes_in(1, now, Duration::seconds(3)), (1064, 8.0));
-        assert!(g.wants_measurement(1, now + Duration::seconds(4)));
+        assert_eq!(g.damaged_files_in(1, now, burst), (0, 0.0));
+        for file in 30..39 {
+            g.record_file_damage(1, file, Some(8.0), now);
+        }
+        assert_eq!(g.damaged_files_in(1, now, burst), (9, 8.0));
+        g.record_file_damage(1, 39, Some(8.0), now);
+        assert_eq!(g.damaged_files_in(1, now, burst), (40, 8.0));
     }
 }

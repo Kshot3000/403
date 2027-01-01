@@ -11,7 +11,8 @@ use chrono::{DateTime, Utc};
 use common::{
     EventType, NetworkDetail, NetworkProtocol, ProcessInfo, ScriptDetail, TelemetryEvent,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{hash_map::DefaultHasher, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use uuid::Uuid;
 
 const MAX_TRACKED: usize = 4096;
@@ -90,7 +91,78 @@ pub struct Dispatcher {
     // Previous generation of `names`. Files are opened constantly, so a full
     // table must drop its oldest names, never refuse new ones.
     older_names: HashMap<u64, String>,
+    // Files that a program made itself. Writing them again loses nothing of the
+    // person's. Keys hold the program's PID.
+    own_files: Recent,
+    // Where a program put new files full of random data, and where it deleted
+    // files it had not made. Both for one name means it swapped the original for
+    // a scrambled copy, in either order.
+    random_copies: Recent,
+    deleted: Recent,
+    // Opens that ended by making a new file, until the kernel names the file.
+    made_new: HashSet<u64>,
+    looked_at: HashMap<u64, Looks>,
+    // The last file event added nothing to judge a program by.
+    nothing_new: bool,
+    // Programs whose first opened file was scored. That reaches the ones that
+    // were running before 403. Their later opens say nothing.
+    opened_files: Recent,
 }
+
+/// How often a file was measured lately.
+struct Looks {
+    since: DateTime<Utc>,
+    count: u8,
+    /// When it last counted as one modified file in the 60 second metrics.
+    counted: Option<DateTime<Utc>>,
+}
+
+/// Reading files is slow, and a backlog delays a freeze. The first write can be
+/// seen before its data lands, so one look is not enough.
+const LOOKS_PER_SECOND: u8 = 4;
+
+/// The latest [`MAX_TRACKED`] keys at least, and at most twice that.
+#[derive(Default)]
+struct Recent {
+    new: HashSet<u64>,
+    old: HashSet<u64>,
+}
+
+impl Recent {
+    fn insert(&mut self, key: u64) {
+        if self.new.len() >= MAX_TRACKED {
+            self.old = std::mem::take(&mut self.new);
+        }
+        self.new.insert(key);
+    }
+
+    fn contains(&self, key: u64) -> bool {
+        self.new.contains(&key) || self.old.contains(&key)
+    }
+}
+
+fn file_key_of(pid: u32, path: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (pid, path.to_lowercase()).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The same for `report.docx`, `report.docx.locked` and `report.locked`.
+fn copy_key_of(pid: u32, path: &str) -> u64 {
+    let name_at = path.rfind(['\\', '/']).map_or(0, |slash| slash + 1);
+    let stem = path[name_at..]
+        .find('.')
+        .map_or(path.len(), |dot| name_at + dot);
+    file_key_of(pid, &path[..stem])
+}
+
+/// Random data that a compressed format does not explain.
+fn is_scrambled(sample: &kernel_file::Sample) -> bool {
+    sample.entropy > crate::guardrails::RANSOMWARE_ENTROPY_THRESHOLD && !sample.intact
+}
+
+/// Recorded for an original that was deleted after a scrambled copy was made.
+const MAX_ENTROPY: f32 = 8.0;
 
 struct Connection {
     pid: u32,
@@ -197,18 +269,79 @@ impl Dispatcher {
     /// Prefer an explicit replay/test sample. Live Kernel-File Write events
     /// carry no payload, so sample the tracked path when the caller has none.
     /// `None` means the write could not be measured.
-    fn write_sample_entropy(
-        &self,
-        file_object: u64,
-        file_key: u64,
-        sample: Option<&[u8]>,
-    ) -> Option<f32> {
-        if let Some(bytes) = sample {
-            return Some(kernel_file::written_entropy(bytes));
+    fn write_sample(path: Option<&str>, sample: Option<&[u8]>) -> Option<kernel_file::Sample> {
+        match sample {
+            Some(bytes) => Some(kernel_file::Sample::of(path.unwrap_or(""), bytes)),
+            None => kernel_file::sample_written(path?),
         }
-        self.tracked_name(file_object)
-            .or_else(|| self.tracked_name(file_key))
-            .and_then(|path| kernel_file::sample_written_entropy(path))
+    }
+
+    /// True when the event just normalized need not be scored. Scoring every one
+    /// takes so long that starts of other programs are noticed late.
+    pub(super) fn added_nothing(&self) -> bool {
+        self.nothing_new
+    }
+
+    /// Whether to read this file now, and whether it is a newly modified file for
+    /// the 60 second metrics.
+    fn look(&mut self, file: u64, now: DateTime<Utc>) -> (bool, bool) {
+        if self.looked_at.len() >= MAX_TRACKED && !self.looked_at.contains_key(&file) {
+            self.looked_at.clear();
+        }
+        let looks = self.looked_at.entry(file).or_insert(Looks {
+            since: now,
+            count: 0,
+            counted: None,
+        });
+        if now >= looks.since + chrono::Duration::seconds(1) {
+            looks.since = now;
+            looks.count = 0;
+        }
+        if looks.count >= LOOKS_PER_SECOND {
+            return (false, false);
+        }
+        looks.count += 1;
+        let first = looks
+            .counted
+            .is_none_or(|last| now >= last + chrono::Duration::seconds(60));
+        if first {
+            looks.counted = Some(now);
+        }
+        (true, first)
+    }
+
+    /// Note what a write did to the file, for the ransomware rule. A program
+    /// that fills its own new files with random data is downloading, unpacking
+    /// or saving. Ransomware destroys files that were there before.
+    ///
+    /// Returns true when nothing of the person's was changed for the worse.
+    fn judge_write(
+        &mut self,
+        graph: &mut ProcessTreeGraph,
+        pid: u32,
+        path: &str,
+        sample: Option<kernel_file::Sample>,
+        at: DateTime<Utc>,
+    ) -> bool {
+        let file = file_key_of(pid, path);
+        let own = self.own_files.contains(file);
+        match sample {
+            Some(sample) if !is_scrambled(&sample) => {
+                if !own {
+                    graph.clear_file_damage(pid, file);
+                }
+            }
+            Some(sample) if own => {
+                let copy = copy_key_of(pid, path);
+                self.random_copies.insert(copy);
+                if self.deleted.contains(copy) {
+                    graph.record_file_damage(pid, copy, Some(sample.entropy), at);
+                }
+            }
+            None if own => {}
+            sample => graph.record_file_damage(pid, file, sample.map(|s| s.entropy), at),
+        }
+        own || sample.is_some_and(|sample| sample.intact)
     }
 
     /// Count capacity evictions separately from raw decoder outcomes.
@@ -381,16 +514,25 @@ impl Dispatcher {
                     kernel_file::decode(provider, id, version, data).map_err(Self::map_file)?;
                 match &record {
                     kernel_file::Record::Create {
+                        irp,
                         file_object,
                         file_name,
-                    } => self.remember_name(*file_object, file_name.clone()),
-                    kernel_file::Record::Rename {
-                        file_object,
-                        file_key,
-                        path: Some(path),
+                        reported_new,
                     } => {
-                        self.remember_name(*file_object, path.clone());
-                        self.remember_name(*file_key, path.clone());
+                        self.remember_name(*file_object, file_name.clone());
+                        if !reported_new {
+                            self.made_new.remove(irp);
+                        }
+                    }
+                    // Other operations can end with the same number. Only an open
+                    // is followed by the name of a new file, see `normalize`.
+                    kernel_file::Record::Finished { irp, result }
+                        if *result == kernel_file::FILE_CREATED =>
+                    {
+                        if self.made_new.len() >= MAX_TRACKED {
+                            self.made_new.clear();
+                        }
+                        self.made_new.insert(*irp);
                     }
                     _ => {}
                 }
@@ -421,6 +563,7 @@ impl Dispatcher {
         decoded: Decoded,
         ctx: Context<'_>,
     ) -> Result<TelemetryEvent, Error> {
+        self.nothing_new = false;
         let mut process = ctx.process;
         process.lineage = graph.lineage(process.pid);
         let (event_type, timestamp, network_detail, script_detail) = match decoded {
@@ -471,7 +614,18 @@ impl Dispatcher {
                 self.apply_stop(graph, pid, created, exit)?;
                 (EventType::ProcessStop, exit, None, None)
             }
-            Decoded::File(kernel_file::Record::Create { .. }) => {
+            Decoded::File(kernel_file::Record::Create {
+                irp,
+                file_name,
+                reported_new,
+                ..
+            }) => {
+                let program = file_key_of(process.pid, &process.image_path);
+                self.nothing_new = reported_new || self.opened_files.contains(program);
+                self.opened_files.insert(program);
+                if reported_new && self.made_new.remove(&irp) {
+                    self.own_files.insert(file_key_of(process.pid, &file_name));
+                }
                 // Create is path bookkeeping only. Counting it as a zero-entropy
                 // write dilutes the 3s ransomware average below the 7.2 gate.
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
@@ -481,22 +635,69 @@ impl Dispatcher {
                 file_key,
                 ..
             }) => {
-                let entropy = if ctx.sample.is_some()
-                    || graph.wants_measurement(process.pid, ctx.timestamp)
-                {
-                    self.write_sample_entropy(file_object, file_key, ctx.sample)
-                } else {
-                    None
+                let path = self
+                    .tracked_name(file_object)
+                    .or_else(|| self.tracked_name(file_key))
+                    .cloned();
+                let (look, first) = match &path {
+                    Some(path) => self.look(file_key_of(process.pid, path), ctx.timestamp),
+                    None => (true, true),
                 };
-                match entropy {
-                    Some(entropy) => {
-                        graph.record_file_write(process.pid, entropy, ctx.timestamp);
+                self.nothing_new = !look;
+                if look {
+                    let sample = Self::write_sample(path.as_deref(), ctx.sample);
+                    let harmless = path.as_deref().is_some_and(|path| {
+                        self.judge_write(graph, process.pid, path, sample, ctx.timestamp)
+                    });
+                    self.nothing_new = harmless;
+                    match sample {
+                        _ if !first || harmless => {}
+                        Some(sample) => {
+                            graph.record_file_write(process.pid, sample.entropy, ctx.timestamp)
+                        }
+                        None => graph.record_unmeasured_write(process.pid, ctx.timestamp),
                     }
-                    None => graph.record_unmeasured_write(process.pid, ctx.timestamp),
                 }
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
             }
-            Decoded::File(kernel_file::Record::Rename { .. }) => {
+            Decoded::File(kernel_file::Record::Finished { .. }) => {
+                self.nothing_new = true;
+                (EventType::FileWriteBurst, ctx.timestamp, None, None)
+            }
+            Decoded::File(kernel_file::Record::Delete { file_object, path }) => {
+                // The path it was opened by matches the one seen when it was made.
+                let path = self.tracked_name(file_object).cloned().unwrap_or(path);
+                if !self.own_files.contains(file_key_of(process.pid, &path)) {
+                    let copy = copy_key_of(process.pid, &path);
+                    self.deleted.insert(copy);
+                    if self.random_copies.contains(copy) {
+                        graph.record_file_damage(
+                            process.pid,
+                            copy,
+                            Some(MAX_ENTROPY),
+                            ctx.timestamp,
+                        );
+                    }
+                }
+                (EventType::FileWriteBurst, ctx.timestamp, None, None)
+            }
+            Decoded::File(kernel_file::Record::Rename {
+                file_object,
+                file_key,
+                path,
+            }) => {
+                if let Some(path) = path {
+                    // Saving to a temporary file and renaming it is still the
+                    // program's own file.
+                    let own = self
+                        .tracked_name(file_object)
+                        .is_some_and(|old| self.own_files.contains(file_key_of(process.pid, old)));
+                    if own {
+                        self.own_files.insert(file_key_of(process.pid, &path));
+                    }
+                    self.remember_name(file_object, path.clone());
+                    self.remember_name(file_key, path);
+                }
                 graph.record_file_rename(process.pid, ctx.timestamp);
                 (EventType::FileWriteBurst, ctx.timestamp, None, None)
             }
@@ -1047,9 +1248,7 @@ mod tests {
     fn ransomware_is_still_measured_after_thousands_of_opened_files() {
         let dir = std::env::temp_dir().join(format!("403-names-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("locked.bin");
         let bytes: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
-        std::fs::write(&path, bytes).unwrap();
 
         let file = |id: u16, object: u64, tail: &dyn Fn(&mut Vec<u8>)| {
             // Version 1 layouts from kernel_file.
@@ -1085,6 +1284,8 @@ mod tests {
         }
         assert!(d.names.len() + d.older_names.len() <= 2 * MAX_TRACKED);
         for object in 1_000_000..1_000_060u64 {
+            let path = dir.join(format!("{object}.txt"));
+            std::fs::write(&path, &bytes).unwrap();
             d.decode(guid, 12, 1, &create(object, path.to_str().unwrap()))
                 .unwrap();
             let decoded = d.decode(guid, 16, 1, &write(object)).unwrap();

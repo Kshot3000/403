@@ -55,7 +55,7 @@ Malware authors can embed adversarial text in filenames, window titles, or Power
 1. **Strict Data Sandboxing:** All untrusted telemetry strings are wrapped inside `<untrusted_telemetry_data>...</untrusted_telemetry_data>` XML tags and stripped of any literal closing tags before interpolation.
 2. **GBNF Grammar Enforcement:** `llama.cpp` runs with `schemas/tier2_verdict.gbnf`, making it mathematically impossible for the SLM to output freeform shell commands, markdown, or unapproved action strings.
 3. **Zero Arbitrary Execution:** The Containment Engine only accepts a fixed Rust enum (`LogOnly`, `SuspendProcessTree`, `BlockOutboundIp`, `QuarantineFile`). The SLM never generates PowerShell, CMD, or raw API parameters.
-4. **Tier 1 Override Floor:** If a deterministic high-confidence rule fires (e.g., >50 high-entropy file writes in <3 seconds by an unsigned binary), the Containment Engine suspends the process *immediately* before Tier 2 finishes reasoning, preventing latency-based bypasses.
+4. **Tier 1 Override Floor:** If a deterministic high-confidence rule fires (e.g., more than 20 existing files scrambled within 3 seconds), the Containment Engine suspends the process *immediately* before Tier 2 finishes reasoning, preventing latency-based bypasses.
 
 ---
 

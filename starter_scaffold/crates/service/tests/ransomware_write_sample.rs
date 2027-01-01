@@ -1,6 +1,6 @@
 //! Live-style Kernel-File writes have no payload. The ransomware fast-path
-//! must sample the tracked file, ignore create bookkeeping, and stay
-//! fail-closed when the path cannot be read.
+//! must sample the tracked file, count each existing file it scrambled once, and
+//! leave programs alone that only fill new files with compressed data.
 
 use chrono::{DateTime, Duration, Utc};
 use common::ProcessInfo;
@@ -96,226 +96,320 @@ fn start_locker(dispatcher: &mut Dispatcher, graph: &mut ProcessTreeGraph, t0: D
         .unwrap();
 }
 
-fn remember_create(
-    dispatcher: &mut Dispatcher,
-    graph: &mut ProcessTreeGraph,
-    path: &str,
-    t0: DateTime<Utc>,
-) {
-    let created = dispatcher
-        .decode(guid(GUID_KERNEL_FILE), 12, 1, &file_create(path))
-        .unwrap();
-    dispatcher
-        .normalize(
-            graph,
-            created,
-            Context {
-                timestamp: t0,
-                process: process(200, 100, "locker.exe", r"C:\Users\Public\locker.exe"),
-                sample: None,
-            },
-        )
-        .unwrap();
+const LOCKER: &str = r"C:\Users\Public\locker.exe";
+
+/// What a program does to one file, in kernel event order.
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Open(&'a str),
+    MakeNew(&'a str),
+    /// Opens an existing file and empties it, which the kernel also reports as new.
+    Empty(&'a str),
+    Write,
+    RenameTo(&'a str),
+    Delete(&'a str),
+}
+use Step::{Delete, Empty, MakeNew, Open, RenameTo, Write};
+
+struct Lab {
+    dispatcher: Dispatcher,
+    graph: ProcessTreeGraph,
+    store: BaselineStore,
+    dir: PathBuf,
+    now: DateTime<Utc>,
 }
 
-#[test]
-fn sampled_high_entropy_writes_trip_ransomware_fast_path_without_injected_payload() {
-    let dir = scratch_dir();
-    let target = dir.join("doc.locked");
-    let high: Vec<u8> = (0..=255).cycle().take(4096).collect();
-    fs::write(&target, &high).unwrap();
-    assert!(kernel_file::written_entropy(&high) > 7.2);
+impl Lab {
+    fn new() -> Self {
+        let now = DateTime::<Utc>::from_timestamp(1_704_067_200, 100).unwrap();
+        let (mut dispatcher, mut graph) = (Dispatcher::new(), ProcessTreeGraph::new());
+        start_locker(&mut dispatcher, &mut graph, now);
+        Self {
+            dispatcher,
+            graph,
+            store: BaselineStore::open_in_memory().unwrap(),
+            dir: scratch_dir(),
+            now,
+        }
+    }
 
-    let t0 = DateTime::<Utc>::from_timestamp(1_704_067_200, 100).unwrap();
-    let mut dispatcher = Dispatcher::new();
-    let mut graph = ProcessTreeGraph::new();
-    let store = BaselineStore::open_in_memory().unwrap();
-    start_locker(&mut dispatcher, &mut graph, t0);
-    remember_create(&mut dispatcher, &mut graph, target.to_str().unwrap(), t0);
+    fn file(&self, name: &str, contents: &[u8]) -> String {
+        let path = self.dir.join(name);
+        fs::write(&path, contents).unwrap();
+        path.to_str().unwrap().to_string()
+    }
 
-    let mut last = None;
-    for i in 0..51 {
-        let decoded = dispatcher
-            .decode(guid(GUID_KERNEL_FILE), 16, 1, &file_write())
-            .unwrap();
-        last = Some(
-            dispatcher
+    /// Five milliseconds pass with each event.
+    fn run(&mut self, steps: &[Step]) {
+        // The kernel names a file when it is opened, reports how that ended, and
+        // names it again when the program asked for a new file.
+        let events = steps.iter().flat_map(|step| match step {
+            Open(path) => vec![(12, 1, file_create(path)), (24, 0, file_end(1))],
+            MakeNew(path) => vec![
+                (12, 1, file_create(path)),
+                (24, 0, file_end(2)),
+                (30, 1, file_create(path)),
+            ],
+            Empty(path) => vec![
+                (12, 1, file_create(path)),
+                (24, 0, file_end(3)),
+                (30, 1, file_create(path)),
+            ],
+            Write => vec![(16, 1, file_write())],
+            RenameTo(path) => vec![(27, 1, path_event(path))],
+            Delete(path) => vec![(26, 1, path_event(path))],
+        });
+        for (id, version, data) in events {
+            if !kernel_file::is_wanted(id, &data) {
+                continue;
+            }
+            self.now += Duration::milliseconds(5);
+            let decoded = self
+                .dispatcher
+                .decode(guid(GUID_KERNEL_FILE), id, version, &data)
+                .unwrap();
+            self.dispatcher
                 .normalize(
-                    &mut graph,
+                    &mut self.graph,
                     decoded,
                     Context {
-                        timestamp: t0 + Duration::milliseconds(i * 20),
-                        process: process(200, 100, "locker.exe", r"C:\Users\Public\locker.exe"),
+                        timestamp: self.now,
+                        process: process(200, 100, "locker.exe", LOCKER),
                         sample: None,
                     },
                 )
-                .unwrap(),
-        );
+                .unwrap();
+        }
     }
 
-    let event = last.unwrap();
-    let (parent, mutations, entropy) = graph.guardrail_context(200, 100, event.timestamp_utc);
-    assert!(mutations > 50, "mutations={mutations}");
-    assert!(entropy > 7.2, "entropy={entropy}");
-    let decision = ingest_event(
-        &store,
-        &event,
-        parent,
-        mutations,
-        entropy,
-        false,
-        event.timestamp_utc,
-    )
-    .unwrap();
-    assert!(decision
-        .hits
-        .iter()
-        .any(|hit| hit.rule == GuardrailRule::RansomwareFastPath));
+    fn damaged(&mut self) -> u32 {
+        self.graph.guardrail_context(200, 100, self.now).1
+    }
+
+    /// Whether 403 would freeze the program now.
+    fn freezes(&mut self) -> bool {
+        let (parent_image_name, mutation_count_3s, avg_entropy_3s) =
+            self.graph.guardrail_context(200, 100, self.now);
+        let decision = evaluate(
+            &GuardrailObservation {
+                process: process(200, 100, "locker.exe", LOCKER),
+                parent_image_name,
+                mutation_count_3s,
+                avg_entropy_3s,
+                opened_lsass_handle: false,
+            },
+            true,
+        );
+        decision.fast_path_override
+            && decision
+                .hits
+                .iter()
+                .any(|hit| hit.rule == GuardrailRule::RansomwareFastPath)
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn file_end(result: u64) -> Vec<u8> {
+    let mut data = 0x11u64.to_le_bytes().to_vec();
+    data.extend(result.to_le_bytes());
+    data.extend([0; 4]);
+    data
+}
+
+fn path_event(path: &str) -> Vec<u8> {
+    let mut data = 0x11u64.to_le_bytes().to_vec();
+    data.extend(0x33u64.to_le_bytes());
+    data.extend([0; 24]); // FileKey, ExtraInformation, thread, InfoClass
+    wide(&mut data, path);
+    data
+}
+
+fn scrambled() -> Vec<u8> {
+    (0..=255).cycle().take(4096).collect()
+}
+
+#[test]
+fn overwriting_existing_files_with_random_data_is_stopped() {
+    let mut lab = Lab::new();
+    for n in 0..20 {
+        let path = lab.file(&format!("{n}.docx"), &scrambled());
+        lab.run(&[Open(&path), Write, Write]);
+    }
+    assert_eq!(lab.damaged(), 20);
+    assert!(!lab.freezes());
+    let path = lab.file("last.docx", &scrambled());
+    lab.run(&[Open(&path), Write]);
+    assert!(lab.freezes());
+
+    // The same through the whole scoring path.
+    let (parent, count, entropy) = lab.graph.guardrail_context(200, 100, lab.now);
+    let event = common::TelemetryEvent {
+        event_id: Uuid::new_v4(),
+        timestamp_utc: lab.now,
+        event_type: common::EventType::FileWriteBurst,
+        process: process(200, 100, "locker.exe", LOCKER),
+        metrics_window_60s: None,
+        network_detail: None,
+        script_detail: None,
+    };
+    let now = lab.now;
+    let decision = ingest_event(&lab.store, &event, parent, count, entropy, false, now).unwrap();
     assert!(decision.fast_path_override);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn creates_do_not_dilute_write_entropy_or_inflate_mutation_count() {
-    let dir = scratch_dir();
-    let target = dir.join("note.txt");
-    fs::write(&target, [0x41u8; 256]).unwrap();
-
-    let t0 = DateTime::<Utc>::from_timestamp(1_704_067_200, 100).unwrap();
-    let mut dispatcher = Dispatcher::new();
-    let mut graph = ProcessTreeGraph::new();
-    start_locker(&mut dispatcher, &mut graph, t0);
-
-    for i in 0..51 {
-        remember_create(
-            &mut dispatcher,
-            &mut graph,
-            target.to_str().unwrap(),
-            t0 + Duration::milliseconds(i),
-        );
+fn emptying_and_refilling_existing_files_is_stopped() {
+    let mut lab = Lab::new();
+    // A new file before each, so a leftover "made new" cannot excuse the next one.
+    for n in 0..21 {
+        let note = lab.file(&format!("note{n}"), b"plain");
+        let path = lab.file(&format!("{n}.docx"), &scrambled());
+        lab.run(&[MakeNew(&note), Write, Empty(&path), Write]);
     }
-    let (_parent, mutations, entropy) =
-        graph.guardrail_context(200, 100, t0 + Duration::milliseconds(50));
-    assert_eq!(mutations, 0, "creates must not count as writes");
-    assert_eq!(entropy, 0.0);
-
-    let _ = fs::remove_dir_all(&dir);
+    assert!(lab.freezes());
 }
 
 #[test]
-fn missing_or_low_entropy_samples_do_not_trip_fast_path() {
-    let dir = scratch_dir();
-    let target = dir.join("plain.txt");
-    fs::write(&target, [0x41u8; 512]).unwrap();
-
-    let t0 = DateTime::<Utc>::from_timestamp(1_704_067_200, 100).unwrap();
-    let mut dispatcher = Dispatcher::new();
-    let mut graph = ProcessTreeGraph::new();
-    start_locker(&mut dispatcher, &mut graph, t0);
-    remember_create(&mut dispatcher, &mut graph, target.to_str().unwrap(), t0);
-
-    for i in 0..51 {
-        let decoded = dispatcher
-            .decode(guid(GUID_KERNEL_FILE), 16, 1, &file_write())
-            .unwrap();
-        dispatcher
-            .normalize(
-                &mut graph,
-                decoded,
-                Context {
-                    timestamp: t0 + Duration::milliseconds(i * 10),
-                    process: process(200, 100, "locker.exe", r"C:\Users\Public\locker.exe"),
-                    sample: None,
-                },
-            )
-            .unwrap();
+fn a_busy_program_cannot_hide_an_overwrite_and_one_file_is_not_read_forever() {
+    let mut lab = Lab::new();
+    let log = lab.file("app.log", b"plain text");
+    lab.run(&[Open(&log)]);
+    lab.run(&[Write; 400]);
+    // Two seconds of writes, four looks in each, one modified file.
+    let seen = lab
+        .graph
+        .file_writes_in(200, lab.now, Duration::seconds(60));
+    assert_eq!(seen.0, 1);
+    for n in 0..21 {
+        let path = lab.file(&format!("{n}.docx"), &scrambled());
+        lab.run(&[Open(&path), Write]);
     }
-    let (_parent, mutations, entropy) =
-        graph.guardrail_context(200, 100, t0 + Duration::milliseconds(500));
-    assert!(mutations > 50);
-    assert!(entropy < 7.2, "entropy={entropy}");
-    let decision = evaluate(
-        &GuardrailObservation {
-            process: process(200, 100, "locker.exe", r"C:\Users\Public\locker.exe"),
-            parent_image_name: None,
-            mutation_count_3s: mutations,
-            avg_entropy_3s: entropy,
-            opened_lsass_handle: false,
-        },
-        false,
-    );
-    assert!(!decision
-        .hits
-        .iter()
-        .any(|hit| hit.rule == GuardrailRule::RansomwareFastPath));
-
-    let mut missing = Dispatcher::new();
-    let mut missing_graph = ProcessTreeGraph::new();
-    start_locker(&mut missing, &mut missing_graph, t0);
-    remember_create(
-        &mut missing,
-        &mut missing_graph,
-        dir.join("gone.bin").to_str().unwrap(),
-        t0,
-    );
-    for i in 0..51 {
-        let decoded = missing
-            .decode(guid(GUID_KERNEL_FILE), 16, 1, &file_write())
-            .unwrap();
-        missing
-            .normalize(
-                &mut missing_graph,
-                decoded,
-                Context {
-                    timestamp: t0 + Duration::milliseconds(i * 10),
-                    process: process(200, 100, "locker.exe", r"C:\Users\Public\locker.exe"),
-                    sample: None,
-                },
-            )
-            .unwrap();
-    }
-    let (_parent, missing_mutations, missing_entropy) =
-        missing_graph.guardrail_context(200, 100, t0 + Duration::milliseconds(500));
-    assert!(missing_mutations > 50);
-    assert_eq!(missing_entropy, 0.0);
-
-    let _ = fs::remove_dir_all(&dir);
+    assert!(lab.freezes());
 }
 
 #[test]
-fn injected_sample_overrides_on_disk_bytes() {
-    let dir = scratch_dir();
-    let target = dir.join("override.bin");
-    fs::write(&target, [0x41u8; 512]).unwrap();
-    let high: Vec<u8> = (0..=255).cycle().take(4096).collect();
-
-    let t0 = DateTime::<Utc>::from_timestamp(1_704_067_200, 100).unwrap();
-    let mut dispatcher = Dispatcher::new();
-    let mut graph = ProcessTreeGraph::new();
-    start_locker(&mut dispatcher, &mut graph, t0);
-    remember_create(&mut dispatcher, &mut graph, target.to_str().unwrap(), t0);
-
-    for i in 0..51 {
-        let decoded = dispatcher
-            .decode(guid(GUID_KERNEL_FILE), 16, 1, &file_write())
-            .unwrap();
-        dispatcher
-            .normalize(
-                &mut graph,
-                decoded,
-                Context {
-                    timestamp: t0 + Duration::milliseconds(i * 10),
-                    process: process(200, 100, "locker.exe", r"C:\Users\Public\locker.exe"),
-                    sample: Some(&high),
-                },
-            )
-            .unwrap();
+fn renaming_first_or_last_does_not_hide_an_overwrite() {
+    let mut lab = Lab::new();
+    for n in 0..21 {
+        let after = lab.file(&format!("{n}.docx.locked"), &scrambled());
+        let before = after.trim_end_matches(".locked").to_string();
+        lab.run(&[Open(&before), RenameTo(&after), Write]);
     }
-    let (_parent, mutations, entropy) =
-        graph.guardrail_context(200, 100, t0 + Duration::milliseconds(500));
-    assert!(mutations > 50);
-    assert!(entropy > 7.2, "entropy={entropy}");
+    assert!(lab.freezes());
 
-    let _ = fs::remove_dir_all(&dir);
+    let mut lab = Lab::new();
+    for n in 0..21 {
+        let before = lab.file(&format!("{n}.docx"), &scrambled());
+        let after = format!("{before}.locked");
+        lab.run(&[Open(&before), Write, RenameTo(&after)]);
+    }
+    assert!(lab.freezes());
+}
+
+#[test]
+fn swapping_originals_for_scrambled_copies_is_stopped_in_either_order() {
+    for delete_first in [false, true] {
+        for ending in ["docx.locked", "locked", "docx"] {
+            let mut lab = Lab::new();
+            for n in 0..21 {
+                let original = lab.dir.join(format!("{n}.docx"));
+                let original = original.to_str().unwrap();
+                let copy = lab.file(&format!("{n}.{ending}"), &scrambled());
+                if delete_first {
+                    lab.run(&[Open(original), Delete(original), MakeNew(&copy), Write]);
+                } else if copy != original {
+                    lab.run(&[MakeNew(&copy), Write, Open(original), Delete(original)]);
+                }
+            }
+            if delete_first || ending != "docx" {
+                assert!(lab.freezes(), "{ending}, delete first: {delete_first}");
+            }
+        }
+    }
+}
+
+#[test]
+fn downloading_unpacking_and_saving_new_files_is_left_alone() {
+    let mut lab = Lab::new();
+    // A download: one new file, many writes.
+    let download = lab.file("setup.bin", &scrambled());
+    lab.run(&[MakeNew(&download)]);
+    lab.run(&[Write; 300]);
+    assert_eq!(lab.damaged(), 0);
+    // Unpacking, then opening the same files again.
+    for n in 0..100 {
+        let path = lab.file(&format!("cache/{n}.bin").replace('/', "-"), &scrambled());
+        lab.run(&[MakeNew(&path), Write, Open(&path), Write]);
+    }
+    assert_eq!(lab.damaged(), 0);
+    // Saving to a temporary file, renaming it, then writing it once more.
+    for n in 0..100 {
+        let path = lab.file(&format!("saved{n}.bin"), &scrambled());
+        let temporary = lab.file(&format!("tmp{n}"), &scrambled());
+        lab.run(&[
+            MakeNew(&temporary),
+            Write,
+            RenameTo(&path),
+            Open(&path),
+            Write,
+        ]);
+    }
+    assert_eq!(lab.damaged(), 0);
+    // Writing one old file, like a game's data file, over and over.
+    let data = lab.file("game.pak", &scrambled());
+    lab.run(&[Open(&data)]);
+    lab.run(&[Write; 300]);
+    assert_eq!(lab.damaged(), 1);
+    // None of it looks like modified files to the risk score either.
+    let (modified, _) = lab
+        .graph
+        .file_writes_in(200, lab.now, Duration::seconds(60));
+    assert_eq!(modified, 1);
+}
+
+#[test]
+fn saving_over_photos_is_left_alone_but_scrambling_them_is_not() {
+    let mut photo = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    photo.extend(scrambled());
+    let mut lab = Lab::new();
+    for n in 0..60 {
+        let path = lab.file(&format!("{n}.jpg"), &photo);
+        lab.run(&[Open(&path), Write]);
+    }
+    assert_eq!(lab.damaged(), 0);
+    for n in 0..21 {
+        let path = lab.file(&format!("{n}.jpg"), &scrambled());
+        lab.run(&[Open(&path), Write]);
+    }
+    assert!(lab.freezes());
+}
+
+#[test]
+fn plain_or_unreadable_files_do_not_count() {
+    let mut lab = Lab::new();
+    for n in 0..60 {
+        let path = lab.file(&format!("{n}.txt"), &[0x41; 512]);
+        lab.run(&[Open(&path), Write]);
+    }
+    assert_eq!(lab.damaged(), 0);
+    for n in 0..60 {
+        let gone = lab.dir.join(format!("gone{n}.txt"));
+        lab.run(&[Open(gone.to_str().unwrap()), Write]);
+    }
+    assert_eq!(lab.damaged(), 0);
+}
+
+#[test]
+fn opening_files_is_not_a_change() {
+    let mut lab = Lab::new();
+    for n in 0..60 {
+        let path = lab.file(&format!("{n}.bin"), &scrambled());
+        lab.run(&[Open(&path)]);
+    }
+    assert_eq!(lab.damaged(), 0);
 }

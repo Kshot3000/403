@@ -60,6 +60,8 @@ const NEVER_HELD: &[&str] = &[
     "conhost.exe",
     "logonui.exe",
     "consent.exe",
+    "trustedinstaller.exe",
+    "tiworker.exe",
 ];
 
 /// A case with what only the service needs to know about it.
@@ -208,7 +210,8 @@ fn fingerprint(trigger: &str, event: &TelemetryEvent, parent: Option<&str>) -> S
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn may_hold(pid: u32, name: &str, path: &str) -> bool {
+/// Freezing these would lock the PC or 403 itself, which helps nobody.
+pub(crate) fn may_hold(pid: u32, name: &str, path: &str) -> bool {
     if is_protected_containment_target(pid, name) || is_protected_os_process(path) {
         return false;
     }

@@ -14,6 +14,6 @@ mod tests;
 
 pub use cases::Guard;
 pub(crate) use cases::{
-    after_event, after_file_alert, claim, decide, evidence, fail, forget_rule, get, person_undid,
-    recover, set_settings, status, submit, tick,
+    after_event, after_file_alert, claim, decide, evidence, fail, forget_rule, get, may_hold,
+    person_undid, recover, set_settings, status, submit, tick,
 };
