@@ -1,6 +1,6 @@
 import type { DesktopSnapshot } from "../ipc/types";
 
-export const RETRY_CONNECTION_LABEL = "Retry connection";
+export const RETRY_CONNECTION_LABEL = "Try again";
 export const SNAPSHOT_POLL_MS = 2500;
 
 export function isServiceDisconnected(
@@ -10,13 +10,13 @@ export function isServiceDisconnected(
 }
 
 export function disconnectedBannerTitle(): string {
-  return "403Service unavailable";
+  return "403's service isn't running";
 }
 
-export function disconnectedBannerText(snapshot: DesktopSnapshot): string {
-  return (
-    `${snapshot.service_name} is unavailable. 403.exe cannot reach ` +
-    `${snapshot.pipe_name}. Live alerts and quarantine stay hidden until the ` +
-    `local named pipe reconnects.`
-  );
+export function disconnectedBannerText(): string {
+  return "Without it, 403 can't see or stop programs. It may still be starting. If this doesn't go away, restart your PC.";
+}
+
+export function disconnectedDetail(snapshot: DesktopSnapshot): string {
+  return `403.exe can't reach ${snapshot.service_name} through ${snapshot.pipe_name}.`;
 }
