@@ -15,7 +15,11 @@ jobs:
   install:
     name: Windows 11 install, live events and uninstall
     runs-on: windows-11-arm
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v6
       - name: Show the machine
@@ -38,6 +42,11 @@ jobs:
           "MSI=$msi" >> $env:GITHUB_ENV
           $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart /l*v install.log" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 120; throw "msiexec exited with $($p.ExitCode)" }
+      - name: Watch for frozen programs
+        shell: powershell
+        run: |
+          $command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$PWD\testing\Watch-403Freezes.ps1`" -Log `"$PWD\freezes.log`""
+          Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = $command } | Format-List
       - name: Check the install and open the app
         shell: powershell
         run: ./installer/Verify-403Install.ps1 -LaunchUi
@@ -76,11 +85,15 @@ jobs:
               Start-Sleep 3
               Save-Picture ($tab -replace "[^A-Za-z]")
           }
+      - name: Programs that 403 froze
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: Get-Content freezes.log | Where-Object { $_ -notmatch '403-live-' } | ForEach-Object { $_.Substring(0, [Math]::Min(1500, $_.Length)) }
       - name: Memory, processor use and errors
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
         run: |
-          Get-Process -Name 403, 403d, msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Name, Id, CPU, @{ n = "MB"; e = { [int]($_.PrivateMemorySize64 / 1MB) } }
+          Get-Process -Name "403", "403d", msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Name, Id, CPU, @{ n = "MB"; e = { [int]($_.PrivateMemorySize64 / 1MB) } }
           Get-WinEvent -FilterHashtable @{ LogName = "Application", "System"; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-20) } -ErrorAction SilentlyContinue |
             Where-Object Message -Match "403" | Format-List TimeCreated, ProviderName, Message
       - name: Uninstall
@@ -96,9 +109,10 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: 403-windows-11-test
+          name: 403-windows-11-test-${{ matrix.machine }}
           path: |
             install.log
             uninstall.log
+            freezes.log
           if-no-files-found: warn
           retention-days: 14
