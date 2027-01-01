@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { getSnapshot } from "../ipc/bridge";
 import { MockBridge, sharedMock } from "../ipc/mock";
 import {
-  disconnectedBannerText,
+  disconnectedDetail,
   disconnectedBannerTitle,
   isServiceDisconnected,
   RETRY_CONNECTION_LABEL,
@@ -49,10 +49,10 @@ describe("disconnected service state", () => {
   it("names 403Service and the named pipe in the offline banner", async () => {
     sharedMock.connected = false;
     const snapshot = await getSnapshot();
-    expect(disconnectedBannerTitle()).toBe("403Service unavailable");
-    expect(disconnectedBannerText(snapshot)).toContain("403Service");
-    expect(disconnectedBannerText(snapshot)).toContain(String.raw`\\.\pipe\403Ipc`);
-    expect(RETRY_CONNECTION_LABEL).toBe("Retry connection");
+    expect(disconnectedBannerTitle()).toBe("403's service isn't running");
+    expect(disconnectedDetail(snapshot)).toContain("403Service");
+    expect(disconnectedDetail(snapshot)).toContain(String.raw`\\.\pipe\403Ipc`);
+    expect(RETRY_CONNECTION_LABEL).toBe("Try again");
   });
 
   it("retry connection restores the live snapshot after the service returns", async () => {

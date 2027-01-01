@@ -24,7 +24,7 @@ async function withAlerts(check: (page: HTMLElement, press: (label: string) => P
   };
   try {
     await act(async () => root.render(<App />));
-    await press("Alerts & Rollback");
+    await press("Alerts");
     await check(page, press);
   } finally {
     await act(async () => root.unmount());
