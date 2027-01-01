@@ -32,6 +32,8 @@ pub enum Record {
     Create {
         file_object: u64,
         file_name: String,
+        /// The file did not exist before.
+        new_file: bool,
     },
     Write {
         file_object: u64,
@@ -42,6 +44,10 @@ pub enum Record {
         file_object: u64,
         file_key: u64,
         path: Option<String>,
+    },
+    Delete {
+        file_object: u64,
+        path: String,
     },
 }
 
@@ -102,11 +108,79 @@ pub fn resolve_sample_path(etw_path: &str) -> Option<PathBuf> {
     None
 }
 
-/// Read up to [`MAX_SAMPLE_BYTES`] from `etw_path` and return Shannon entropy.
+/// What the start of a written file looks like.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sample {
+    pub entropy: f32,
+    /// It starts the way a compressed file with this name should, like a photo,
+    /// a zip or a Word document. Encryption would have destroyed that.
+    pub intact: bool,
+}
+
+impl Sample {
+    pub fn of(path: &str, bytes: &[u8]) -> Self {
+        Self {
+            entropy: written_entropy(bytes),
+            intact: starts_as_named(path, bytes),
+        }
+    }
+}
+
+/// First bytes of common compressed formats, where they stand, and the file
+/// extensions they belong to. A file whose name and start disagree is not
+/// intact, so a program cannot hide by giving its output a photo's first bytes.
+const FORMATS: &[(usize, &[u8], &[&str])] = &[
+    (0, &[0xFF, 0xD8, 0xFF], &["jpg", "jpeg", "jfif"]),
+    (0, b"\x89PNG\r\n\x1a\n", &["png"]),
+    (0, b"GIF8", &["gif"]),
+    (0, b"RIFF", &["webp", "avi", "wav"]),
+    (0, b"%PDF", &["pdf"]),
+    (
+        0,
+        b"PK\x03\x04",
+        &[
+            "zip", "docx", "xlsx", "pptx", "docm", "xlsm", "pptm", "odt", "ods", "odp", "epub",
+            "jar", "apk", "nupkg", "vsix", "whl",
+        ],
+    ),
+    (0, b"7z\xBC\xAF\x27\x1C", &["7z"]),
+    (0, b"Rar!", &["rar"]),
+    (0, &[0x1F, 0x8B], &["gz", "tgz"]),
+    (0, &[0x28, 0xB5, 0x2F, 0xFD], &["zst"]),
+    (0, b"BZh", &["bz2"]),
+    (0, b"\xFD7zXZ", &["xz"]),
+    (0, b"MSCF", &["cab"]),
+    (0, b"wOF", &["woff", "woff2"]),
+    (
+        4,
+        b"ftyp",
+        &["mp4", "m4a", "m4v", "mov", "heic", "heif", "avif", "3gp"],
+    ),
+    (0, &[0x1A, 0x45, 0xDF, 0xA3], &["mkv", "webm"]),
+    (0, b"ID3", &["mp3"]),
+    (0, &[0xFF, 0xFB], &["mp3"]),
+    (0, b"OggS", &["ogg", "opus"]),
+    (0, b"fLaC", &["flac"]),
+];
+
+fn starts_as_named(path: &str, bytes: &[u8]) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    FORMATS.iter().any(|(at, magic, extensions)| {
+        bytes.get(*at..).is_some_and(|rest| rest.starts_with(magic))
+            && extensions
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
+/// Read up to [`MAX_SAMPLE_BYTES`] from `etw_path` and describe them.
 ///
 /// Missing, unreadable, empty, or non-file targets return `None`. A file is
 /// empty here when it is sampled before the write that raised the event lands.
-pub fn sample_written_entropy(etw_path: &str) -> Option<f32> {
+pub fn sample_written(etw_path: &str) -> Option<Sample> {
     let path = resolve_sample_path(etw_path)?;
     let metadata = fs::metadata(&path).ok()?;
     if !metadata.is_file() {
@@ -122,7 +196,7 @@ pub fn sample_written_entropy(etw_path: &str) -> Option<f32> {
             Err(_) => return None,
         }
     }
-    (filled > 0).then(|| written_entropy(&buf[..filled]))
+    (filled > 0).then(|| Sample::of(etw_path, &buf[..filled]))
 }
 
 fn strip_nt_prefix(path: &str) -> &str {
@@ -236,7 +310,7 @@ fn skip_v1_thread(fields: &mut Fields<'_>, version: u8) -> Result<(), Error> {
 /// True for the events [`decode`] understands. The provider also reports every
 /// read, close and query, which would crowd writes out of the bounded intake.
 pub fn is_tracked(id: u16) -> bool {
-    matches!(id, 12 | 16 | 19 | 27 | 30)
+    matches!(id, 12 | 16 | 19 | 26 | 27 | 30)
 }
 
 /// Accept only the listed create/write/rename layouts. Unknown versions fail
@@ -258,6 +332,7 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
             Ok(Record::Create {
                 file_object,
                 file_name,
+                new_file: id == 30,
             })
         }
         (16, 0 | 1) => {
@@ -294,7 +369,7 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
                 path: None,
             })
         }
-        (27, 0 | 1) => {
+        (26 | 27, 0 | 1) => {
             fields.pointer()?; // Irp
             skip_v0_thread(&mut fields, version)?;
             let file_object = fields.pointer()?;
@@ -304,10 +379,14 @@ pub fn decode(provider: Uuid, id: u16, version: u8, data: &[u8]) -> Result<Recor
             fields.u32()?; // InfoClass
             let path = name(&mut fields)?;
             fields.finish()?;
-            Ok(Record::Rename {
-                file_object,
-                file_key,
-                path: Some(path),
+            Ok(if id == 26 {
+                Record::Delete { file_object, path }
+            } else {
+                Record::Rename {
+                    file_object,
+                    file_key,
+                    path: Some(path),
+                }
             })
         }
         _ => Err(Error::Unsupported),
@@ -395,6 +474,7 @@ mod tests {
                 Record::Create {
                     file_object: 0x33,
                     file_name: r"\Device\HarddiskVolume1\a.txt".into(),
+                    new_file: false,
                 }
             );
             assert_eq!(
@@ -402,6 +482,7 @@ mod tests {
                 Record::Create {
                     file_object: 0x33,
                     file_name: r"C:\Temp\drop.bin".into(),
+                    new_file: true,
                 }
             );
             assert_eq!(
@@ -463,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_written_entropy_reads_a_bounded_file_prefix() {
+    fn sample_written_reads_a_bounded_file_prefix() {
         let dir = std::env::temp_dir().join(format!(
             "403-entropy-{}",
             std::time::SystemTime::now()
@@ -482,19 +563,45 @@ mod tests {
         huge.extend(std::iter::repeat_n(0x7f, MAX_SAMPLE_BYTES));
         fs::write(&huge_path, &huge).unwrap();
 
-        let high_entropy = sample_written_entropy(high_path.to_str().unwrap()).unwrap();
-        let low_entropy = sample_written_entropy(low_path.to_str().unwrap()).unwrap();
-        let huge_entropy = sample_written_entropy(huge_path.to_str().unwrap()).unwrap();
+        let high_entropy = sample_written(high_path.to_str().unwrap()).unwrap().entropy;
+        let low_entropy = sample_written(low_path.to_str().unwrap()).unwrap().entropy;
+        let huge_entropy = sample_written(huge_path.to_str().unwrap()).unwrap().entropy;
         assert!(high_entropy > 7.2, "high_entropy={high_entropy}");
         assert_eq!(low_entropy, 0.0);
         assert!(
             (huge_entropy - written_entropy(&huge[..MAX_SAMPLE_BYTES])).abs() < 1e-5,
             "huge_entropy={huge_entropy}"
         );
-        assert!(sample_written_entropy(dir.join("missing.bin").to_str().unwrap()).is_none());
-        assert!(sample_written_entropy(dir.to_str().unwrap()).is_none());
+        assert!(sample_written(dir.join("missing.bin").to_str().unwrap()).is_none());
+        assert!(sample_written(dir.to_str().unwrap()).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_shares_the_rename_path_layout() {
+        for version in 0..=1 {
+            assert_eq!(
+                decode(PROVIDER, 26, version, &rename_path(version, r"C:\a.txt")).unwrap(),
+                Record::Delete {
+                    file_object: 0x33,
+                    path: r"C:\a.txt".into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_compressed_file_is_intact_only_under_its_own_name() {
+        let photo = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        assert!(starts_as_named(r"C:\Users\Sam\beach.JPG", &photo));
+        assert!(!starts_as_named(r"C:\Users\Sam\beach.jpg.locked", &photo));
+        assert!(!starts_as_named(r"C:\Users\Sam\taxes.docx", &photo));
+        assert!(!starts_as_named(r"C:\Users\Sam.jpg\beach", &photo));
+        assert!(starts_as_named("/home/sam/taxes.docx", b"PK\x03\x04...."));
+        assert!(starts_as_named("clip.mp4", b"\0\0\0\x18ftypmp42"));
+        assert!(!starts_as_named("clip.mp4", b"ft"));
+        assert!(!starts_as_named("beach.jpg", b""));
     }
 
     #[test]

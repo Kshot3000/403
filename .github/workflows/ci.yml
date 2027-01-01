@@ -144,6 +144,10 @@ jobs:
       - name: Check the install
         shell: powershell
         run: ./installer/Verify-403Install.ps1
+      - name: Check that everyday work is left alone
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: ./testing/Test-403EverydayWork.ps1
       - name: Check that live events reach the scorer
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: pwsh
@@ -171,5 +175,128 @@ jobs:
             installer/out/403.msi
             install.log
             uninstall.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  windows-11:
+    name: Windows 11 install, live events and uninstall
+    # Windows Server is not Windows 11. GitHub's only Windows 11 machines have ARM
+    # processors, where Windows runs the x64 programs of 403 through its emulator.
+    needs: windows-installer
+    if: ${{ !cancelled() }}
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Show the machine
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber, OSArchitecture
+          Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores
+          Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List AMRunningMode, RealTimeProtectionEnabled
+      - uses: actions/download-artifact@v7
+        with:
+          name: 403-unsigned-test-build
+          path: build
+      - name: Install
+        id: install
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem build -Recurse -Filter 403.msi)[0].FullName
+          "MSI=$msi" >> $env:GITHUB_ENV
+          $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart /l*v install.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 120; throw "msiexec exited with $($p.ExitCode)" }
+      - name: Watch for frozen programs
+        shell: powershell
+        run: |
+          $command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$PWD\testing\Watch-403Freezes.ps1`" -Log `"$PWD\freezes.log`""
+          Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = $command } | Format-List
+      - name: Check the install and open the app
+        shell: powershell
+        run: ./installer/Verify-403Install.ps1 -LaunchUi
+      - name: Check that everyday work is left alone
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: ./testing/Test-403EverydayWork.ps1
+      - name: Check that live events reach the scorer
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: ./testing/Test-403LiveService.ps1 -RequireDetections
+      - name: Check that the AI guard holds, reads and judges a real program
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: ./testing/Test-403Guard.ps1
+      - name: Pictures of the app
+        if: ${{ !cancelled() && matrix.machine == 1 && steps.install.outcome == 'success' }}
+        continue-on-error: true
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing, UIAutomationClient, UIAutomationTypes
+          Add-Type 'using System; using System.Runtime.InteropServices; public class Win { [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr w, IntPtr dc, uint flags); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr w, out R r); public struct R { public int L, T, Right, B; } }'
+          Start-Process "$env:ProgramFiles\403\403.exe"
+          Start-Sleep 8
+          $window = (Get-Process "403" | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1).MainWindowHandle
+          $app = [Windows.Automation.AutomationElement]::FromHandle($window)
+          function Save-Picture([string]$Name) {
+              $r = New-Object Win+R
+              $null = [Win]::GetWindowRect($window, [ref]$r)
+              $picture = New-Object Drawing.Bitmap ($r.Right - $r.L), ($r.B - $r.T)
+              $graphics = [Drawing.Graphics]::FromImage($picture)
+              $dc = $graphics.GetHdc()
+              # 2 draws the web view too, even behind another window.
+              $null = [Win]::PrintWindow($window, $dc, 2)
+              $graphics.ReleaseHdc($dc)
+              $stream = New-Object IO.MemoryStream
+              $picture.Save($stream, [Drawing.Imaging.ImageFormat]::Jpeg)
+              [Convert]::ToBase64String($stream.ToArray()) -split '(.{200})' | Where-Object { $_ } | ForEach-Object { "PIC $Name $_" }
+          }
+          Save-Picture Guard
+          foreach ($tab in "Alerts", "Settings") {
+              $button = $null
+              foreach ($try in 1..5) {
+                  $button = $app.FindAll("Descendants", [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match "^$tab" -and $_.Current.ControlType.ProgrammaticName -match "Button|Tab|Link" } | Select-Object -First 1
+                  if ($button) { break }
+                  Start-Sleep 2
+              }
+              if (-not $button) { "no button $tab"; continue }
+              $pattern = $null
+              if ($button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke() }
+              elseif ($button.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { $pattern.Select() }
+              Start-Sleep 3
+              Save-Picture $tab
+          }
+      - name: Programs that 403 froze
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: Get-Content freezes.log | Where-Object { $_ -notmatch '403-live-' } | ForEach-Object { $_.Substring(0, [Math]::Min(1500, $_.Length)) }
+      - name: Memory, processor use and errors
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          Get-Process -Name "403", "403d", msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Name, Id, CPU, @{ n = "MB"; e = { [int]($_.PrivateMemorySize64 / 1MB) } }
+          Get-WinEvent -FilterHashtable @{ LogName = "Application", "System"; Level = 1, 2; StartTime = (Get-Date).AddMinutes(-20) } -ErrorAction SilentlyContinue |
+            Where-Object Message -Match "403" | Format-List TimeCreated, ProviderName, Message
+      - name: Uninstall
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec -ArgumentList "/x `"$env:MSI`" /qn /norestart /l*v uninstall.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content uninstall.log -Tail 120; throw "msiexec exited with $($p.ExitCode)" }
+      - name: Check the uninstall
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: powershell
+        run: ./installer/Verify-403Uninstall.ps1
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: 403-windows-11-test-${{ matrix.machine }}
+          path: |
+            install.log
+            uninstall.log
+            freezes.log
           if-no-files-found: warn
           retention-days: 14

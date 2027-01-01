@@ -1046,18 +1046,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_ransomware_burst_skips_a_full_telemetry_queue() {
-        let path = std::env::temp_dir().join(format!("403-lane-{}", Uuid::new_v4()));
-        std::fs::write(&path, (0..=255u8).cycle().take(4096).collect::<Vec<_>>()).unwrap();
-        let mut create = vec![0; 8];
-        create.extend(0x33u64.to_le_bytes());
-        create.extend([0; 16]);
-        create.extend(
-            path.to_str()
-                .unwrap()
-                .encode_utf16()
-                .chain([0])
-                .flat_map(u16::to_le_bytes),
-        );
+        let folder = std::env::temp_dir().join(format!("403-lane-{}", Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let create = |n: usize| {
+            let path = folder.join(format!("{n}.txt"));
+            std::fs::write(&path, (0..=255u8).cycle().take(4096).collect::<Vec<_>>()).unwrap();
+            let mut create = vec![0; 8];
+            create.extend(0x33u64.to_le_bytes());
+            create.extend([0; 16]);
+            wide(&mut create, path.to_str().unwrap());
+            create
+        };
         let mut write = vec![0; 16];
         write.extend(0x33u64.to_le_bytes());
         write.extend([0; 24]);
@@ -1073,8 +1072,11 @@ mod tests {
             4,
             kernel_start(200, 100, r"C:\Synthetic\locker.exe"),
         ));
-        producer.try_submit(raw(GUID_KERNEL_FILE, 12, 1, 200, create));
-        for _ in 0..300 {
+        for n in 0..150 {
+            assert_eq!(
+                producer.try_submit(raw(GUID_KERNEL_FILE, 12, 1, 200, create(n))),
+                Submit::Queued
+            );
             assert_eq!(
                 producer.try_submit(raw(GUID_KERNEL_FILE, 16, 1, 200, write.clone())),
                 Submit::Queued
@@ -1082,7 +1084,7 @@ mod tests {
         }
         drop(producer);
         let report = worker.run(&tree, &tx).await.unwrap();
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
 
         let urgent = tree.next_urgent().await;
         assert_eq!(urgent.process.pid, 200);
@@ -1095,7 +1097,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().event_type, EventType::ProcessStart);
         assert!(rx.try_recv().is_err());
         assert_eq!(report.intake.forwarded, 2);
-        assert_eq!(report.intake.coalesced, 300);
+        assert_eq!(report.intake.coalesced, 299);
     }
 
     #[test]

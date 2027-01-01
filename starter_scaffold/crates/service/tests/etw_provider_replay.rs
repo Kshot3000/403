@@ -306,6 +306,14 @@ fn decoded_provider_events_validate_and_trip_guardrails() {
     assert!(service::etw_collector::kernel_file::written_entropy(&sample) > 7.2);
     let mut last_file = None;
     for i in 0..51 {
+        dispatcher
+            .decode(
+                guid(GUID_KERNEL_FILE),
+                12,
+                1,
+                &file_create(&format!(r"C:\Users\Public\doc{i}.txt")),
+            )
+            .unwrap();
         let decoded = dispatcher
             .decode(guid(GUID_KERNEL_FILE), 16, 1, &file_write())
             .unwrap();

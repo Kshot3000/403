@@ -18,23 +18,30 @@ $system = "$env:SystemRoot\System32"
 $work = Join-Path $env:TEMP ("403-everyday-" + [Guid]::NewGuid().ToString("n"))
 $photos = New-Item -ItemType Directory -Path "$work\photos"
 
-# Random bytes stand in for photos. Written slowly enough not to look like a burst.
+# Random bytes after the start of a real photo file.
 $random = New-Object Random 403
 $bytes = New-Object byte[] 60000
+$start = [byte[]](0xFF, 0xD8, 0xFF, 0xE0)
 foreach ($n in 1..400) {
     $random.NextBytes($bytes)
+    $start.CopyTo($bytes, 0)
     [IO.File]::WriteAllBytes("$photos\$n.jpg", $bytes)
-    if ($n % 10 -eq 0) { Start-Sleep -Milliseconds 1000 }
 }
 
+# Many programs save to a temporary file and then rename it.
+$save = "`$r = New-Object Random; `$b = New-Object byte[] 20000; 1..300 | % { `$r.NextBytes(`$b); [IO.File]::WriteAllBytes('$work\saved\tmp' + `$_, `$b); [IO.File]::Move('$work\saved\tmp' + `$_, '$work\saved\' + `$_ + '.dat') }"
+
 $tasks = [ordered]@{
-    "pack 400 photos into one zip"       = "$system\tar.exe", "-a -c -f `"$work\photos.zip`" -C `"$photos`" ."
-    "unpack a zip of 400 photos"         = "$system\tar.exe", "-x -f `"$work\photos.zip`" -C `"$work\unpacked`""
-    "copy 400 photos to another folder"  = "$system\robocopy.exe", "`"$photos`" `"$work\copied`" /njh /njs /nfl /ndl"
-    "download one zip file"              = "$system\curl.exe", "-sSL --limit-rate 20M -o `"$work\node.zip`" https://nodejs.org/dist/v22.12.0/node-v22.12.0-win-x64.zip"
-    "fetch a repository with git"        = (Get-Command git).Source, "clone -q --depth 1 https://github.com/git/git `"$work\clone`""
+    "pack 400 photos into one zip"         = "$system\tar.exe", "-a -c -f `"$work\photos.zip`" -C `"$photos`" ."
+    "unpack a zip of 400 photos"           = "$system\tar.exe", "-x -f `"$work\photos.zip`" -C `"$work\unpacked`""
+    "copy 400 photos to another folder"    = "$system\robocopy.exe", "`"$photos`" `"$work\copied`" /njh /njs /nfl /ndl"
+    "copy them again over the old copies"  = "$system\robocopy.exe", "`"$photos`" `"$work\copied`" /is /njh /njs /nfl /ndl"
+    "save 300 files with a program"        = "$system\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile -Command `"$save`""
+    "download one zip file"                = "$system\curl.exe", "-sSL --limit-rate 20M -o `"$work\node.zip`" https://nodejs.org/dist/v22.12.0/node-v22.12.0-win-x64.zip"
+    "fetch a repository with git"          = (Get-Command git).Source, "clone -q --depth 1 https://github.com/git/git `"$work\clone`""
+    "tidy that repository"                 = (Get-Command git).Source, "-C `"$work\clone`" gc -q"
 }
-New-Item -ItemType Directory -Path "$work\unpacked" | Out-Null
+New-Item -ItemType Directory -Path "$work\unpacked", "$work\saved" | Out-Null
 
 $stopped = @()
 try {
